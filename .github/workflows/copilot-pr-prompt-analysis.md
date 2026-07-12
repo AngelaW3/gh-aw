@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🔍"
 name: Copilot PR Prompt Pattern Analysis
 description: Analyzes prompt patterns used in Copilot PR interactions to identify common usage patterns and optimization opportunities
 on:
@@ -7,47 +9,44 @@ on:
     - cron: daily
   workflow_dispatch:
 
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   issues: read
   pull-requests: read
   actions: read
 
-engine: copilot
+  copilot-requests: write
+engine:
+  id: copilot
+  copilot-sdk: true
 
 network:
   allowed:
     - defaults
+    - github
     - node
 
 sandbox:
   agent: awf  # Firewall enabled (migrated from network.firewall)
-safe-outputs:
-  create-discussion:
-    title-prefix: "[prompt-analysis] "
-    category: "audits"
-    max: 1
-    close-older-discussions: true
-
 imports:
-  - shared/mood.md
-  - shared/jqschema.md
-  - shared/reporting.md
-  - shared/copilot-pr-data-fetch.md
+  - uses: shared/daily-audit-base.md
+    with:
+      title-prefix: "[prompt-analysis] "
+      expires: 1d
+  - uses: shared/repo-memory-standard.md
+    with:
+      branch-name: "memory/prompt-analysis"
+      description: "Historical prompt pattern analysis"
+  - shared/copilot-pr-analysis-base.md
 
-tools:
-  repo-memory:
-    branch-name: memory/prompt-analysis
-    description: "Historical prompt pattern analysis"
-    file-glob: ["memory/prompt-analysis/*.json", "memory/prompt-analysis/*.jsonl", "memory/prompt-analysis/*.csv", "memory/prompt-analysis/*.md"]
-    max-file-size: 102400  # 100KB
-  edit:
-  github:
-    toolsets: [default]
-  bash: ["*"]
-
+  - shared/otlp.md
 timeout-minutes: 15
 
+tools:
+  cli-proxy: true
+features:
+  gh-aw-detection: true
 ---
 
 # Copilot PR Prompt Pattern Analysis
@@ -62,7 +61,7 @@ Generate a daily report analyzing Copilot-generated PRs from the last 30 days, f
 
 - **Repository**: ${{ github.repository }}
 - **Analysis Period**: Last 30 days
-- **Data Location**: Pre-fetched PR data is available at `/tmp/gh-aw/pr-data/copilot-prs.json`
+- **Data Location**: Pre-fetched PR data is available at `/tmp/gh-aw/agent/pr-data/copilot-prs.json`
 
 ## Task Overview
 
@@ -72,12 +71,12 @@ Generate a daily report analyzing Copilot-generated PRs from the last 30 days, f
 
 1. **Load the data**:
    ```bash
-   cat /tmp/gh-aw/pr-data/copilot-prs.json
+   cat /tmp/gh-aw/agent/pr-data/copilot-prs.json
    ```
 
 2. **Verify data**:
    ```bash
-   echo "Total PRs loaded: $(jq 'length' /tmp/gh-aw/pr-data/copilot-prs.json)"
+   echo "Total PRs loaded: $(jq 'length' /tmp/gh-aw/agent/pr-data/copilot-prs.json)"
    ```
 
 ### Phase 2: Extract and Categorize Prompts
@@ -186,54 +185,6 @@ Based on the analysis, generate actionable insights:
    - Examples of good vs poor prompts
 
 ### Phase 6: Create Analysis Discussion
-
-## 📝 Report Formatting Guidelines
-
-**CRITICAL**: Follow these formatting guidelines to create well-structured, readable reports:
-
-### 1. Header Levels
-**Use h3 (###) or lower for all headers in your report to maintain proper document hierarchy.**
-
-The issue or discussion title serves as h1, so all content headers should start at h3:
-- Use `###` for main sections (e.g., "### Executive Summary", "### Key Metrics")
-- Use `####` for subsections (e.g., "#### Detailed Analysis", "#### Recommendations")
-- Never use `##` (h2) or `#` (h1) in the report body
-
-### 2. Progressive Disclosure
-**Wrap long sections in `<details><summary><b>Section Name</b></summary>` tags to improve readability and reduce scrolling.**
-
-Use collapsible sections for:
-- Detailed analysis and verbose data
-- Per-item breakdowns when there are many items
-- Complete logs, traces, or raw data
-- Secondary information and extra context
-
-Example:
-```markdown
-<details>
-<summary><b>View Detailed Analysis</b></summary>
-
-[Long detailed content here...]
-
-</details>
-```
-
-### 3. Report Structure Pattern
-
-Your report should follow this structure for optimal readability:
-
-1. **Brief Summary** (always visible): 1-2 paragraph overview of key findings
-2. **Key Metrics/Highlights** (always visible): Critical information and important statistics
-3. **Detailed Analysis** (in `<details>` tags): In-depth breakdowns, verbose data, complete lists
-4. **Recommendations** (always visible): Actionable next steps and suggestions
-
-### Design Principles
-
-Create reports that:
-- **Build trust through clarity**: Most important info immediately visible
-- **Exceed expectations**: Add helpful context, trends, comparisons
-- **Create delight**: Use progressive disclosure to reduce overwhelm
-- **Maintain consistency**: Follow the same patterns as other reporting workflows
 
 Create a discussion with your findings using the safe-outputs create-discussion functionality.
 
@@ -358,3 +309,5 @@ A successful analysis:
 - ✅ Includes concrete examples of good and poor prompts
 
 **Remember**: The goal is to help developers write better prompts that lead to more successful PR merges.
+
+{{#runtime-import shared/noop-reminder.md}}

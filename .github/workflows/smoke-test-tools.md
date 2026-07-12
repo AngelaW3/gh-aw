@@ -1,11 +1,17 @@
 ---
+private: true
+emoji: "🧪"
 description: Smoke test to validate common development tools are available in the agent container
 on: 
+  slash_command:
+    name: smoke-test-tools
+    strategy: centralized
+    events: [issues, issue_comment, pull_request, pull_request_comment]
   workflow_dispatch:
-  schedule: every 12h
   pull_request:
     types: [labeled]
     names: ["smoke"]
+  status-comment: true
 permissions:
   contents: read
   issues: read
@@ -33,15 +39,20 @@ tools:
   bash:
     - "*"
 safe-outputs:
+    allowed-domains: [default-safe-outputs]
     add-comment:
       hide-older-comments: true
       max: 2
     messages:
-      footer: "> 🔧 *Tool validation by [{workflow_name}]({run_url})*"
+      footer: "> 🔧 *Tool validation by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
       run-started: "🔧 Starting tool validation... [{workflow_name}]({run_url}) is checking the agent container tools..."
       run-success: "✅ All tools validated successfully! [{workflow_name}]({run_url}) confirms agent container is ready."
       run-failure: "❌ Tool validation failed! [{workflow_name}]({run_url}) detected missing tools: {status}"
 timeout-minutes: 5
+imports:
+  - shared/otlp.md
+features:
+  gh-aw-detection: true
 ---
 
 # Smoke Test: Agent Container Tools
@@ -114,3 +125,5 @@ If any tool is missing:
 1. Report which tool(s) are unavailable
 2. Mark overall status as FAIL
 3. Include the error message from the failed version check
+
+{{#runtime-import shared/noop-reminder.md}}

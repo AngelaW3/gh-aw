@@ -5,6 +5,8 @@ package stringutil
 import (
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestTruncate(t *testing.T) {
@@ -51,6 +53,30 @@ func TestTruncate(t *testing.T) {
 			expected: "h",
 		},
 		{
+			name:     "max length zero",
+			s:        "hello",
+			maxLen:   0,
+			expected: "",
+		},
+		{
+			name:     "exactly three chars",
+			s:        "abc",
+			maxLen:   3,
+			expected: "abc",
+		},
+		{
+			name:     "four chars exact length",
+			s:        "abcd",
+			maxLen:   4,
+			expected: "abcd",
+		},
+		{
+			name:     "five chars truncated to four",
+			s:        "abcde",
+			maxLen:   4,
+			expected: "a...",
+		},
+		{
 			name:     "empty string",
 			s:        "",
 			maxLen:   5,
@@ -67,9 +93,7 @@ func TestTruncate(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := Truncate(tt.s, tt.maxLen)
-			if result != tt.expected {
-				t.Errorf("Truncate(%q, %d) = %q; want %q", tt.s, tt.maxLen, result, tt.expected)
-			}
+			assert.Equal(t, tt.expected, result, "Truncate(%q, %d) should return expected output", tt.s, tt.maxLen)
 		})
 	}
 }
@@ -130,57 +154,26 @@ func TestNormalizeWhitespace(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := NormalizeWhitespace(tt.content)
-			if result != tt.expected {
-				t.Errorf("NormalizeWhitespace(%q) = %q; want %q", tt.content, result, tt.expected)
-			}
+			assert.Equal(t, tt.expected, result, "NormalizeWhitespace(%q) should normalize trailing whitespace and newlines", tt.content)
 		})
 	}
 }
 
 func BenchmarkTruncate(b *testing.B) {
 	s := "this is a very long string that needs to be truncated for testing purposes"
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		Truncate(s, 30)
 	}
 }
 
 func BenchmarkNormalizeWhitespace(b *testing.B) {
 	content := "line1  \nline2\t\nline3   \t\nline4\n\n"
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		NormalizeWhitespace(content)
 	}
 }
 
 // Additional edge case tests
-
-func TestTruncate_Zero(t *testing.T) {
-	result := Truncate("hello", 0)
-	if result != "" {
-		t.Errorf("Truncate with maxLen 0 should return empty string, got %q", result)
-	}
-}
-
-func TestTruncate_ExactlyThreeChars(t *testing.T) {
-	// When string is exactly maxLen, it should not be truncated
-	result := Truncate("abc", 3)
-	if result != "abc" {
-		t.Errorf("Truncate('abc', 3) = %q; want 'abc'", result)
-	}
-}
-
-func TestTruncate_FourChars(t *testing.T) {
-	// When string is 4 chars and maxLen is 4, should add "..."
-	result := Truncate("abcd", 4)
-	if result != "abcd" {
-		t.Errorf("Truncate('abcd', 4) = %q; want 'abcd'", result)
-	}
-
-	// When string is 5 chars and maxLen is 4, should truncate with "..."
-	result = Truncate("abcde", 4)
-	if result != "a..." {
-		t.Errorf("Truncate('abcde', 4) = %q; want 'a...'", result)
-	}
-}
 
 func TestTruncate_Unicode(t *testing.T) {
 	tests := []struct {
@@ -212,9 +205,7 @@ func TestTruncate_Unicode(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := Truncate(tt.s, tt.maxLen)
-			if result != tt.expected {
-				t.Errorf("Truncate(%q, %d) = %q; want %q", tt.s, tt.maxLen, result, tt.expected)
-			}
+			assert.Equal(t, tt.expected, result, "Truncate(%q, %d) should handle unicode input as expected", tt.s, tt.maxLen)
 		})
 	}
 }
@@ -250,9 +241,7 @@ func TestNormalizeWhitespace_OnlyWhitespace(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := NormalizeWhitespace(tt.content)
-			if result != tt.expected {
-				t.Errorf("NormalizeWhitespace(%q) = %q; want %q", tt.content, result, tt.expected)
-			}
+			assert.Equal(t, tt.expected, result, "NormalizeWhitespace(%q) should handle whitespace-only input", tt.content)
 		})
 	}
 }
@@ -260,29 +249,27 @@ func TestNormalizeWhitespace_OnlyWhitespace(t *testing.T) {
 func TestNormalizeWhitespace_ManyLines(t *testing.T) {
 	// Test with many lines
 	lines := make([]string, 100)
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		lines[i] = "line with trailing spaces  "
 	}
-	content := ""
+	var content strings.Builder
 	for _, line := range lines {
-		content += line + "\n"
+		content.WriteString(line + "\n")
 	}
 
-	result := NormalizeWhitespace(content)
+	result := NormalizeWhitespace(content.String())
 
 	// Check that all trailing spaces are removed
 	expectedLines := make([]string, 100)
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		expectedLines[i] = "line with trailing spaces"
 	}
-	expected := ""
+	var expected strings.Builder
 	for _, line := range expectedLines {
-		expected += line + "\n"
+		expected.WriteString(line + "\n")
 	}
 
-	if result != expected {
-		t.Error("NormalizeWhitespace did not properly normalize many lines")
-	}
+	assert.Equal(t, expected.String(), result, "NormalizeWhitespace should remove trailing spaces from all lines in large inputs")
 }
 
 func TestNormalizeWhitespace_PreservesContent(t *testing.T) {
@@ -290,39 +277,34 @@ func TestNormalizeWhitespace_PreservesContent(t *testing.T) {
 	content := "line1  middle  spaces\nline2\t\tmiddle\t\ttabs\n"
 	result := NormalizeWhitespace(content)
 
-	if !strings.Contains(result, "middle  spaces") {
-		t.Error("NormalizeWhitespace should preserve non-trailing spaces")
-	}
-
-	if !strings.Contains(result, "middle\t\ttabs") {
-		t.Error("NormalizeWhitespace should preserve non-trailing tabs")
-	}
+	assert.Contains(t, result, "middle  spaces", "NormalizeWhitespace should preserve non-trailing spaces inside lines")
+	assert.Contains(t, result, "middle\t\ttabs", "NormalizeWhitespace should preserve non-trailing tabs inside lines")
 }
 
 func BenchmarkTruncate_Short(b *testing.B) {
 	s := "short"
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		Truncate(s, 10)
 	}
 }
 
 func BenchmarkTruncate_Long(b *testing.B) {
 	s := "this is a very very very very very long string that definitely needs truncation"
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		Truncate(s, 20)
 	}
 }
 
 func BenchmarkNormalizeWhitespace_NoChange(b *testing.B) {
 	content := "line1\nline2\nline3\n"
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		NormalizeWhitespace(content)
 	}
 }
 
 func BenchmarkNormalizeWhitespace_ManyChanges(b *testing.B) {
 	content := "line1  \t  \nline2  \t  \nline3  \t  \n\n\n"
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		NormalizeWhitespace(content)
 	}
 }
@@ -407,58 +389,77 @@ func TestParseVersionValue(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := ParseVersionValue(tt.version)
-			if result != tt.expected {
-				t.Errorf("ParseVersionValue(%v) = %q, expected %q", tt.version, result, tt.expected)
-			}
+			assert.Equal(t, tt.expected, result, "ParseVersionValue(%v) should return normalized string representation", tt.version)
 		})
 	}
 }
 
-func TestStripANSIEscapeCodes(t *testing.T) {
+func TestFormatList(t *testing.T) {
+	tests := []struct {
+		name     string
+		items    []string
+		expected string
+	}{
+		{
+			name:     "empty slice",
+			items:    []string{},
+			expected: "",
+		},
+		{
+			name:     "single item",
+			items:    []string{"a"},
+			expected: "a",
+		},
+		{
+			name:     "two items",
+			items:    []string{"a", "b"},
+			expected: "a and b",
+		},
+		{
+			name:     "three items",
+			items:    []string{"a", "b", "c"},
+			expected: "a, b, and c",
+		},
+		{
+			name:     "four items",
+			items:    []string{"a", "b", "c", "d"},
+			expected: "a, b, c, and d",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := FormatList(tt.items)
+			assert.Equal(t, tt.expected, result, "FormatList(%v) should return natural-language list formatting", tt.items)
+		})
+	}
+}
+
+func TestNormalizeLeadingWhitespace(t *testing.T) {
 	tests := []struct {
 		name     string
 		input    string
 		expected string
 	}{
 		{
-			name:     "no ANSI codes",
-			input:    "Hello World",
-			expected: "Hello World",
+			name:     "removes consistent leading spaces",
+			input:    "          Line 1\n          Line 2\n          Line 3",
+			expected: "Line 1\nLine 2\nLine 3",
 		},
 		{
-			name:     "simple color reset",
-			input:    "Hello World[m",
-			expected: "Hello World[m", // [m without ESC is not an ANSI code
+			name:     "handles no leading spaces",
+			input:    "Line 1\nLine 2",
+			expected: "Line 1\nLine 2",
 		},
 		{
-			name:     "ANSI color reset",
-			input:    "Hello World\x1b[m",
-			expected: "Hello World",
+			name:     "preserves relative indentation",
+			input:    "          Line 1\n            Indented Line 2\n          Line 3",
+			expected: "Line 1\n  Indented Line 2\nLine 3",
 		},
 		{
-			name:     "ANSI color code with reset",
-			input:    "Hello \x1b[31mWorld\x1b[0m",
-			expected: "Hello World",
-		},
-		{
-			name:     "ANSI bold text",
-			input:    "\x1b[1mBold text\x1b[0m",
-			expected: "Bold text",
-		},
-		{
-			name:     "multiple ANSI codes",
-			input:    "\x1b[1m\x1b[31mRed Bold\x1b[0m",
-			expected: "Red Bold",
-		},
-		{
-			name:     "ANSI with parameters",
-			input:    "Text \x1b[1;32mgreen bold\x1b[0m more text",
-			expected: "Text green bold more text",
-		},
-		{
-			name:     "ANSI clear screen",
-			input:    "\x1b[2JCleared",
-			expected: "Cleared",
+			name:     "handles empty lines",
+			input:    "          Line 1\n\n          Line 3",
+			expected: "Line 1\n\nLine 3",
 		},
 		{
 			name:     "empty string",
@@ -466,108 +467,22 @@ func TestStripANSIEscapeCodes(t *testing.T) {
 			expected: "",
 		},
 		{
-			name:     "only ANSI codes",
-			input:    "\x1b[0m\x1b[31m\x1b[1m",
-			expected: "",
-		},
-		{
-			name:     "real-world example from issue",
-			input:    "2. **REQUIRED**: Run 'make recompile' to update workflows (MUST be run after any constant changes)\x1b[m",
-			expected: "2. **REQUIRED**: Run 'make recompile' to update workflows (MUST be run after any constant changes)",
-		},
-		{
-			name:     "another real-world example",
-			input:    "- **SAVE TO CACHE**: Store help outputs (main and all subcommands) and version check results in cache-memory\x1b[m",
-			expected: "- **SAVE TO CACHE**: Store help outputs (main and all subcommands) and version check results in cache-memory",
-		},
-		{
-			name:     "ANSI underline",
-			input:    "\x1b[4mUnderlined\x1b[0m text",
-			expected: "Underlined text",
-		},
-		{
-			name:     "ANSI 256 color",
-			input:    "\x1b[38;5;214mOrange\x1b[0m",
-			expected: "Orange",
-		},
-		{
-			name:     "mixed content with newlines",
-			input:    "Line 1\x1b[31m\nLine 2\x1b[0m\nLine 3",
+			name:     "removes consistent leading tabs",
+			input:    "\t\tLine 1\n\t\tLine 2\n\t\tLine 3",
 			expected: "Line 1\nLine 2\nLine 3",
 		},
 		{
-			name:     "ANSI cursor movement",
-			input:    "\x1b[2AMove up\x1b[3BMove down",
-			expected: "Move upMove down",
-		},
-		{
-			name:     "ANSI erase in line",
-			input:    "Start\x1b[KEnd",
-			expected: "StartEnd",
-		},
-		{
-			name:     "consecutive ANSI codes",
-			input:    "\x1b[1m\x1b[31m\x1b[4mRed Bold Underline\x1b[0m\x1b[0m\x1b[0m",
-			expected: "Red Bold Underline",
-		},
-		{
-			name:     "ANSI with large parameter",
-			input:    "\x1b[38;5;255mWhite\x1b[0m",
-			expected: "White",
-		},
-		{
-			name:     "ANSI RGB color (24-bit)",
-			input:    "\x1b[38;2;255;128;0mOrange RGB\x1b[0m",
-			expected: "Orange RGB",
-		},
-		{
-			name:     "ANSI codes in the middle of words",
-			input:    "hel\x1b[31mlo\x1b[0m wor\x1b[32mld\x1b[0m",
-			expected: "hello world",
-		},
-		{
-			name:     "ANSI save/restore cursor",
-			input:    "Text\x1b[s more text\x1b[u end",
-			expected: "Text more text end",
-		},
-		{
-			name:     "ANSI cursor position",
-			input:    "\x1b[H\x1b[2JClear and home",
-			expected: "Clear and home",
-		},
-		{
-			name:     "long string with multiple ANSI codes",
-			input:    "\x1b[1mThis\x1b[0m \x1b[31mis\x1b[0m \x1b[32ma\x1b[0m \x1b[33mvery\x1b[0m \x1b[34mlong\x1b[0m \x1b[35mstring\x1b[0m \x1b[36mwith\x1b[0m \x1b[37mmany\x1b[0m \x1b[1mANSI\x1b[0m \x1b[4mcodes\x1b[0m",
-			expected: "This is a very long string with many ANSI codes",
+			name:     "removes consistent mixed tab and space indentation",
+			input:    "\t  Line 1\n\t  Line 2\n\t  Line 3",
+			expected: "Line 1\nLine 2\nLine 3",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := StripANSIEscapeCodes(tt.input)
-			if result != tt.expected {
-				t.Errorf("StripANSIEscapeCodes(%q) = %q, expected %q", tt.input, result, tt.expected)
-			}
-
-			// Verify no ANSI escape sequences remain
-			if result != "" && strings.Contains(result, "\x1b[") {
-				t.Errorf("Result still contains ANSI escape sequences: %q", result)
-			}
+			result := NormalizeLeadingWhitespace(tt.input)
+			assert.Equal(t, tt.expected, result, "NormalizeLeadingWhitespace should normalize indentation for case %q", tt.name)
 		})
-	}
-}
-
-func BenchmarkStripANSIEscapeCodes_Clean(b *testing.B) {
-	s := "This is a clean string without any ANSI codes"
-	for i := 0; i < b.N; i++ {
-		StripANSIEscapeCodes(s)
-	}
-}
-
-func BenchmarkStripANSIEscapeCodes_WithCodes(b *testing.B) {
-	s := "This \x1b[31mhas\x1b[0m some \x1b[1mANSI\x1b[0m codes"
-	for i := 0; i < b.N; i++ {
-		StripANSIEscapeCodes(s)
 	}
 }
 
@@ -632,9 +547,7 @@ func TestIsPositiveInteger(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := IsPositiveInteger(tt.s)
-			if got != tt.want {
-				t.Errorf("IsPositiveInteger(%q) = %v, want %v", tt.s, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "IsPositiveInteger(%q) should match expected positivity result", tt.s)
 		})
 	}
 }

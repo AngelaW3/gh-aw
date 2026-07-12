@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -25,7 +26,7 @@ type DependencyReport struct {
 }
 
 // GenerateDependencyReport creates a comprehensive dependency health report
-func GenerateDependencyReport(verbose bool) (*DependencyReport, error) {
+func GenerateDependencyReport(ctx context.Context, verbose bool) (*DependencyReport, error) {
 	depsReportLog.Print("Generating dependency report")
 
 	// Find go.mod file
@@ -35,10 +36,12 @@ func GenerateDependencyReport(verbose bool) (*DependencyReport, error) {
 	}
 
 	// Parse go.mod to get all dependencies
-	allDeps, err := parseGoModWithIndirect(goModPath)
+	depsReportLog.Printf("Parsing go.mod file: %s", goModPath)
+	allDeps, err := parseGoModFile(goModPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse go.mod: %w", err)
 	}
+	depsReportLog.Printf("Parsed go.mod: %d total dependencies", len(allDeps))
 
 	// Count direct vs indirect dependencies
 	directCount := 0
@@ -65,7 +68,7 @@ func GenerateDependencyReport(verbose bool) (*DependencyReport, error) {
 	}
 
 	// Check for outdated dependencies (only direct)
-	outdated, err := CheckOutdatedDependencies(verbose)
+	outdated, err := CheckOutdatedDependencies(ctx, verbose)
 	if err != nil {
 		if verbose {
 			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Warning: could not check outdated dependencies: %v", err)))
@@ -74,7 +77,7 @@ func GenerateDependencyReport(verbose bool) (*DependencyReport, error) {
 	}
 
 	// Check for security advisories
-	advisories, err := CheckSecurityAdvisories(verbose)
+	advisories, err := CheckSecurityAdvisories(ctx, verbose)
 	if err != nil {
 		if verbose {
 			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Warning: could not check security advisories: %v", err)))
@@ -116,10 +119,7 @@ func DisplayDependencyReport(report *DependencyReport) {
 	fmt.Fprintf(os.Stderr, "Outdated: %d (%.0f%%)\n", len(report.Outdated), outdatedPercentage)
 	fmt.Fprintf(os.Stderr, "Security advisories: %d\n", len(report.Advisories))
 
-	v0Percentage := 0.0
-	if report.TotalDeps > 0 {
-		v0Percentage = float64(report.V0Count) / float64(report.TotalDeps) * 100
-	}
+	v0Percentage := safePercent(report.V0Count, report.TotalDeps)
 	fmt.Fprintf(os.Stderr, "v0.x dependencies: %d (%.0f%%)", report.V0Count, v0Percentage)
 	if v0Percentage > 30 {
 		fmt.Fprintf(os.Stderr, " ⚠️")
@@ -154,16 +154,10 @@ func DisplayDependencyReport(report *DependencyReport) {
 	}
 	fmt.Fprintln(os.Stderr, "")
 
-	v1Percentage := 0.0
-	if report.TotalDeps > 0 {
-		v1Percentage = float64(report.V1PlusCount) / float64(report.TotalDeps) * 100
-	}
+	v1Percentage := safePercent(report.V1PlusCount, report.TotalDeps)
 	fmt.Fprintf(os.Stderr, "v1.x (stable): %d (%.0f%%)\n", report.V1PlusCount, v1Percentage)
 
-	v2Percentage := 0.0
-	if report.TotalDeps > 0 {
-		v2Percentage = float64(report.V2PlusCount) / float64(report.TotalDeps) * 100
-	}
+	v2Percentage := safePercent(report.V2PlusCount, report.TotalDeps)
 	fmt.Fprintf(os.Stderr, "v2+ (mature): %d (%.0f%%)\n", report.V2PlusCount, v2Percentage)
 	fmt.Fprintln(os.Stderr, "")
 
@@ -190,20 +184,17 @@ func DisplayDependencyReport(report *DependencyReport) {
 
 // DisplayDependencyReportJSON outputs the dependency report in JSON format
 func DisplayDependencyReportJSON(report *DependencyReport) error {
+	depsReportLog.Printf("Generating JSON dependency report: %d total, %d outdated, %d advisories", report.TotalDeps, len(report.Outdated), len(report.Advisories))
+
 	// Calculate percentages
 	outdatedPercentage := 0.0
 	if report.DirectDeps > 0 {
 		outdatedPercentage = float64(len(report.Outdated)) / float64(report.DirectDeps) * 100
 	}
 
-	v0Percentage := 0.0
-	v1Percentage := 0.0
-	v2Percentage := 0.0
-	if report.TotalDeps > 0 {
-		v0Percentage = float64(report.V0Count) / float64(report.TotalDeps) * 100
-		v1Percentage = float64(report.V1PlusCount) / float64(report.TotalDeps) * 100
-		v2Percentage = float64(report.V2PlusCount) / float64(report.TotalDeps) * 100
-	}
+	v0Percentage := safePercent(report.V0Count, report.TotalDeps)
+	v1Percentage := safePercent(report.V1PlusCount, report.TotalDeps)
+	v2Percentage := safePercent(report.V2PlusCount, report.TotalDeps)
 
 	// Build JSON-friendly output structure
 	output := map[string]any{
@@ -258,7 +249,7 @@ func DisplayDependencyReportJSON(report *DependencyReport) error {
 		return fmt.Errorf("failed to marshal JSON: %w", err)
 	}
 
-	fmt.Println(string(jsonData))
+	fmt.Fprintln(os.Stdout, string(jsonData))
 	return nil
 }
 
@@ -266,54 +257,6 @@ func DisplayDependencyReportJSON(report *DependencyReport) error {
 type DependencyInfoWithIndirect struct {
 	DependencyInfo
 	Indirect bool
-}
-
-// parseGoModWithIndirect parses go.mod including indirect dependencies
-func parseGoModWithIndirect(path string) ([]DependencyInfoWithIndirect, error) {
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-
-	var deps []DependencyInfoWithIndirect
-	lines := strings.Split(string(content), "\n")
-	inRequire := false
-
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-
-		// Track require block
-		if strings.HasPrefix(line, "require (") {
-			inRequire = true
-			continue
-		}
-		if inRequire && line == ")" {
-			inRequire = false
-			continue
-		}
-
-		// Parse dependency line
-		if inRequire || strings.HasPrefix(line, "require ") {
-			// Remove "require " prefix if present
-			line = strings.TrimPrefix(line, "require ")
-
-			// Check if indirect before splitting (preserve the comment)
-			indirect := strings.Contains(line, "// indirect")
-
-			parts := strings.Fields(line)
-			if len(parts) >= 2 {
-				deps = append(deps, DependencyInfoWithIndirect{
-					DependencyInfo: DependencyInfo{
-						Path:    parts[0],
-						Version: parts[1],
-					},
-					Indirect: indirect,
-				})
-			}
-		}
-	}
-
-	return deps, nil
 }
 
 // pluralize returns the singular or plural form of a word based on count

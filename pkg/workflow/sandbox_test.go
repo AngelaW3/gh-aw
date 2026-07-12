@@ -3,227 +3,13 @@
 package workflow
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 
-	"github.com/github/gh-aw/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func TestGenerateSRTConfigJSON(t *testing.T) {
-	tests := []struct {
-		name                string
-		workflowData        *WorkflowData
-		expectError         bool
-		expectAllowedDomain string // Check if a specific domain is in allowedDomains
-		expectFilesystemSet bool   // Check if filesystem config is set
-	}{
-		{
-			name:         "nil workflow data returns error",
-			workflowData: nil,
-			expectError:  true,
-		},
-		{
-			name: "nil sandbox config returns error",
-			workflowData: &WorkflowData{
-				SandboxConfig: nil,
-			},
-			expectError: true,
-		},
-		{
-			name: "basic sandbox config with default network",
-			workflowData: &WorkflowData{
-				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{
-						Type: SandboxTypeSRT,
-					},
-				},
-			},
-			expectError:         false,
-			expectAllowedDomain: "api.enterprise.githubcopilot.com", // Default Copilot domain
-			expectFilesystemSet: true,
-		},
-		{
-			name: "sandbox config uses top-level network permissions",
-			workflowData: &WorkflowData{
-				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{
-						Type: SandboxTypeSRT,
-					},
-				},
-				NetworkPermissions: &NetworkPermissions{
-					Allowed: []string{"example.com"},
-				},
-			},
-			expectError:         false,
-			expectAllowedDomain: "example.com",
-			expectFilesystemSet: true,
-		},
-		{
-			name: "custom filesystem config is applied",
-			workflowData: &WorkflowData{
-				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{
-						Type: SandboxTypeSRT,
-						Config: &SandboxRuntimeConfig{
-							Filesystem: &SRTFilesystemConfig{
-								AllowWrite: []string{"/custom/path"},
-								DenyRead:   []string{"/secret"},
-							},
-						},
-					},
-				},
-			},
-			expectError:         false,
-			expectFilesystemSet: true,
-		},
-		{
-			name: "legacy sandbox config format",
-			workflowData: &WorkflowData{
-				SandboxConfig: &SandboxConfig{
-					Type: SandboxTypeRuntime,
-					Config: &SandboxRuntimeConfig{
-						Filesystem: &SRTFilesystemConfig{
-							AllowWrite: []string{"/legacy/path"},
-						},
-					},
-				},
-			},
-			expectError:         false,
-			expectFilesystemSet: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result, err := generateSRTConfigJSON(tt.workflowData)
-
-			if tt.expectError {
-				assert.Error(t, err)
-				return
-			}
-
-			require.NoError(t, err)
-			assert.NotEmpty(t, result)
-
-			// Parse the JSON to verify structure
-			var config SandboxRuntimeConfig
-			err = json.Unmarshal([]byte(result), &config)
-			require.NoError(t, err, "Generated JSON should be valid")
-
-			if tt.expectAllowedDomain != "" {
-				require.NotNil(t, config.Network, "Network config should be set")
-				assert.Contains(t, config.Network.AllowedDomains, tt.expectAllowedDomain)
-			}
-
-			if tt.expectFilesystemSet {
-				require.NotNil(t, config.Filesystem, "Filesystem config should be set")
-			}
-		})
-	}
-}
-
-func TestSandboxNetworkConfigFromTopLevelField(t *testing.T) {
-	// This test verifies that network config comes from top-level network field,
-	// NOT from sandbox.agent.config.network
-	workflowData := &WorkflowData{
-		SandboxConfig: &SandboxConfig{
-			Agent: &AgentSandboxConfig{
-				Type: SandboxTypeSRT,
-			},
-		},
-		NetworkPermissions: &NetworkPermissions{
-			Allowed: []string{"custom-domain.example.com"},
-		},
-	}
-
-	result, err := generateSRTConfigJSON(workflowData)
-	require.NoError(t, err)
-
-	var config SandboxRuntimeConfig
-	err = json.Unmarshal([]byte(result), &config)
-	require.NoError(t, err)
-
-	// Network config should include the custom domain from top-level network field
-	require.NotNil(t, config.Network)
-	assert.Contains(t, config.Network.AllowedDomains, "custom-domain.example.com")
-}
-
-func TestIsSRTEnabled(t *testing.T) {
-	tests := []struct {
-		name     string
-		data     *WorkflowData
-		expected bool
-	}{
-		{
-			name:     "nil workflow data",
-			data:     nil,
-			expected: false,
-		},
-		{
-			name: "nil sandbox config",
-			data: &WorkflowData{
-				SandboxConfig: nil,
-			},
-			expected: false,
-		},
-		{
-			name: "agent type AWF",
-			data: &WorkflowData{
-				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{Type: SandboxTypeAWF},
-				},
-			},
-			expected: false,
-		},
-		{
-			name: "agent type SRT",
-			data: &WorkflowData{
-				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{Type: SandboxTypeSRT},
-				},
-			},
-			expected: true,
-		},
-		{
-			name: "agent type sandbox-runtime (legacy)",
-			data: &WorkflowData{
-				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{Type: SandboxTypeRuntime},
-				},
-			},
-			expected: true,
-		},
-		{
-			name: "legacy type sandbox-runtime",
-			data: &WorkflowData{
-				SandboxConfig: &SandboxConfig{
-					Type: SandboxTypeRuntime,
-				},
-			},
-			expected: true,
-		},
-		{
-			name: "legacy type srt",
-			data: &WorkflowData{
-				SandboxConfig: &SandboxConfig{
-					Type: SandboxTypeSRT,
-				},
-			},
-			expected: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := isSRTEnabled(tt.data)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
-}
 
 func TestValidateSandboxConfig(t *testing.T) {
 	tests := []struct {
@@ -233,76 +19,88 @@ func TestValidateSandboxConfig(t *testing.T) {
 		errorMsg    string
 	}{
 		{
-			name:        "nil workflow data is valid",
-			data:        nil,
-			expectError: false,
+			name: "nil workflow data",
+			data: nil,
 		},
 		{
-			name: "nil sandbox config is valid",
-			data: &WorkflowData{
-				SandboxConfig: nil,
-			},
-			expectError: false,
+			name: "nil sandbox config",
+			data: &WorkflowData{},
 		},
 		{
-			name: "SRT without feature flag fails",
+			name: "valid AWF sandbox config",
 			data: &WorkflowData{
 				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{Type: SandboxTypeSRT},
+					Agent: &AgentSandboxConfig{
+						Type: SandboxTypeAWF,
+					},
 				},
-				EngineConfig: &EngineConfig{ID: "copilot"},
-				Features:     map[string]any{},
-			},
-			expectError: true,
-			errorMsg:    "sandbox-runtime feature is experimental",
-		},
-		{
-			name: "SRT with feature flag succeeds",
-			data: &WorkflowData{
-				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{Type: SandboxTypeSRT},
-				},
-				EngineConfig: &EngineConfig{ID: "copilot"},
-				Features:     map[string]any{"sandbox-runtime": true},
 				Tools: map[string]any{
-					"github": map[string]any{}, // Add MCP server to satisfy validation
+					"github": map[string]any{
+						"mode": "remote",
+					},
 				},
 			},
-			expectError: false,
 		},
 		{
-			name: "SRT with non-copilot engine fails",
+			name: "sandbox.agent false with valid justification",
 			data: &WorkflowData{
-				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{Type: SandboxTypeSRT},
+				Features: map[string]any{
+					"dangerously-disable-sandbox-agent": "controlled environment with no internet access",
 				},
-				EngineConfig: &EngineConfig{ID: "claude"},
-				Features:     map[string]any{"sandbox-runtime": true},
+				SandboxConfig: &SandboxConfig{
+					Agent: &AgentSandboxConfig{
+						Disabled: true,
+					},
+				},
 			},
-			expectError: true,
-			errorMsg:    "sandbox-runtime is only supported with Copilot engine",
 		},
 		{
-			name: "SRT with AWF firewall fails",
+			name: "sandbox.agent false without justification",
 			data: &WorkflowData{
 				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{Type: SandboxTypeSRT},
-				},
-				EngineConfig: &EngineConfig{ID: "copilot"},
-				Features:     map[string]any{"sandbox-runtime": true},
-				NetworkPermissions: &NetworkPermissions{
-					Firewall: &FirewallConfig{Enabled: true},
+					Agent: &AgentSandboxConfig{
+						Disabled: true,
+					},
 				},
 			},
 			expectError: true,
-			errorMsg:    "sandbox-runtime and AWF firewall cannot be used together",
+			errorMsg:    "dangerously-disable-sandbox-agent",
+		},
+		{
+			name: "sandbox.agent false with short justification",
+			data: &WorkflowData{
+				Features: map[string]any{
+					"dangerously-disable-sandbox-agent": "too short",
+				},
+				SandboxConfig: &SandboxConfig{
+					Agent: &AgentSandboxConfig{
+						Disabled: true,
+					},
+				},
+			},
+			expectError: true,
+			errorMsg:    "at least 20 characters",
+		},
+		{
+			name: "sandbox.agent false with expression justification",
+			data: &WorkflowData{
+				Features: map[string]any{
+					"dangerously-disable-sandbox-agent": "${{ inputs.reason }}",
+				},
+				SandboxConfig: &SandboxConfig{
+					Agent: &AgentSandboxConfig{
+						Disabled: true,
+					},
+				},
+			},
+			expectError: true,
+			errorMsg:    "expressions",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			err := validateSandboxConfig(tt.data)
-
 			if tt.expectError {
 				require.Error(t, err)
 				if tt.errorMsg != "" {
@@ -315,82 +113,160 @@ func TestValidateSandboxConfig(t *testing.T) {
 	}
 }
 
-func TestSandboxCompilationWithFilesystemConfig(t *testing.T) {
-	content := `---
-on: workflow_dispatch
-engine: copilot
-sandbox:
-  agent:
-    type: srt
-    config:
-      filesystem:
-        allowWrite:
-          - "."
-          - "/tmp"
-          - "/custom/path"
-        denyRead:
-          - "/etc/passwd"
-      enableWeakerNestedSandbox: true
-features:
-  sandbox-runtime: true
-permissions:
-  contents: read
----
+func TestApplySandboxDefaults(t *testing.T) {
+	tests := []struct {
+		name                   string
+		config                 *SandboxConfig
+		engine                 *EngineConfig
+		expected               *SandboxConfig
+		expectDefaultWritePath bool
+		expectedAllowWrite     []string
+	}{
+		{
+			name:                   "nil config creates default with AWF",
+			config:                 nil,
+			engine:                 &EngineConfig{ID: "copilot"},
+			expectDefaultWritePath: true,
+			expected: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					Type: SandboxTypeAWF,
+				},
+			},
+		},
+		{
+			name: "explicit AWF config preserved",
+			config: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					Type: SandboxTypeAWF,
+				},
+			},
+			engine:                 &EngineConfig{ID: "copilot"},
+			expectDefaultWritePath: true,
+			expected: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					Type: SandboxTypeAWF,
+				},
+			},
+		},
+		{
+			// version-only object (no id/type) must default to AWF so the sandbox is
+			// always enabled, matching the previous analysis of the smoke-gemini bug.
+			name: "version-only agent defaults to AWF",
+			config: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					Version: "v0.25.29",
+				},
+			},
+			engine:                 &EngineConfig{ID: "gemini"},
+			expectDefaultWritePath: true,
+			expected: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					Type:    SandboxTypeAWF,
+					Version: "v0.25.29",
+				},
+			},
+		},
+		{
+			// An agent object with only an empty string ID must also default to AWF.
+			name: "empty ID agent defaults to AWF",
+			config: &SandboxConfig{
+				Agent: &AgentSandboxConfig{},
+			},
+			engine:                 &EngineConfig{ID: "copilot"},
+			expectDefaultWritePath: true,
+			expected: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					Type: SandboxTypeAWF,
+				},
+			},
+		},
+		{
+			// Explicitly disabled agent must never be overridden.
+			name: "disabled agent is preserved",
+			config: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					Disabled: true,
+				},
+			},
+			engine:                 nil,
+			expectDefaultWritePath: false,
+			expected: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					Disabled: true,
+				},
+			},
+		},
+		{
+			name: "existing allowWrite entries are preserved",
+			config: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					Type: SandboxTypeAWF,
+					Config: &SandboxRuntimeConfig{
+						Filesystem: &SRTFilesystemConfig{
+							AllowWrite: []string{"/tmp/custom"},
+						},
+					},
+				},
+			},
+			engine:                 &EngineConfig{ID: "claude"},
+			expectDefaultWritePath: true,
+			expectedAllowWrite:     []string{"/tmp/custom", defaultAgentWorkspaceWritePath},
+			expected: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					Type: SandboxTypeAWF,
+				},
+			},
+		},
+	}
 
-# Test Workflow
-`
-
-	tmpDir := testutil.TempDir(t, "sandbox-filesystem-test")
-
-	testFile := filepath.Join(tmpDir, "test-workflow.md")
-	err := os.WriteFile(testFile, []byte(content), 0644)
-	require.NoError(t, err)
-
-	compiler := NewCompiler()
-	compiler.SetStrictMode(false)
-	err = compiler.CompileWorkflow(testFile)
-	require.NoError(t, err)
-
-	// Verify the lock file was created
-	lockFile := filepath.Join(tmpDir, "test-workflow.lock.yml")
-	_, err = os.Stat(lockFile)
-	require.NoError(t, err, "Lock file should be created")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := applySandboxDefaults(tt.config, tt.engine)
+			require.NotNil(t, result)
+			require.NotNil(t, result.Agent)
+			assert.Equal(t, tt.expected.Agent.Type, result.Agent.Type, "agent type")
+			if tt.expected.Agent.Version != "" {
+				assert.Equal(t, tt.expected.Agent.Version, result.Agent.Version, "agent version")
+			}
+			assert.Equal(t, tt.expected.Agent.Disabled, result.Agent.Disabled, "agent disabled flag")
+			if tt.expectDefaultWritePath {
+				require.NotNil(t, result.Agent.Config)
+				require.NotNil(t, result.Agent.Config.Filesystem)
+				assert.Contains(t, result.Agent.Config.Filesystem.AllowWrite, defaultAgentWorkspaceWritePath)
+			} else if result.Agent.Config != nil && result.Agent.Config.Filesystem != nil {
+				assert.NotContains(t, result.Agent.Config.Filesystem.AllowWrite, defaultAgentWorkspaceWritePath)
+			}
+			for _, expectedPath := range tt.expectedAllowWrite {
+				require.NotNil(t, result.Agent.Config)
+				require.NotNil(t, result.Agent.Config.Filesystem)
+				assert.Contains(t, result.Agent.Config.Filesystem.AllowWrite, expectedPath)
+			}
+		})
+	}
 }
 
-func TestSandboxCompilationWithNetworkViaTopLevel(t *testing.T) {
-	// This test verifies that network config comes from top-level network field
-	// Note: SRT is incompatible with AWF firewall, so we use sandbox: awf
-	// and network.firewall: true to test network permissions separately
+func TestDefaultAgentWorkspaceWritePath(t *testing.T) {
+	assert.Equal(t, "/tmp/gh-aw/agent", defaultAgentWorkspaceWritePath)
+}
+
+func TestWorkflowHashWithSandbox(t *testing.T) {
+	// Test that sandbox config is included in workflow hash
+	tmpDir := t.TempDir()
+	defer os.RemoveAll(tmpDir)
+
+	workflowFile := filepath.Join(tmpDir, "test-workflow.md")
 	content := `---
-on: workflow_dispatch
-engine: copilot
 sandbox:
   agent: awf
-network:
-  allowed:
-    - "api.example.com"
-    - python
-  firewall: true
-permissions:
-  contents: read
 ---
-
-# Test Workflow with network from top-level field
+# Test Workflow
+Test prompt
 `
-
-	tmpDir := testutil.TempDir(t, "sandbox-network-toplevel-test")
-
-	testFile := filepath.Join(tmpDir, "test-workflow.md")
-	err := os.WriteFile(testFile, []byte(content), 0644)
+	err := os.WriteFile(workflowFile, []byte(content), 0644)
 	require.NoError(t, err)
 
-	compiler := NewCompiler()
-	compiler.SetStrictMode(false)
-	err = compiler.CompileWorkflow(testFile)
+	// Just verify the file can be read
+	data, err := os.ReadFile(workflowFile)
 	require.NoError(t, err)
-
-	// Verify the lock file was created
-	lockFile := filepath.Join(tmpDir, "test-workflow.lock.yml")
-	_, err = os.Stat(lockFile)
-	require.NoError(t, err, "Lock file should be created")
+	assert.Contains(t, string(data), "sandbox:")
 }

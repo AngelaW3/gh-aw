@@ -7,12 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"strings"
 
 	"github.com/cli/go-gh/v2/pkg/api"
 	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/repoutil"
+	"github.com/github/gh-aw/pkg/stringutil"
 	"github.com/github/gh-aw/pkg/tty"
 	"github.com/spf13/cobra"
 	"golang.org/x/crypto/nacl/box"
@@ -34,8 +38,6 @@ const publicKeySize = 32 // NaCl box public key size
 
 func newSecretsSetSubcommand() *cobra.Command {
 	var (
-		flagOwner    string
-		flagRepo     string
 		flagValue    string
 		flagValueEnv string
 		flagAPIBase  string
@@ -49,52 +51,47 @@ func newSecretsSetSubcommand() *cobra.Command {
 The secret value can be provided in three ways:
   1. Via the --value flag
   2. Via the --value-from-env flag (reads from environment variable)
-  3. From stdin (if neither flag is provided)
+  3. From stdin (if neither flag is provided)`,
+		Example: `  # From stdin (uses current repository)
+  gh aw secrets set MY_SECRET
 
-Examples:
-  # From stdin
-  gh aw secrets set MY_SECRET --owner myorg --repo myrepo
+  # Specify target repository
+  gh aw secrets set MY_SECRET --repo myorg/myrepo
 
   # From flag
-  gh aw secrets set MY_SECRET --value "secret123" --owner myorg --repo myrepo
+  gh aw secrets set MY_SECRET --value "secret123" --repo myorg/myrepo
 
   # From environment variable
   export MY_TOKEN="secret123"
-  gh aw secrets set MY_SECRET --value-from-env MY_TOKEN --owner myorg --repo myrepo`,
+  gh aw secrets set MY_SECRET --value-from-env MY_TOKEN --repo myorg/myrepo`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			secretName := args[0]
 			secretSetLog.Printf("Setting repository secret: name=%s", secretName)
 
-			// Determine target repository: explicit --owner/--repo or current repo by default
-			var owner, repo string
-			if flagOwner != "" || flagRepo != "" {
-				// Both must be provided together when overriding the target repository
-				if flagOwner == "" || flagRepo == "" {
-					return fmt.Errorf("both --owner and --repo must be specified together when overriding the target repository")
-				}
-				owner, repo = flagOwner, flagRepo
-				secretSetLog.Printf("Using explicit repository: %s/%s", owner, repo)
+			// Determine target repository: explicit --repo or current repo by default
+			flagRepo, _ := cmd.Flags().GetString("repo")
+			var repoSlug string
+			if flagRepo != "" {
+				repoSlug = flagRepo
+				secretSetLog.Printf("Using explicit repository: %s", repoSlug)
 			} else {
-				repoSlug, err := GetCurrentRepoSlug()
+				var err error
+				repoSlug, err = GetCurrentRepoSlug()
 				if err != nil {
 					secretSetLog.Printf("Failed to detect current repository: %v", err)
 					return fmt.Errorf("failed to detect current repository: %w", err)
 				}
-				var splitErr error
-				owner, repo, splitErr = SplitRepoSlug(repoSlug)
-				if splitErr != nil {
-					return fmt.Errorf("invalid current repository slug %q: %w", repoSlug, splitErr)
-				}
-				secretSetLog.Printf("Using current repository: %s/%s", owner, repo)
+				secretSetLog.Printf("Using current repository: %s", repoSlug)
+			}
+
+			owner, repo, splitErr := repoutil.SplitRepoSlug(repoSlug)
+			if splitErr != nil {
+				return fmt.Errorf("invalid repository slug %q: %w", repoSlug, splitErr)
 			}
 
 			// Create GitHub REST client using go-gh
-			opts := api.ClientOptions{}
-			if flagAPIBase != "" {
-				opts.Host = strings.TrimPrefix(strings.TrimPrefix(flagAPIBase, "https://"), "http://")
-			}
-			client, err := api.NewRESTClient(opts)
+			client, err := api.NewRESTClient(secretSetClientOptions(flagAPIBase))
 			if err != nil {
 				return fmt.Errorf("cannot create GitHub client: %w", err)
 			}
@@ -117,13 +114,50 @@ Examples:
 		},
 	}
 
-	cmd.Flags().StringVar(&flagOwner, "owner", "", "GitHub repository owner or organization (defaults to current repository)")
-	cmd.Flags().StringVar(&flagRepo, "repo", "", "GitHub repository name (defaults to current repository)")
-	cmd.Flags().StringVar(&flagValue, "value", "", "Secret value (if empty, read from stdin)")
+	addRepoFlag(cmd)
+	cmd.Flags().StringVar(&flagValue, "value", "", "Secret value (if not provided, prompts interactively in a terminal or reads from stdin)")
 	cmd.Flags().StringVar(&flagValueEnv, "value-from-env", "", "Environment variable to read secret value from")
 	cmd.Flags().StringVar(&flagAPIBase, "api-url", "", "GitHub API base URL (default: https://api.github.com or $GITHUB_API_URL)")
 
 	return cmd
+}
+
+func secretSetClientOptions(apiBase string) api.ClientOptions {
+	opts := api.ClientOptions{
+		Timeout: constants.DefaultHTTPClientTimeout,
+	}
+	if apiBase != "" {
+		opts.Host = normalizeSecretSetAPIHost(apiBase)
+	}
+	return opts
+}
+
+func normalizeSecretSetAPIHost(apiBase string) string {
+	raw := strings.TrimSpace(apiBase)
+	if raw == "" {
+		return ""
+	}
+
+	candidates := []string{raw}
+	if !strings.Contains(raw, "://") {
+		candidates = append(candidates, "https://"+raw)
+	}
+	for _, candidate := range candidates {
+		parsed, err := url.Parse(candidate)
+		if err != nil || parsed.Hostname() == "" {
+			continue
+		}
+		if parsed.Hostname() == "api.github.com" {
+			return "github.com"
+		}
+		return parsed.Hostname()
+	}
+
+	legacy := stringutil.ExtractDomainFromURL(raw)
+	if legacy == "api.github.com" {
+		return "github.com"
+	}
+	return legacy
 }
 
 func resolveSecretValueForSet(fromEnv, fromFlag string) (string, error) {
@@ -225,10 +259,8 @@ func encryptWithPublicKey(publicKeyB64, plaintext string) (string, error) {
 		return "", fmt.Errorf("unexpected public key length: %d, expected %d", len(raw), publicKeySize)
 	}
 
-	var pk [publicKeySize]byte
-	copy(pk[:], raw)
-
-	ciphertext, err := box.SealAnonymous(nil, []byte(plaintext), &pk, rand.Reader)
+	pk := (*[publicKeySize]byte)(raw[:publicKeySize])
+	ciphertext, err := box.SealAnonymous(nil, []byte(plaintext), pk, rand.Reader)
 	if err != nil {
 		return "", fmt.Errorf("nacl encryption failed: %w", err)
 	}

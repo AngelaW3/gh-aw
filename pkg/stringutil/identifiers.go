@@ -3,7 +3,11 @@ package stringutil
 import (
 	"path/filepath"
 	"strings"
+
+	"github.com/github/gh-aw/pkg/logger"
 )
+
+var identifiersLog = logger.New("stringutil:identifiers")
 
 // NormalizeWorkflowName removes .md and .lock.yml extensions from workflow names.
 // This is used to standardize workflow identifiers regardless of the file format.
@@ -24,36 +28,41 @@ import (
 //	NormalizeWorkflowName("my.workflow.md")            // returns "my.workflow"
 func NormalizeWorkflowName(name string) string {
 	// Remove .lock.yml extension first (longer extension)
-	if strings.HasSuffix(name, ".lock.yml") {
-		return strings.TrimSuffix(name, ".lock.yml")
+	if before, ok := strings.CutSuffix(name, ".lock.yml"); ok {
+		return before
 	}
 
 	// Remove .md extension
-	if strings.HasSuffix(name, ".md") {
-		return strings.TrimSuffix(name, ".md")
+	if before, ok := strings.CutSuffix(name, ".md"); ok {
+		return before
 	}
 
 	return name
 }
 
-// NormalizeSafeOutputIdentifier converts dashes to underscores for safe output identifiers.
-// This standardizes identifier format from the user-facing dash-separated format
-// to the internal underscore-separated format used in safe outputs configuration.
+// NormalizeSafeOutputIdentifier converts dashes and periods to underscores for safe output
+// identifiers. This standardizes identifier format to the internal underscore-separated
+// format used in safe outputs configuration and MCP tool names.
 //
-// Both dash-separated and underscore-separated formats are valid inputs.
-// This function simply standardizes to the internal representation.
+// Both dash-separated and underscore-separated formats are valid inputs. Periods are
+// also replaced because MCP tool names must match ^[a-zA-Z0-9_-]+$ and periods are
+// not permitted. Workflow names such as "executor-workflow.agent" (where ".agent" is a
+// filename extension convention) would otherwise produce an invalid tool name.
 //
 // This function performs normalization only - it assumes the input is already
 // a valid identifier and does NOT perform character validation or sanitization.
 //
 // Examples:
 //
-//	NormalizeSafeOutputIdentifier("create-issue")      // returns "create_issue"
-//	NormalizeSafeOutputIdentifier("create_issue")      // returns "create_issue" (unchanged)
-//	NormalizeSafeOutputIdentifier("add-comment")       // returns "add_comment"
-//	NormalizeSafeOutputIdentifier("update-pr")         // returns "update_pr"
+//	NormalizeSafeOutputIdentifier("create-issue")          // returns "create_issue"
+//	NormalizeSafeOutputIdentifier("create_issue")          // returns "create_issue" (unchanged)
+//	NormalizeSafeOutputIdentifier("add-comment")           // returns "add_comment"
+//	NormalizeSafeOutputIdentifier("update-pr")             // returns "update_pr"
+//	NormalizeSafeOutputIdentifier("executor-workflow.agent") // returns "executor_workflow_agent"
 func NormalizeSafeOutputIdentifier(identifier string) string {
-	return strings.ReplaceAll(identifier, "-", "_")
+	result := strings.ReplaceAll(identifier, "-", "_")
+	result = strings.ReplaceAll(result, ".", "_")
+	return result
 }
 
 // MarkdownToLockFile converts a workflow markdown file path to its compiled lock file path.
@@ -75,7 +84,9 @@ func MarkdownToLockFile(mdPath string) string {
 	}
 
 	cleaned := filepath.Clean(mdPath)
-	return strings.TrimSuffix(cleaned, ".md") + ".lock.yml"
+	lockPath := strings.TrimSuffix(cleaned, ".md") + ".lock.yml"
+	identifiersLog.Printf("MarkdownToLockFile: %s -> %s", mdPath, lockPath)
+	return lockPath
 }
 
 // LockFileToMarkdown converts a compiled lock file path back to its markdown source path.
@@ -97,31 +108,7 @@ func LockFileToMarkdown(lockPath string) string {
 	}
 
 	cleaned := filepath.Clean(lockPath)
-	return strings.TrimSuffix(cleaned, ".lock.yml") + ".md"
-}
-
-// IsAgenticWorkflow returns true if the file path is an agentic workflow file.
-// Agentic workflows end with .md.
-//
-// Examples:
-//
-//	IsAgenticWorkflow("test.md")                                // returns true
-//	IsAgenticWorkflow("weekly-research.md")                     // returns true
-//	IsAgenticWorkflow(".github/workflows/workflow.md")          // returns true
-//	IsAgenticWorkflow("test.lock.yml")                          // returns false
-func IsAgenticWorkflow(path string) bool {
-	// Must end with .md
-	return strings.HasSuffix(path, ".md")
-}
-
-// IsLockFile returns true if the file path is a compiled lock file.
-// Lock files end with .lock.yml and are compiled from agentic workflows.
-//
-// Examples:
-//
-//	IsLockFile("test.lock.yml")                                 // returns true
-//	IsLockFile(".github/workflows/workflow.lock.yml")           // returns true
-//	IsLockFile("test.md")                                       // returns false
-func IsLockFile(path string) bool {
-	return strings.HasSuffix(path, ".lock.yml")
+	mdPath := strings.TrimSuffix(cleaned, ".lock.yml") + ".md"
+	identifiersLog.Printf("LockFileToMarkdown: %s -> %s", lockPath, mdPath)
+	return mdPath
 }

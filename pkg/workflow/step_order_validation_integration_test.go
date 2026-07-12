@@ -58,7 +58,6 @@ This workflow has a secret reference and safe-outputs.
 
 	// Find the positions of key steps
 	redactPos := strings.Index(contentStr, "name: Redact secrets in logs")
-	uploadSafeOutputsPos := strings.Index(contentStr, "name: Upload Safe Outputs")
 	uploadAgentArtifactsPos := strings.Index(contentStr, "name: Upload agent artifacts")
 
 	// Verify that redact step comes before upload steps
@@ -66,15 +65,19 @@ This workflow has a secret reference and safe-outputs.
 		t.Error("Secret redaction step not found in generated workflow")
 	}
 
-	if uploadSafeOutputsPos > 0 && redactPos > uploadSafeOutputsPos {
-		t.Error("Secret redaction step should come BEFORE Upload Safe Outputs")
+	// Upload Safe Outputs is now merged into the unified agent artifact; verify
+	// the old separate step no longer appears. Use the exact step-list prefix and
+	// newline suffix so we don't accidentally match "Upload Safe Outputs Items" (the
+	// safe_outputs-job manifest upload) or "Upload Safe Outputs Assets".
+	if strings.Contains(contentStr, "- name: Upload Safe Outputs\n") {
+		t.Error("Upload Safe Outputs should be removed (merged into unified agent artifact)")
 	}
 
 	if uploadAgentArtifactsPos > 0 && redactPos > uploadAgentArtifactsPos {
 		t.Error("Secret redaction step should come BEFORE Upload agent artifacts")
 	}
 
-	if redactPos > uploadSafeOutputsPos || redactPos > uploadAgentArtifactsPos {
+	if redactPos > uploadAgentArtifactsPos {
 		t.Error("Secret redaction must happen before artifact uploads")
 	}
 }
@@ -171,18 +174,18 @@ This workflow uploads artifacts.
 
 	contentStr := string(content)
 
-	// Verify common upload paths are present and under /tmp/gh-aw/ or /opt/gh-aw/
+	// Verify common upload paths are present and under /tmp/gh-aw/ or ${RUNNER_TEMP}/gh-aw/
 	uploadPaths := []string{
-		"/opt/gh-aw/safeoutputs/outputs.jsonl",
+		"${RUNNER_TEMP}/gh-aw/safeoutputs/outputs.jsonl",
 		"/tmp/gh-aw/agent-stdio.log",
 		"/tmp/gh-aw/mcp-logs/",
 	}
 
 	for _, path := range uploadPaths {
 		if strings.Contains(contentStr, path) {
-			// Verify it's under /tmp/gh-aw/ or /opt/gh-aw/ (scannable paths)
-			if !strings.HasPrefix(path, "/tmp/gh-aw/") && !strings.HasPrefix(path, "/opt/gh-aw/") {
-				t.Errorf("Upload path %s is not under /tmp/gh-aw/ or /opt/gh-aw/ and won't be scanned", path)
+			// Verify it's under /tmp/gh-aw/ or ${RUNNER_TEMP}/gh-aw/ (scannable paths)
+			if !strings.HasPrefix(path, "/tmp/gh-aw/") && !strings.HasPrefix(path, "${RUNNER_TEMP}/gh-aw/") {
+				t.Errorf("Upload path %s is not under /tmp/gh-aw/ or ${RUNNER_TEMP}/gh-aw/ and won't be scanned", path)
 			}
 		}
 	}

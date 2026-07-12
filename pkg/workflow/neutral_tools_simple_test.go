@@ -3,6 +3,7 @@
 package workflow
 
 import (
+	"slices"
 	"testing"
 )
 
@@ -24,14 +25,14 @@ func TestNeutralToolsExpandsToClaudeTools(t *testing.T) {
 	// Test with safe outputs that require git commands
 	safeOutputs := &SafeOutputsConfig{
 		CreatePullRequests: &CreatePullRequestsConfig{
-			BaseSafeOutputConfig: BaseSafeOutputConfig{Max: 1},
+			BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
 		},
 	}
 
 	// Extract cache-memory config
 	compiler := NewCompiler()
 	cacheMemoryConfig, _ := compiler.extractCacheMemoryConfigFromMap(neutralTools)
-	result := engine.computeAllowedClaudeToolsString(neutralTools, safeOutputs, cacheMemoryConfig)
+	result := engine.computeAllowedClaudeToolsString(neutralTools, safeOutputs, cacheMemoryConfig, nil, nil)
 
 	// Verify that neutral tools are converted to Claude tools
 	expectedTools := []string{
@@ -86,7 +87,7 @@ func TestNeutralToolsWithoutSafeOutputs(t *testing.T) {
 	// Extract cache-memory config
 	compiler := NewCompiler()
 	cacheMemoryConfig, _ := compiler.extractCacheMemoryConfigFromMap(neutralTools)
-	result := engine.computeAllowedClaudeToolsString(neutralTools, nil, cacheMemoryConfig)
+	result := engine.computeAllowedClaudeToolsString(neutralTools, nil, cacheMemoryConfig, nil, nil)
 
 	// Should include converted neutral tools
 	expectedTools := []string{
@@ -122,12 +123,7 @@ func TestNeutralToolsWithoutSafeOutputs(t *testing.T) {
 // Helper function to check if a tool is present in the comma-separated result
 func containsTool(result, tool string) bool {
 	tools := splitTools(result)
-	for _, t := range tools {
-		if t == tool {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(tools, tool)
 }
 
 func splitTools(result string) []string {

@@ -4,38 +4,37 @@
 //
 // This file generates the complete setup sequence for MCP servers in GitHub Actions
 // workflows. It orchestrates the initialization of all MCP tools including built-in
-// servers (GitHub, Playwright, safe-outputs, safe-inputs) and custom HTTP/stdio
+// servers (GitHub, Playwright, safe-outputs, mcp-scripts) and custom HTTP/stdio
 // MCP servers.
 //
 // Key responsibilities:
 //   - Identifying and collecting MCP tools from workflow configuration
 //   - Generating Docker image download steps
 //   - Installing gh-aw extension for agentic-workflows tool
-//   - Setting up safe-outputs MCP server (config, API key, HTTP server)
-//   - Setting up safe-inputs MCP server (config, tool files, HTTP server)
-//   - Starting Serena MCP server in local mode
+//   - Setting up safe-outputs MCP server runtime files and container config
+//   - Setting up mcp-scripts MCP server (config, tool files, HTTP server)
 //   - Starting the MCP gateway with proper environment variables
 //   - Rendering MCP configuration for the selected AI engine
 //
 // Setup sequence:
 //  1. Download required Docker images
 //  2. Install gh-aw extension (if agentic-workflows enabled)
-//  3. Write safe-outputs config files (config.json, tools.json, validation.json)
-//  4. Generate and start safe-outputs HTTP server
-//  5. Setup safe-inputs config and tool files (JavaScript, Python, Shell, Go)
-//  6. Generate and start safe-inputs HTTP server
-//  7. Start Serena local mode server
-//  8. Start MCP gateway with all environment variables
-//  9. Render engine-specific MCP configuration
+//  3. Write safe-outputs config.json (may contain template expressions; kept small)
+//  4. Write safe-outputs tools.json and validation.json (large, no template expressions)
+//  5. Prepare safe-outputs runtime files for containerized MCP execution
+//  6. Setup mcp-scripts config and tool files (JavaScript, Python, Shell, Go)
+//  7. Generate and start mcp-scripts HTTP server
+//  8. Start MCP Gateway with all environment variables
+
+// 10. Render engine-specific MCP configuration
 //
 // MCP tools supported:
 //   - github: GitHub API access via MCP (local Docker or remote hosted)
 //   - playwright: Browser automation with Playwright
 //   - safe-outputs: Controlled output storage for AI agents
-//   - safe-inputs: Custom tool execution with secret passthrough
+//   - mcp-scripts: Custom tool execution with secret passthrough
 //   - cache-memory: Memory/knowledge base management
 //   - agentic-workflows: Workflow execution via gh-aw
-//   - serena: Local Serena search functionality
 //   - Custom HTTP/stdio MCP servers
 //
 // Gateway modes:
@@ -47,78 +46,54 @@
 //   - mcp_environment.go: Environment variable collection
 //   - mcp_renderer.go: MCP configuration YAML rendering
 //   - safe_outputs.go: Safe outputs server configuration
-//   - safe_inputs.go: Safe inputs server configuration
+//   - mcp_scripts.go: MCP Scripts server configuration
 //
 // Example workflow setup:
 //   - Download Docker images
-//   - Write safe-outputs config to /opt/gh-aw/safeoutputs/
-//   - Start safe-outputs HTTP server on port 3001
-//   - Write safe-inputs config to /opt/gh-aw/safe-inputs/
-//   - Start safe-inputs HTTP server on port 3000
-//   - Start MCP gateway on port 80
+//   - Write safe-outputs config to ${RUNNER_TEMP}/gh-aw/safeoutputs/
+//   - Mount safe-outputs runtime files into the gh-aw node MCP container
+//   - Write mcp-scripts config to ${RUNNER_TEMP}/gh-aw/mcp-scripts/
+//   - Start mcp-scripts HTTP server on port 3000
+//   - Start MCP Gateway (default port 8080)
 //   - Render MCP config based on engine (copilot/claude/codex/custom)
 package workflow
 
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/setutil"
 	"github.com/github/gh-aw/pkg/sliceutil"
 )
 
 var mcpSetupGeneratorLog = logger.New("workflow:mcp_setup_generator")
 
 // generateMCPSetup generates the MCP server configuration setup
-func (c *Compiler) generateMCPSetup(yaml *strings.Builder, tools map[string]any, engine CodingAgentEngine, workflowData *WorkflowData) {
+func (c *Compiler) generateMCPSetup(yaml *strings.Builder, tools map[string]any, engine CodingAgentEngine, workflowData *WorkflowData) error {
 	mcpSetupGeneratorLog.Print("Generating MCP server configuration setup")
-	// Collect tools that need MCP server configuration
-	var mcpTools []string
-
-	// Check if workflowData is valid before accessing its fields
 	if workflowData == nil {
-		return
+		return nil
 	}
 
-	workflowTools := workflowData.Tools
-
-	for toolName, toolValue := range workflowTools {
-		// Skip if the tool is explicitly disabled (set to false)
-		if toolValue == false {
-			continue
-		}
-		// Standard MCP tools
-		if toolName == "github" || toolName == "playwright" || toolName == "serena" || toolName == "cache-memory" || toolName == "agentic-workflows" {
-			mcpTools = append(mcpTools, toolName)
-		} else if mcpConfig, ok := toolValue.(map[string]any); ok {
-			// Check if it's explicitly marked as MCP type in the new format
-			if hasMcp, _ := hasMCPConfig(mcpConfig); hasMcp {
-				mcpTools = append(mcpTools, toolName)
-			}
-		}
-	}
-
-	// Check if safe-outputs is enabled and add to MCP tools
-	if HasSafeOutputsEnabled(workflowData.SafeOutputs) {
-		mcpTools = append(mcpTools, "safe-outputs")
-	}
-
-	// Check if safe-inputs is configured and feature flag is enabled, add to MCP tools
-	if IsSafeInputsEnabled(workflowData.SafeInputs, workflowData) {
-		mcpTools = append(mcpTools, "safe-inputs")
-	}
+	mcpTools := collectMCPTools(workflowData)
 
 	// Populate dispatch-workflow file mappings before generating config
 	// This ensures workflow_files is available in the config.json
 	populateDispatchWorkflowFiles(workflowData, c.markdownPath)
 
-	// Generate safe-outputs configuration once to avoid duplicate computation
-	var safeOutputConfig string
-	if HasSafeOutputsEnabled(workflowData.SafeOutputs) {
-		safeOutputConfig = generateSafeOutputsConfig(workflowData)
+	// Populate call-workflow file mappings before generating config
+	// This ensures workflow_files is available in the config.json
+	populateCallWorkflowFiles(workflowData, c.markdownPath)
+
+	safeOutputConfig, err := generateSafeOutputsConfigIfEnabled(workflowData)
+	if err != nil {
+		return fmt.Errorf("safe outputs setup preparation failed: %w", err)
 	}
 
 	// Sort tools to ensure stable code generation
@@ -135,597 +110,802 @@ func (c *Compiler) generateMCPSetup(yaml *strings.Builder, tools map[string]any,
 	dockerImages := collectDockerImages(tools, workflowData, c.actionMode)
 	generateDownloadDockerImagesStep(yaml, dockerImages)
 
-	// If no MCP tools, no configuration needed
-	if len(mcpTools) == 0 {
+	// If no MCP tools, skip setup unless the engine still needs MCP gateway/config bootstrap.
+	// Codex with AWF firewall enabled requires MCP config generation to set its OpenAI proxy
+	// provider, even when no MCP tools are configured (e.g. threat-detection jobs).
+	needsSetupWithoutMCPTools := len(mcpTools) == 0 && engine.GetID() == "codex" && isFirewallEnabled(workflowData)
+	if len(mcpTools) == 0 && !needsSetupWithoutMCPTools {
 		mcpSetupGeneratorLog.Print("No MCP tools configured, skipping MCP setup")
+		return nil
+	}
+
+	hasAgenticWorkflows := slices.Contains(mcpTools, "agentic-workflows")
+	generateAgenticWorkflowsInstallStep(c, yaml, hasAgenticWorkflows, workflowData)
+
+	generateSafeOutputsSetup(c, yaml, safeOutputConfig, workflowData)
+	if err := generateMCPScriptsSetup(yaml, workflowData); err != nil {
+		return fmt.Errorf("failed to generate mcp-scripts setup YAML: %w", err)
+	}
+	return generateMCPGatewaySetup(yaml, tools, mcpTools, engine, workflowData, hasAgenticWorkflows)
+}
+
+func collectMCPTools(workflowData *WorkflowData) []string {
+	var mcpTools []string
+	for toolName, toolValue := range workflowData.Tools {
+		if toolValue == false {
+			continue
+		}
+		if toolName == "github" && isGitHubCLIModeEnabled(workflowData) {
+			mcpSetupGeneratorLog.Print("Skipping GitHub MCP server registration: tools.github.mode is gh-proxy")
+			continue
+		}
+		if toolName == "github" || toolName == "playwright" || toolName == "cache-memory" || toolName == "agentic-workflows" {
+			// Playwright in CLI mode is not an MCP server; skip it here.
+			if toolName == "playwright" && isPlaywrightCLIMode(workflowData.Tools) {
+				mcpSetupGeneratorLog.Print("Skipping playwright MCP registration: tools.playwright.mode is cli")
+				continue
+			}
+			mcpTools = append(mcpTools, toolName)
+			continue
+		}
+		if mcpConfig, ok := toolValue.(map[string]any); ok {
+			if hasMcp, _ := hasMCPConfig(mcpConfig); hasMcp {
+				mcpTools = append(mcpTools, toolName)
+			}
+		}
+	}
+	if HasSafeOutputsEnabled(workflowData.SafeOutputs) {
+		mcpTools = append(mcpTools, "safe-outputs")
+	}
+	if IsMCPScriptsEnabled(workflowData.MCPScripts) {
+		mcpTools = append(mcpTools, "mcp-scripts")
+	}
+	return mcpTools
+}
+
+func generateSafeOutputsConfigIfEnabled(workflowData *WorkflowData) (string, error) {
+	if !HasSafeOutputsEnabled(workflowData.SafeOutputs) {
+		return "", nil
+	}
+	safeOutputConfig, err := generateSafeOutputsConfig(workflowData)
+	if err != nil {
+		return "", fmt.Errorf("failed to generate safe outputs config: %w", err)
+	}
+	return safeOutputConfig, nil
+}
+
+func generateAgenticWorkflowsInstallStep(c *Compiler, yaml *strings.Builder, hasAgenticWorkflows bool, workflowData *WorkflowData) {
+	if !hasAgenticWorkflows {
 		return
 	}
 
-	// Install gh-aw extension if agentic-workflows tool is enabled
-	hasAgenticWorkflows := false
-	for _, toolName := range mcpTools {
-		if toolName == "agentic-workflows" {
-			hasAgenticWorkflows = true
-			break
-		}
+	cliVersion := resolveAgenticWorkflowsCLIVersion(c, workflowData)
+	effectiveToken := getEffectiveGitHubToken("")
+	actionRepo := GitHubActionsOrgRepo + "/setup-cli"
+	installStep, err := generateGhAwSetupStep(ghAwSetupStepConfig{
+		actionMode:           c.actionMode,
+		cliVersion:           cliVersion,
+		actionRepo:           actionRepo,
+		fallbackActionRefTag: cliVersion,
+		workflowData:         workflowData,
+		withFields: map[string]string{
+			"github-token": effectiveToken,
+		},
+	})
+	if err != nil {
+		mcpSetupGeneratorLog.Printf("Failed to resolve pinned setup-cli action reference for %s@%s: %v", actionRepo, cliVersion, err)
 	}
-
-	// Check if shared/mcp/gh-aw.md is imported (which already installs gh-aw)
-	hasGhAwImport := false
-	for _, importPath := range workflowData.ImportedFiles {
-		if strings.Contains(importPath, "shared/mcp/gh-aw.md") {
-			hasGhAwImport = true
-			break
-		}
+	for _, line := range installStep {
+		yaml.WriteString(line + "\n")
 	}
+	yaml.WriteString("      - name: Copy gh-aw binary for MCP server\n")
+	yaml.WriteString("        run: |\n")
+	yaml.WriteString("          gh aw --version\n")
+	yaml.WriteString("          # Copy the gh-aw binary to ${RUNNER_TEMP}/gh-aw for MCP server containerization\n")
+	yaml.WriteString("          mkdir -p \"${RUNNER_TEMP}/gh-aw\"\n")
+	yaml.WriteString("          GH_AW_BIN=\"\"\n")
+	yaml.WriteString("          GH_AW_BIN=$(command -v gh-aw 2>/dev/null) || true\n")
+	yaml.WriteString("          if [ -z \"$GH_AW_BIN\" ]; then\n")
+	yaml.WriteString("            GH_AW_BIN=$(find \"${HOME}/.local/share/gh/extensions/gh-aw\" -name 'gh-aw' -type f 2>/dev/null | head -1) || true\n")
+	yaml.WriteString("          fi\n")
+	yaml.WriteString("          if [ -z \"$GH_AW_BIN\" ] && [ -n \"${GH_CONFIG_DIR:-}\" ]; then\n")
+	yaml.WriteString("            GH_AW_BIN=$(find \"${GH_CONFIG_DIR}/extensions/gh-aw\" -name 'gh-aw' -type f 2>/dev/null | head -1) || true\n")
+	yaml.WriteString("          fi\n")
+	yaml.WriteString("          if [ -z \"$GH_AW_BIN\" ] && [ -f \"${GITHUB_WORKSPACE}/gh-aw\" ]; then\n")
+	yaml.WriteString("            GH_AW_BIN=\"${GITHUB_WORKSPACE}/gh-aw\"\n")
+	yaml.WriteString("          fi\n")
+	yaml.WriteString("          if [ -n \"$GH_AW_BIN\" ] && [ -f \"$GH_AW_BIN\" ]; then\n")
+	yaml.WriteString("            cp \"$GH_AW_BIN\" \"${RUNNER_TEMP}/gh-aw/gh-aw\"\n")
+	yaml.WriteString("            chmod +x \"${RUNNER_TEMP}/gh-aw/gh-aw\"\n")
+	yaml.WriteString("            echo \"Copied gh-aw binary to ${RUNNER_TEMP}/gh-aw/gh-aw\"\n")
+	yaml.WriteString("          else\n")
+	yaml.WriteString("            echo \"::error::Failed to find gh-aw binary for MCP server\"\n")
+	yaml.WriteString("            exit 1\n")
+	yaml.WriteString("          fi\n")
+}
 
-	if hasAgenticWorkflows && hasGhAwImport {
-		mcpSetupGeneratorLog.Print("Skipping gh-aw extension installation step (provided by shared/mcp/gh-aw.md import)")
+func resolveAgenticWorkflowsCLIVersion(c *Compiler, workflowData *WorkflowData) string {
+	cliVersion := c.actionTag
+	if cliVersion == "" {
+		cliVersion = getActionTagFromFeatures(workflowData)
 	}
+	if cliVersion == "" {
+		cliVersion = c.version
+	}
+	// "dev" and empty versions are not valid release pins; fall back to the
+	// current compiler runtime version so setup-cli always receives a concrete
+	// pinned release tag in non-dev modes.
+	if cliVersion == "" || cliVersion == "dev" {
+		cliVersion = getDefaultGhAWRuntimeVersion()
+	}
+	return cliVersion
+}
 
-	// Only install gh-aw if needed and not already provided by imports
-	if hasAgenticWorkflows && !hasGhAwImport {
-		// Use effective token with precedence: top-level github-token > default
-		effectiveToken := getEffectiveGitHubToken("", workflowData.GitHubToken)
+func getActionTagFromFeatures(workflowData *WorkflowData) string {
+	if workflowData == nil || workflowData.Features == nil {
+		return ""
+	}
+	actionTagVal, exists := workflowData.Features["action-tag"]
+	if !exists {
+		return ""
+	}
+	actionTagStr, ok := actionTagVal.(string)
+	if !ok || actionTagStr == "" {
+		return ""
+	}
+	return actionTagStr
+}
 
-		yaml.WriteString("      - name: Install gh-aw extension\n")
+func generateSafeOutputsSetup(c *Compiler, yaml *strings.Builder, safeOutputConfig string, workflowData *WorkflowData) {
+	if !HasSafeOutputsEnabled(workflowData.SafeOutputs) {
+		return
+	}
+	yaml.WriteString("      - name: Generate Safe Outputs Config\n")
+	sanitizedConfig, envKeys, envValues := buildSafeOutputsConfigRuntimeData(safeOutputConfig)
+	if len(envKeys) > 0 {
 		yaml.WriteString("        env:\n")
-		fmt.Fprintf(yaml, "          GH_TOKEN: %s\n", effectiveToken)
-		yaml.WriteString("        run: |\n")
-		yaml.WriteString("          # Check if gh-aw extension is already installed\n")
-		yaml.WriteString("          if gh extension list | grep -q \"github/gh-aw\"; then\n")
-		yaml.WriteString("            echo \"gh-aw extension already installed, upgrading...\"\n")
-		yaml.WriteString("            gh extension upgrade gh-aw || true\n")
-		yaml.WriteString("          else\n")
-		yaml.WriteString("            echo \"Installing gh-aw extension...\"\n")
-		yaml.WriteString("            gh extension install github/gh-aw\n")
-		yaml.WriteString("          fi\n")
-		yaml.WriteString("          gh aw --version\n")
-		yaml.WriteString("          # Copy the gh-aw binary to /opt/gh-aw for MCP server containerization\n")
-		yaml.WriteString("          mkdir -p /opt/gh-aw\n")
-		yaml.WriteString("          GH_AW_BIN=$(which gh-aw 2>/dev/null || find ~/.local/share/gh/extensions/gh-aw -name 'gh-aw' -type f 2>/dev/null | head -1)\n")
-		yaml.WriteString("          if [ -n \"$GH_AW_BIN\" ] && [ -f \"$GH_AW_BIN\" ]; then\n")
-		yaml.WriteString("            cp \"$GH_AW_BIN\" /opt/gh-aw/gh-aw\n")
-		yaml.WriteString("            chmod +x /opt/gh-aw/gh-aw\n")
-		yaml.WriteString("            echo \"Copied gh-aw binary to /opt/gh-aw/gh-aw\"\n")
-		yaml.WriteString("          else\n")
-		yaml.WriteString("            echo \"::error::Failed to find gh-aw binary for MCP server\"\n")
-		yaml.WriteString("            exit 1\n")
-		yaml.WriteString("          fi\n")
+		writeStepEnvVars(yaml, envKeys, envValues)
+	}
+	yaml.WriteString("        run: |\n")
+	yaml.WriteString("          mkdir -p \"${RUNNER_TEMP}/gh-aw/safeoutputs\"\n")
+	yaml.WriteString("          mkdir -p /tmp/gh-aw/safeoutputs\n")
+	yaml.WriteString("          mkdir -p /tmp/gh-aw/mcp-logs/safeoutputs\n")
+	if workflowData.SafeOutputs != nil && workflowData.SafeOutputs.UploadArtifact != nil {
+		yaml.WriteString("          mkdir -p \"${RUNNER_TEMP}/gh-aw/safeoutputs/upload-artifacts\"\n")
+	}
+	if workflowData.SafeOutputs != nil && workflowData.SafeOutputs.UploadAssets != nil {
+		yaml.WriteString("          mkdir -p \"${RUNNER_TEMP}/gh-aw/safeoutputs/assets\"\n")
 	}
 
-	// Write safe-outputs MCP server if enabled
-	if HasSafeOutputsEnabled(workflowData.SafeOutputs) {
-		// Step 1: Write config files (config.json, tools.json, validation.json)
-		yaml.WriteString("      - name: Write Safe Outputs Config\n")
-		yaml.WriteString("        run: |\n")
-		yaml.WriteString("          mkdir -p /opt/gh-aw/safeoutputs\n")
-		yaml.WriteString("          mkdir -p /tmp/gh-aw/safeoutputs\n")
-		yaml.WriteString("          mkdir -p /tmp/gh-aw/mcp-logs/safeoutputs\n")
+	delimiter := GenerateHeredocDelimiterFromContent("SAFE_OUTPUTS_CONFIG", sanitizedConfig)
+	if safeOutputConfig != "" {
+		yaml.WriteString("          cat > \"${RUNNER_TEMP}/gh-aw/safeoutputs/config.json\" << '" + delimiter + "'\n")
+		yaml.WriteString("          " + sanitizedConfig + "\n")
+		yaml.WriteString("          " + delimiter + "\n")
+	}
 
-		// Write the safe-outputs configuration to config.json
-		if safeOutputConfig != "" {
-			yaml.WriteString("          cat > /opt/gh-aw/safeoutputs/config.json << 'EOF'\n")
-			yaml.WriteString("          " + safeOutputConfig + "\n")
-			yaml.WriteString("          EOF\n")
-		}
+	toolsMetaJSON, err := generateToolsMetaJSON(workflowData, c.markdownPath)
+	if err != nil {
+		mcpSetupGeneratorLog.Printf("Error generating tools meta JSON: %v", err)
+		toolsMetaJSON = `{"description_suffixes":{},"repo_params":{},"dynamic_tools":[]}`
+	}
 
-		// Generate and write the filtered tools.json file
-		filteredToolsJSON, err := generateFilteredToolsJSON(workflowData, c.markdownPath)
-		if err != nil {
-			mcpSetupGeneratorLog.Printf("Error generating filtered tools JSON: %v", err)
-			// Fall back to empty array on error
-			filteredToolsJSON = "[]"
-		}
-		yaml.WriteString("          cat > /opt/gh-aw/safeoutputs/tools.json << 'EOF'\n")
-		// Write each line of the indented JSON with proper YAML indentation
-		for _, line := range strings.Split(filteredToolsJSON, "\n") {
-			yaml.WriteString("          " + line + "\n")
-		}
-		yaml.WriteString("          EOF\n")
-
-		// Generate and write the validation configuration from Go source of truth
-		// Only include validation for activated safe output types to keep validation.json small
-		var enabledTypes []string
-		if safeOutputConfig != "" {
-			var configMap map[string]any
-			if err := json.Unmarshal([]byte(safeOutputConfig), &configMap); err == nil {
-				for typeName := range configMap {
-					enabledTypes = append(enabledTypes, typeName)
-				}
+	var enabledTypes []string
+	if safeOutputConfig != "" {
+		var configMap map[string]any
+		if err := json.Unmarshal([]byte(safeOutputConfig), &configMap); err == nil {
+			for typeName := range configMap {
+				enabledTypes = append(enabledTypes, typeName)
 			}
 		}
-		validationConfigJSON, err := GetValidationConfigJSON(enabledTypes)
-		if err != nil {
-			// Log error prominently - validation config is critical for safe output processing
-			// The error will be caught at compile time if this ever fails
-			mcpSetupGeneratorLog.Printf("CRITICAL: Error generating validation config JSON: %v - validation will not work correctly", err)
-			validationConfigJSON = "{}"
-		}
-		yaml.WriteString("          cat > /opt/gh-aw/safeoutputs/validation.json << 'EOF'\n")
-		// Write each line of the indented JSON with proper YAML indentation
-		for _, line := range strings.Split(validationConfigJSON, "\n") {
-			yaml.WriteString("          " + line + "\n")
-		}
-		yaml.WriteString("          EOF\n")
-
-		// Note: The MCP server entry point (mcp-server.cjs) is now copied by actions/setup
-		// from safe-outputs-mcp-server.cjs - no need to generate it here
-
-		// Step 2: Generate API key and choose port for HTTP server
-		yaml.WriteString("      - name: Generate Safe Outputs MCP Server Config\n")
-		yaml.WriteString("        id: safe-outputs-config\n")
-		yaml.WriteString("        run: |\n")
-		yaml.WriteString("          # Generate a secure random API key (360 bits of entropy, 40+ chars)\n")
-		yaml.WriteString("          # Mask immediately to prevent timing vulnerabilities\n")
-		yaml.WriteString("          API_KEY=$(openssl rand -base64 45 | tr -d '/+=')\n")
-		yaml.WriteString("          echo \"::add-mask::${API_KEY}\"\n")
-		yaml.WriteString("          \n")
-		fmt.Fprintf(yaml, "          PORT=%d\n", constants.DefaultMCPInspectorPort)
-		yaml.WriteString("          \n")
-		yaml.WriteString("          # Set outputs for next steps\n")
-		yaml.WriteString("          {\n")
-		yaml.WriteString("            echo \"safe_outputs_api_key=${API_KEY}\"\n")
-		yaml.WriteString("            echo \"safe_outputs_port=${PORT}\"\n")
-		yaml.WriteString("          } >> \"$GITHUB_OUTPUT\"\n")
-		yaml.WriteString("          \n")
-		yaml.WriteString("          echo \"Safe Outputs MCP server will run on port ${PORT}\"\n")
-		yaml.WriteString("          \n")
-
-		// Step 3: Start the HTTP server in the background
-		yaml.WriteString("      - name: Start Safe Outputs MCP HTTP Server\n")
-		yaml.WriteString("        id: safe-outputs-start\n")
-
-		// Add env block with step outputs
-		yaml.WriteString("        env:\n")
-		yaml.WriteString("          DEBUG: '*'\n")
-		yaml.WriteString("          GH_AW_SAFE_OUTPUTS_PORT: ${{ steps.safe-outputs-config.outputs.safe_outputs_port }}\n")
-		yaml.WriteString("          GH_AW_SAFE_OUTPUTS_API_KEY: ${{ steps.safe-outputs-config.outputs.safe_outputs_api_key }}\n")
-		yaml.WriteString("          GH_AW_SAFE_OUTPUTS_TOOLS_PATH: /opt/gh-aw/safeoutputs/tools.json\n")
-		yaml.WriteString("          GH_AW_SAFE_OUTPUTS_CONFIG_PATH: /opt/gh-aw/safeoutputs/config.json\n")
-		yaml.WriteString("          GH_AW_MCP_LOG_DIR: /tmp/gh-aw/mcp-logs/safeoutputs\n")
-
-		yaml.WriteString("        run: |\n")
-		yaml.WriteString("          # Environment variables are set above to prevent template injection\n")
-		yaml.WriteString("          export DEBUG\n")
-		yaml.WriteString("          export GH_AW_SAFE_OUTPUTS_PORT\n")
-		yaml.WriteString("          export GH_AW_SAFE_OUTPUTS_API_KEY\n")
-		yaml.WriteString("          export GH_AW_SAFE_OUTPUTS_TOOLS_PATH\n")
-		yaml.WriteString("          export GH_AW_SAFE_OUTPUTS_CONFIG_PATH\n")
-		yaml.WriteString("          export GH_AW_MCP_LOG_DIR\n")
-		yaml.WriteString("          \n")
-
-		// Call the bundled shell script to start the server
-		yaml.WriteString("          bash /opt/gh-aw/actions/start_safe_outputs_server.sh\n")
-		yaml.WriteString("          \n")
+	}
+	// Propagate mentions config to the collection pass so that allowed @-mentions
+	// (e.g. "@copilot") are not backtick-escaped before publish-side handlers run.
+	var mentionsBlock map[string]any
+	if workflowData.SafeOutputs != nil && workflowData.SafeOutputs.Mentions != nil {
+		mentionsBlock = buildMentionsHandlerConfig(workflowData.SafeOutputs.Mentions)
+	}
+	validationConfigJSON, err := GetValidationConfigJSON(enabledTypes, mentionsBlock)
+	if err != nil {
+		mcpSetupGeneratorLog.Printf("CRITICAL: Error generating validation config JSON: %v - validation will not work correctly", err)
+		validationConfigJSON = "{}"
 	}
 
-	// Write safe-inputs MCP server if configured and feature flag is enabled
-	// For stdio mode, we only write the files but don't start the HTTP server
-	if IsSafeInputsEnabled(workflowData.SafeInputs, workflowData) {
-		// Step 1: Write config files (JavaScript files are now copied by actions/setup)
-		yaml.WriteString("      - name: Setup Safe Inputs Config\n")
-		yaml.WriteString("        run: |\n")
-		yaml.WriteString("          mkdir -p /opt/gh-aw/safe-inputs/logs\n")
+	yaml.WriteString("      - name: Generate Safe Outputs Tools\n")
+	yaml.WriteString("        env:\n")
+	yaml.WriteString("          GH_AW_TOOLS_META_JSON: |\n")
+	for line := range strings.SplitSeq(toolsMetaJSON, "\n") {
+		yaml.WriteString("            " + line + "\n")
+	}
+	yaml.WriteString("          GH_AW_VALIDATION_JSON: |\n")
+	for line := range strings.SplitSeq(validationConfigJSON, "\n") {
+		yaml.WriteString("            " + line + "\n")
+	}
+	fmt.Fprintf(yaml, "        uses: %s\n", getCachedActionPin("actions/github-script", workflowData))
+	yaml.WriteString("        with:\n")
+	yaml.WriteString("          script: |\n")
+	yaml.WriteString(generateGitHubScriptWithRequire("generate_safe_outputs_tools.cjs"))
+}
 
-		// Generate the tools.json configuration file
-		toolsJSON := generateSafeInputsToolsConfig(workflowData.SafeInputs)
-		yaml.WriteString("          cat > /opt/gh-aw/safe-inputs/tools.json << 'EOF_TOOLS_JSON'\n")
-		for _, line := range strings.Split(toolsJSON, "\n") {
-			yaml.WriteString("          " + line + "\n")
+// safeOutputsSecretEnvPrefix is prepended to secret names when generating step env var names for
+// safe-outputs config placeholders. The prefix avoids accidental collisions between a workflow
+// secret name and a pre-existing step env var (e.g. a secret named DEBUG or
+// GH_AW_SAFE_OUTPUTS_CONFIG_PATH would silently override those step vars without the prefix).
+// The prefixed env vars are written into the step env: block and resolved in memory at runtime
+// by the JavaScript safe-outputs loader (resolveEnvPlaceholders in safe_outputs_config.cjs).
+const safeOutputsSecretEnvPrefix = "GH_AW_SECRET_"
+
+func buildSafeOutputsConfigRuntimeEnvVars(safeOutputConfig string) ([]string, map[string]string) {
+	configSecrets := ExtractSecretsFromValue(safeOutputConfig)
+	configContextVars := ExtractGitHubContextExpressionsFromValue(safeOutputConfig)
+	configWorkflowInputs := ExtractWorkflowInputExpressionsFromValue(safeOutputConfig)
+	envValues := make(map[string]string, safeAllocationCapacity(len(configSecrets), len(configContextVars), len(configWorkflowInputs)))
+	addEnvValue := func(key, value string) {
+		envValues[key] = value
+	}
+	for k, v := range configWorkflowInputs {
+		addEnvValue(k, v)
+	}
+	for k, v := range configContextVars {
+		addEnvValue(k, v)
+	}
+	for k, v := range configSecrets {
+		// Prefix secret env vars to avoid colliding with reserved/known step env var names.
+		addEnvValue(safeOutputsSecretEnvPrefix+k, v)
+	}
+	return sortedMapKeys(envValues), envValues
+}
+
+func buildSafeOutputsConfigRuntimeData(safeOutputConfig string) (string, []string, map[string]string) {
+	sanitizedConfig := safeOutputConfig
+	envKeys, envValues := buildSafeOutputsConfigRuntimeEnvVars(safeOutputConfig)
+	for _, varName := range envKeys {
+		value := envValues[varName]
+		sanitizedConfig = strings.ReplaceAll(sanitizedConfig, value, "${"+varName+"}")
+	}
+	return sanitizedConfig, envKeys, envValues
+}
+
+func writeStepEnvVars(yaml *strings.Builder, envKeys []string, envValues map[string]string) {
+	for _, varName := range envKeys {
+		yaml.WriteString("          " + varName + ": " + envValues[varName] + "\n")
+	}
+}
+
+func generateMCPScriptsSetup(yaml *strings.Builder, workflowData *WorkflowData) error {
+	if !IsMCPScriptsEnabled(workflowData.MCPScripts) {
+		return nil
+	}
+	yaml.WriteString("      - name: Write MCP Scripts Config\n")
+	yaml.WriteString("        run: |\n")
+	yaml.WriteString("          mkdir -p \"${RUNNER_TEMP}/gh-aw/mcp-scripts/logs\"\n")
+
+	toolsJSON := GenerateMCPScriptsToolsConfig(workflowData.MCPScripts)
+	toolsDelimiter := GenerateHeredocDelimiterFromContent("MCP_SCRIPTS_TOOLS", toolsJSON)
+	if err := ValidateHeredocContent(toolsJSON, toolsDelimiter); err != nil {
+		return fmt.Errorf("mcp-scripts tools.json: %w", err)
+	}
+	yaml.WriteString("          cat > \"${RUNNER_TEMP}/gh-aw/mcp-scripts/tools.json\" << '" + toolsDelimiter + "'\n")
+	for line := range strings.SplitSeq(toolsJSON, "\n") {
+		yaml.WriteString("          " + line + "\n")
+	}
+	yaml.WriteString("          " + toolsDelimiter + "\n")
+
+	mcpScriptsMCPServer := GenerateMCPScriptsMCPServerScript(workflowData.MCPScripts)
+	serverDelimiter := GenerateHeredocDelimiterFromContent("MCP_SCRIPTS_SERVER", mcpScriptsMCPServer)
+	if err := ValidateHeredocContent(mcpScriptsMCPServer, serverDelimiter); err != nil {
+		return fmt.Errorf("mcp-scripts mcp-server.cjs: %w", err)
+	}
+	yaml.WriteString("          cat > \"${RUNNER_TEMP}/gh-aw/mcp-scripts/mcp-server.cjs\" << '" + serverDelimiter + "'\n")
+	for _, line := range FormatJavaScriptForYAML(mcpScriptsMCPServer) {
+		yaml.WriteString(line)
+	}
+	yaml.WriteString("          " + serverDelimiter + "\n")
+	yaml.WriteString("          chmod +x \"${RUNNER_TEMP}/gh-aw/mcp-scripts/mcp-server.cjs\"\n")
+	yaml.WriteString("          \n")
+
+	yaml.WriteString("      - name: Write MCP Scripts Tool Files\n")
+	yaml.WriteString("        run: |\n")
+	mcpScriptToolNames := sliceutil.MapKeys(workflowData.MCPScripts.Tools)
+	sort.Strings(mcpScriptToolNames)
+	for _, toolName := range mcpScriptToolNames {
+		toolConfig := workflowData.MCPScripts.Tools[toolName]
+		if err := appendMCPScriptToolFile(yaml, workflowData, toolName, toolConfig); err != nil {
+			return err
 		}
-		yaml.WriteString("          EOF_TOOLS_JSON\n")
+	}
+	yaml.WriteString("          \n")
+	yaml.WriteString("      - name: Generate MCP Scripts Server Config\n")
+	yaml.WriteString("        id: mcp-scripts-config\n")
+	yaml.WriteString("        run: |\n")
+	yaml.WriteString("          # Generate a secure random API key (360 bits of entropy, 40+ chars)\n")
+	yaml.WriteString("          # Mask immediately to prevent timing vulnerabilities\n")
+	yaml.WriteString("          API_KEY=$(openssl rand -base64 45 | tr -d '/+=')\n")
+	yaml.WriteString("          echo \"::add-mask::${API_KEY}\"\n")
+	yaml.WriteString("          \n")
+	fmt.Fprintf(yaml, "          PORT=%d\n", constants.DefaultMCPServerPort)
+	yaml.WriteString("          \n")
+	yaml.WriteString("          # Set outputs for next steps\n")
+	yaml.WriteString("          {\n")
+	yaml.WriteString("            echo \"mcp_scripts_api_key=${API_KEY}\"\n")
+	yaml.WriteString("            echo \"mcp_scripts_port=${PORT}\"\n")
+	yaml.WriteString("          } >> \"$GITHUB_OUTPUT\"\n")
+	yaml.WriteString("          \n")
+	yaml.WriteString("          echo \"MCP Scripts server will run on port ${PORT}\"\n")
+	yaml.WriteString("          \n")
+	yaml.WriteString("      - name: Start MCP Scripts HTTP Server\n")
+	yaml.WriteString("        id: mcp-scripts-start\n")
+	yaml.WriteString("        env:\n")
+	yaml.WriteString("          DEBUG: '*'\n")
+	yaml.WriteString("          GH_AW_MCP_SCRIPTS_PORT: ${{ steps.mcp-scripts-config.outputs.mcp_scripts_port }}\n")
+	yaml.WriteString("          GH_AW_MCP_SCRIPTS_API_KEY: ${{ steps.mcp-scripts-config.outputs.mcp_scripts_api_key }}\n")
+	mcpScriptsSecrets := collectMCPScriptsSecrets(workflowData.MCPScripts)
+	if len(mcpScriptsSecrets) > 0 {
+		envVarNames := sliceutil.MapKeys(mcpScriptsSecrets)
+		sort.Strings(envVarNames)
+		for _, envVarName := range envVarNames {
+			secretExpr := mcpScriptsSecrets[envVarName]
+			fmt.Fprintf(yaml, "          %s: %s\n", envVarName, secretExpr)
+		}
+	}
+	yaml.WriteString("        run: |\n")
+	yaml.WriteString("          # Environment variables are set above to prevent template injection\n")
+	yaml.WriteString("          export DEBUG\n")
+	yaml.WriteString("          export GH_AW_MCP_SCRIPTS_PORT\n")
+	yaml.WriteString("          export GH_AW_MCP_SCRIPTS_API_KEY\n")
+	yaml.WriteString("          \n")
+	yaml.WriteString("          bash \"${RUNNER_TEMP}/gh-aw/actions/start_mcp_scripts_server.sh\"\n")
+	yaml.WriteString("          \n")
+	return nil
+}
 
-		// Generate the MCP server entry point
-		safeInputsMCPServer := generateSafeInputsMCPServerScript(workflowData.SafeInputs)
-		yaml.WriteString("          cat > /opt/gh-aw/safe-inputs/mcp-server.cjs << 'EOFSI'\n")
-		for _, line := range FormatJavaScriptForYAML(safeInputsMCPServer) {
+func appendMCPScriptToolFile(yaml *strings.Builder, workflowData *WorkflowData, toolName string, toolConfig *MCPScriptToolConfig) error {
+	if toolConfig.Script != "" {
+		toolScript := GenerateMCPScriptJavaScriptToolScript(toolConfig)
+		jsDelimiter := GenerateHeredocDelimiterFromContent("MCP_SCRIPTS_JS_"+strings.ToUpper(toolName), toolScript)
+		if err := ValidateHeredocContent(toolScript, jsDelimiter); err != nil {
+			return fmt.Errorf("mcp-scripts tool %q (js): %w", toolName, err)
+		}
+		fmt.Fprintf(yaml, "          cat > \"${RUNNER_TEMP}/gh-aw/mcp-scripts/%s.cjs\" << '%s'\n", toolName, jsDelimiter)
+		for _, line := range FormatJavaScriptForYAML(toolScript) {
 			yaml.WriteString(line)
 		}
-		yaml.WriteString("          EOFSI\n")
-		yaml.WriteString("          chmod +x /opt/gh-aw/safe-inputs/mcp-server.cjs\n")
-		yaml.WriteString("          \n")
-
-		// Step 2: Generate tool files (js/py/sh)
-		yaml.WriteString("      - name: Setup Safe Inputs Tool Files\n")
-		yaml.WriteString("        run: |\n")
-
-		// Generate individual tool files (sorted by name for stable code generation)
-		safeInputToolNames := sliceutil.MapToSlice(workflowData.SafeInputs.Tools)
-		sort.Strings(safeInputToolNames)
-
-		for _, toolName := range safeInputToolNames {
-			toolConfig := workflowData.SafeInputs.Tools[toolName]
-			if toolConfig.Script != "" {
-				// JavaScript tool
-				toolScript := generateSafeInputJavaScriptToolScript(toolConfig)
-				fmt.Fprintf(yaml, "          cat > /opt/gh-aw/safe-inputs/%s.cjs << 'EOFJS_%s'\n", toolName, toolName)
-				for _, line := range FormatJavaScriptForYAML(toolScript) {
-					yaml.WriteString(line)
-				}
-				fmt.Fprintf(yaml, "          EOFJS_%s\n", toolName)
-			} else if toolConfig.Run != "" {
-				// Shell script tool
-				toolScript := generateSafeInputShellToolScript(toolConfig)
-				fmt.Fprintf(yaml, "          cat > /opt/gh-aw/safe-inputs/%s.sh << 'EOFSH_%s'\n", toolName, toolName)
-				for _, line := range strings.Split(toolScript, "\n") {
-					yaml.WriteString("          " + line + "\n")
-				}
-				fmt.Fprintf(yaml, "          EOFSH_%s\n", toolName)
-				fmt.Fprintf(yaml, "          chmod +x /opt/gh-aw/safe-inputs/%s.sh\n", toolName)
-			} else if toolConfig.Py != "" {
-				// Python script tool
-				toolScript := generateSafeInputPythonToolScript(toolConfig)
-				fmt.Fprintf(yaml, "          cat > /opt/gh-aw/safe-inputs/%s.py << 'EOFPY_%s'\n", toolName, toolName)
-				for _, line := range strings.Split(toolScript, "\n") {
-					yaml.WriteString("          " + line + "\n")
-				}
-				fmt.Fprintf(yaml, "          EOFPY_%s\n", toolName)
-				fmt.Fprintf(yaml, "          chmod +x /opt/gh-aw/safe-inputs/%s.py\n", toolName)
-			} else if toolConfig.Go != "" {
-				// Go script tool
-				toolScript := generateSafeInputGoToolScript(toolConfig)
-				fmt.Fprintf(yaml, "          cat > /opt/gh-aw/safe-inputs/%s.go << 'EOFGO_%s'\n", toolName, toolName)
-				for _, line := range strings.Split(toolScript, "\n") {
-					yaml.WriteString("          " + line + "\n")
-				}
-				fmt.Fprintf(yaml, "          EOFGO_%s\n", toolName)
-			}
-		}
-		yaml.WriteString("          \n")
-
-		// Step 3: Generate API key and choose port for HTTP server
-		yaml.WriteString("      - name: Generate Safe Inputs MCP Server Config\n")
-		yaml.WriteString("        id: safe-inputs-config\n")
-		yaml.WriteString("        run: |\n")
-		yaml.WriteString("          # Generate a secure random API key (360 bits of entropy, 40+ chars)\n")
-		yaml.WriteString("          # Mask immediately to prevent timing vulnerabilities\n")
-		yaml.WriteString("          API_KEY=$(openssl rand -base64 45 | tr -d '/+=')\n")
-		yaml.WriteString("          echo \"::add-mask::${API_KEY}\"\n")
-		yaml.WriteString("          \n")
-		fmt.Fprintf(yaml, "          PORT=%d\n", constants.DefaultMCPServerPort)
-		yaml.WriteString("          \n")
-		yaml.WriteString("          # Set outputs for next steps\n")
-		yaml.WriteString("          {\n")
-		yaml.WriteString("            echo \"safe_inputs_api_key=${API_KEY}\"\n")
-		yaml.WriteString("            echo \"safe_inputs_port=${PORT}\"\n")
-		yaml.WriteString("          } >> \"$GITHUB_OUTPUT\"\n")
-		yaml.WriteString("          \n")
-		yaml.WriteString("          echo \"Safe Inputs MCP server will run on port ${PORT}\"\n")
-		yaml.WriteString("          \n")
-
-		// Step 4: Start the HTTP server in the background
-		yaml.WriteString("      - name: Start Safe Inputs MCP HTTP Server\n")
-		yaml.WriteString("        id: safe-inputs-start\n")
-
-		// Add env block with step outputs and tool-specific secrets
-		// Security: Pass step outputs through environment variables to prevent template injection
-		yaml.WriteString("        env:\n")
-		yaml.WriteString("          DEBUG: '*'\n")
-		yaml.WriteString("          GH_AW_SAFE_INPUTS_PORT: ${{ steps.safe-inputs-config.outputs.safe_inputs_port }}\n")
-		yaml.WriteString("          GH_AW_SAFE_INPUTS_API_KEY: ${{ steps.safe-inputs-config.outputs.safe_inputs_api_key }}\n")
-
-		safeInputsSecrets := collectSafeInputsSecrets(workflowData.SafeInputs)
-		if len(safeInputsSecrets) > 0 {
-			// Sort env var names for consistent output - using functional helper
-			envVarNames := sliceutil.MapToSlice(safeInputsSecrets)
-			sort.Strings(envVarNames)
-
-			for _, envVarName := range envVarNames {
-				secretExpr := safeInputsSecrets[envVarName]
-				fmt.Fprintf(yaml, "          %s: %s\n", envVarName, secretExpr)
-			}
-		}
-
-		yaml.WriteString("        run: |\n")
-		yaml.WriteString("          # Environment variables are set above to prevent template injection\n")
-		yaml.WriteString("          export DEBUG\n")
-		yaml.WriteString("          export GH_AW_SAFE_INPUTS_PORT\n")
-		yaml.WriteString("          export GH_AW_SAFE_INPUTS_API_KEY\n")
-		yaml.WriteString("          \n")
-
-		// Call the bundled shell script to start the server
-		yaml.WriteString("          bash /opt/gh-aw/actions/start_safe_inputs_server.sh\n")
-		yaml.WriteString("          \n")
+		fmt.Fprintf(yaml, "          %s\n", jsDelimiter)
+		return nil
 	}
-
-	// Generate Serena MCP server startup steps if in local mode
-	if isSerenaInLocalMode(workflowData.ParsedTools) {
-		generateSerenaLocalModeSteps(yaml)
+	if toolConfig.Run != "" {
+		toolScript := GenerateMCPScriptShellToolScript(toolConfig)
+		shDelimiter := GenerateHeredocDelimiterFromContent("MCP_SCRIPTS_SH_"+strings.ToUpper(toolName), toolScript)
+		if err := ValidateHeredocContent(toolScript, shDelimiter); err != nil {
+			return fmt.Errorf("mcp-scripts tool %q (sh): %w", toolName, err)
+		}
+		fmt.Fprintf(yaml, "          cat > \"${RUNNER_TEMP}/gh-aw/mcp-scripts/%s.sh\" << '%s'\n", toolName, shDelimiter)
+		for line := range strings.SplitSeq(toolScript, "\n") {
+			yaml.WriteString("          " + line + "\n")
+		}
+		fmt.Fprintf(yaml, "          %s\n", shDelimiter)
+		fmt.Fprintf(yaml, "          chmod +x \"${RUNNER_TEMP}/gh-aw/mcp-scripts/%s.sh\"\n", toolName)
+		return nil
 	}
-
-	// Skip gateway setup if sandbox is disabled
-	// When sandbox: false, MCP servers are configured without the gateway
-	if !isSandboxDisabled(workflowData) {
-		// Use the engine's RenderMCPConfig method
-		yaml.WriteString("      - name: Start MCP gateway\n")
-		yaml.WriteString("        id: start-mcp-gateway\n")
-
-		// Collect all MCP-related environment variables using centralized helper
-		mcpEnvVars := collectMCPEnvironmentVariables(tools, mcpTools, workflowData, hasAgenticWorkflows)
-
-		// Add env block if any environment variables are needed
-		if len(mcpEnvVars) > 0 {
-			yaml.WriteString("        env:\n")
-
-			// Sort environment variable names for consistent output
-			// Using functional helper to extract map keys
-			envVarNames := sliceutil.MapToSlice(mcpEnvVars)
-			sort.Strings(envVarNames)
-
-			// Write environment variables in sorted order
-			for _, envVarName := range envVarNames {
-				envVarValue := mcpEnvVars[envVarName]
-				fmt.Fprintf(yaml, "          %s: %s\n", envVarName, envVarValue)
-			}
+	if toolConfig.Py != "" {
+		toolScript := GenerateMCPScriptPythonToolScript(toolConfig)
+		pyDelimiter := GenerateHeredocDelimiterFromContent("MCP_SCRIPTS_PY_"+strings.ToUpper(toolName), toolScript)
+		if err := ValidateHeredocContent(toolScript, pyDelimiter); err != nil {
+			return fmt.Errorf("mcp-scripts tool %q (py): %w", toolName, err)
 		}
-
-		yaml.WriteString("        run: |\n")
-		yaml.WriteString("          set -eo pipefail\n")
-		yaml.WriteString("          mkdir -p /tmp/gh-aw/mcp-config\n")
-
-		// Export gateway environment variables and build docker command BEFORE rendering MCP config
-		// This allows the config to be piped directly to the gateway script
-		// Per MCP Gateway Specification v1.0.0 section 4.2, variable expressions use "${VARIABLE_NAME}" syntax
-		ensureDefaultMCPGatewayConfig(workflowData)
-		gatewayConfig := workflowData.SandboxConfig.MCP
-
-		port := gatewayConfig.Port
-		if port == 0 {
-			port = int(DefaultMCPGatewayPort)
+		fmt.Fprintf(yaml, "          cat > \"${RUNNER_TEMP}/gh-aw/mcp-scripts/%s.py\" << '%s'\n", toolName, pyDelimiter)
+		for line := range strings.SplitSeq(toolScript, "\n") {
+			yaml.WriteString("          " + line + "\n")
 		}
-
-		domain := gatewayConfig.Domain
-		if domain == "" {
-			if workflowData.SandboxConfig.Agent != nil && workflowData.SandboxConfig.Agent.Disabled {
-				domain = "localhost"
-			} else {
-				domain = "host.docker.internal"
-			}
+		fmt.Fprintf(yaml, "          %s\n", pyDelimiter)
+		fmt.Fprintf(yaml, "          chmod +x \"${RUNNER_TEMP}/gh-aw/mcp-scripts/%s.py\"\n", toolName)
+		return nil
+	}
+	if toolConfig.Go != "" {
+		toolScript := GenerateMCPScriptGoToolScript(toolConfig)
+		goDelimiter := GenerateHeredocDelimiterFromContent("MCP_SCRIPTS_GO_"+strings.ToUpper(toolName), toolScript)
+		if err := ValidateHeredocContent(toolScript, goDelimiter); err != nil {
+			return fmt.Errorf("mcp-scripts tool %q (go): %w", toolName, err)
 		}
+		fmt.Fprintf(yaml, "          cat > \"${RUNNER_TEMP}/gh-aw/mcp-scripts/%s.go\" << '%s'\n", toolName, goDelimiter)
+		for line := range strings.SplitSeq(toolScript, "\n") {
+			yaml.WriteString("          " + line + "\n")
+		}
+		fmt.Fprintf(yaml, "          %s\n", goDelimiter)
+	}
+	return nil
+}
 
-		apiKey := gatewayConfig.APIKey
+func generateMCPGatewaySetup(yaml *strings.Builder, tools map[string]any, mcpTools []string, engine CodingAgentEngine, workflowData *WorkflowData, hasAgenticWorkflows bool) error {
+	yaml.WriteString("      - name: Start MCP Gateway\n")
+	yaml.WriteString("        id: start-mcp-gateway\n")
+	mcpEnvVars := collectMCPEnvironmentVariables(tools, mcpTools, workflowData, hasAgenticWorkflows)
+	writeMCPGatewayStepEnv(yaml, mcpEnvVars)
+	yaml.WriteString("        run: |\n")
+	yaml.WriteString("          set -eo pipefail\n")
+	yaml.WriteString("          mkdir -p \"${RUNNER_TEMP}/gh-aw/mcp-config\"\n")
+	if slices.Contains(mcpTools, "playwright") {
+		yaml.WriteString("          mkdir -p /tmp/gh-aw/mcp-logs/playwright\n")
+		yaml.WriteString("          chmod 777 /tmp/gh-aw/mcp-logs/playwright\n")
+	}
+	ensureDefaultMCPGatewayConfig(workflowData)
+	gatewayConfig := workflowData.SandboxConfig.MCP
+	port, domain, payloadDir, payloadPathPrefix, payloadSizeThreshold := resolveMCPGatewayValues(workflowData, gatewayConfig)
+	githubToolRaw, hasGitHub := tools["github"]
+	githubTool, _ := githubToolRaw.(map[string]any)
+	writeMCPGatewayExports(yaml, writeMCPGatewayExportsOptions{
+		engine:               engine,
+		workflowData:         workflowData,
+		gatewayConfig:        gatewayConfig,
+		hasGitHub:            hasGitHub,
+		githubTool:           githubTool,
+		port:                 port,
+		domain:               domain,
+		payloadDir:           payloadDir,
+		payloadPathPrefix:    payloadPathPrefix,
+		payloadSizeThreshold: payloadSizeThreshold,
+	})
+	containerCmd := buildMCPGatewayContainerCommand(buildMCPGatewayContainerCommandOptions{
+		engine:            engine,
+		workflowData:      workflowData,
+		gatewayConfig:     gatewayConfig,
+		mcpEnvVars:        mcpEnvVars,
+		payloadDir:        payloadDir,
+		payloadPathPrefix: payloadPathPrefix,
+		hasGitHub:         hasGitHub,
+		githubTool:        githubTool,
+		tools:             tools,
+	})
+	yaml.WriteString("          MCP_GATEWAY_UID=$(id -u 2>/dev/null || echo '0')\n")
+	yaml.WriteString("          MCP_GATEWAY_GID=$(id -g 2>/dev/null || echo '0')\n")
+	// Resolve the Docker socket path from DOCKER_HOST (supports ARC/dind custom socket paths).
+	// Only unix:// and bare absolute paths are treated as socket paths; all other schemes
+	// (tcp://, ssh://, npipe://, etc.) fall back to /var/run/docker.sock.
+	yaml.WriteString("          case \"${DOCKER_HOST:-}\" in\n")
+	yaml.WriteString("            unix://* ) DOCKER_SOCK_PATH=\"${DOCKER_HOST#unix://}\" ;;\n")
+	yaml.WriteString("            /* ) DOCKER_SOCK_PATH=\"$DOCKER_HOST\" ;;\n")
+	yaml.WriteString("            * ) DOCKER_SOCK_PATH=/var/run/docker.sock ;;\n")
+	yaml.WriteString("          esac\n")
+	yaml.WriteString("          DOCKER_SOCK_GID=$(stat -c '%g' \"$DOCKER_SOCK_PATH\" 2>/dev/null || echo '0')\n")
+	cmdWithExpandableVars := buildDockerCommandWithExpandableVars(containerCmd)
+	yaml.WriteString("          export MCP_GATEWAY_DOCKER_COMMAND=" + cmdWithExpandableVars + "\n")
+	yaml.WriteString("          \n")
+	return engine.RenderMCPConfig(yaml, tools, mcpTools, workflowData)
+}
 
-		yaml.WriteString("          \n")
-		yaml.WriteString("          # Export gateway environment variables for MCP config and gateway script\n")
-		yaml.WriteString("          export MCP_GATEWAY_PORT=\"" + fmt.Sprintf("%d", port) + "\"\n")
-		yaml.WriteString("          export MCP_GATEWAY_DOMAIN=\"" + domain + "\"\n")
+func writeMCPGatewayStepEnv(yaml *strings.Builder, mcpEnvVars map[string]string) {
+	if len(mcpEnvVars) == 0 {
+		return
+	}
+	yaml.WriteString("        env:\n")
+	envVarNames := sliceutil.MapKeys(mcpEnvVars)
+	sort.Strings(envVarNames)
+	for _, envVarName := range envVarNames {
+		fmt.Fprintf(yaml, "          %s: %s\n", envVarName, mcpEnvVars[envVarName])
+	}
+}
 
-		// Generate API key with proper error handling (avoid SC2155)
-		// Mask immediately after generation to prevent timing vulnerabilities
-		if apiKey == "" {
-			yaml.WriteString("          MCP_GATEWAY_API_KEY=$(openssl rand -base64 45 | tr -d '/+=')\n")
-			yaml.WriteString("          echo \"::add-mask::${MCP_GATEWAY_API_KEY}\"\n")
-			yaml.WriteString("          export MCP_GATEWAY_API_KEY\n")
+func resolveMCPGatewayValues(workflowData *WorkflowData, gatewayConfig *MCPGatewayRuntimeConfig) (int, string, string, string, int) {
+	port := gatewayConfig.Port
+	if port == 0 {
+		port = int(DefaultMCPGatewayPort)
+	}
+	domain := gatewayConfig.Domain
+	if domain == "" {
+		if workflowData.SandboxConfig.Agent != nil && workflowData.SandboxConfig.Agent.Disabled {
+			domain = "localhost"
+		} else if isAWFNetworkIsolationEnabled(workflowData) {
+			domain = "awmg-mcpg"
 		} else {
-			yaml.WriteString("          export MCP_GATEWAY_API_KEY=\"" + apiKey + "\"\n")
-			yaml.WriteString("          echo \"::add-mask::${MCP_GATEWAY_API_KEY}\"\n")
+			domain = "host.docker.internal"
 		}
-
-		// Export payload directory and ensure it exists
-		payloadDir := gatewayConfig.PayloadDir
-		if payloadDir == "" {
-			payloadDir = constants.DefaultMCPGatewayPayloadDir
-		}
-		yaml.WriteString("          export MCP_GATEWAY_PAYLOAD_DIR=\"" + payloadDir + "\"\n")
-		yaml.WriteString("          mkdir -p \"${MCP_GATEWAY_PAYLOAD_DIR}\"\n")
-
-		yaml.WriteString("          export DEBUG=\"*\"\n")
-		yaml.WriteString("          \n")
-
-		// Export engine type
-		yaml.WriteString("          export GH_AW_ENGINE=\"" + engine.GetID() + "\"\n")
-
-		// For Copilot engine with GitHub remote MCP, export GITHUB_PERSONAL_ACCESS_TOKEN
-		// This is needed because the MCP gateway validates ${VAR} references in headers at config load time
-		// and the Copilot MCP config uses ${GITHUB_PERSONAL_ACCESS_TOKEN} in the Authorization header
-		githubTool, hasGitHub := tools["github"]
-		if hasGitHub && getGitHubType(githubTool) == "remote" && engine.GetID() == "copilot" {
-			yaml.WriteString("          export GITHUB_PERSONAL_ACCESS_TOKEN=\"$GITHUB_MCP_SERVER_TOKEN\"\n")
-		}
-
-		// Add user-configured environment variables
-		if len(gatewayConfig.Env) > 0 {
-			// Using functional helper to extract map keys
-			envVarNames := sliceutil.MapToSlice(gatewayConfig.Env)
-			sort.Strings(envVarNames)
-
-			for _, envVarName := range envVarNames {
-				envVarValue := gatewayConfig.Env[envVarName]
-				fmt.Fprintf(yaml, "          export %s=%s\n", envVarName, envVarValue)
-			}
-		}
-
-		// Build container command
-		containerImage := gatewayConfig.Container
-		if gatewayConfig.Version != "" {
-			containerImage += ":" + gatewayConfig.Version
-		} else {
-			containerImage += ":" + string(constants.DefaultMCPGatewayVersion)
-		}
-
-		containerCmd := "docker run -i --rm --network host"
-		containerCmd += " -v /var/run/docker.sock:/var/run/docker.sock" // Enable docker-in-docker for MCP gateway
-		// Pass required gateway environment variables
-		containerCmd += " -e MCP_GATEWAY_PORT"
-		containerCmd += " -e MCP_GATEWAY_DOMAIN"
-		containerCmd += " -e MCP_GATEWAY_API_KEY"
-		containerCmd += " -e MCP_GATEWAY_PAYLOAD_DIR"
-		containerCmd += " -e DEBUG"
-		// Pass environment variables that MCP servers reference in their config
-		// These are needed because awmg v0.0.12+ validates and resolves ${VAR} patterns at config load time
-		// Environment variables used by MCP gateway
-		containerCmd += " -e MCP_GATEWAY_LOG_DIR"
-		// Environment variables used by safeoutputs MCP server
-		containerCmd += " -e GH_AW_MCP_LOG_DIR"
-		containerCmd += " -e GH_AW_SAFE_OUTPUTS"
-		containerCmd += " -e GH_AW_SAFE_OUTPUTS_CONFIG_PATH"
-		containerCmd += " -e GH_AW_SAFE_OUTPUTS_TOOLS_PATH"
-		containerCmd += " -e GH_AW_ASSETS_BRANCH"
-		containerCmd += " -e GH_AW_ASSETS_MAX_SIZE_KB"
-		containerCmd += " -e GH_AW_ASSETS_ALLOWED_EXTS"
-		containerCmd += " -e DEFAULT_BRANCH"
-		// Environment variables used by GitHub MCP server
-		containerCmd += " -e GITHUB_MCP_SERVER_TOKEN"
-		// For Copilot engine with GitHub remote MCP, also pass GITHUB_PERSONAL_ACCESS_TOKEN
-		// This allows the gateway to expand ${GITHUB_PERSONAL_ACCESS_TOKEN} references in headers
-		if hasGitHub && getGitHubType(githubTool) == "remote" && engine.GetID() == "copilot" {
-			containerCmd += " -e GITHUB_PERSONAL_ACCESS_TOKEN"
-		}
-		containerCmd += " -e GITHUB_MCP_LOCKDOWN"
-		// Standard GitHub Actions environment variables (repository context)
-		containerCmd += " -e GITHUB_REPOSITORY"
-		containerCmd += " -e GITHUB_SERVER_URL"
-		containerCmd += " -e GITHUB_SHA"
-		containerCmd += " -e GITHUB_WORKSPACE"
-		containerCmd += " -e GITHUB_TOKEN"
-		// GitHub Actions run context
-		containerCmd += " -e GITHUB_RUN_ID"
-		containerCmd += " -e GITHUB_RUN_NUMBER"
-		containerCmd += " -e GITHUB_RUN_ATTEMPT"
-		containerCmd += " -e GITHUB_JOB"
-		containerCmd += " -e GITHUB_ACTION"
-		// GitHub Actions event context
-		containerCmd += " -e GITHUB_EVENT_NAME"
-		containerCmd += " -e GITHUB_EVENT_PATH"
-		// GitHub Actions actor context
-		containerCmd += " -e GITHUB_ACTOR"
-		containerCmd += " -e GITHUB_ACTOR_ID"
-		containerCmd += " -e GITHUB_TRIGGERING_ACTOR"
-		// GitHub Actions workflow context
-		containerCmd += " -e GITHUB_WORKFLOW"
-		containerCmd += " -e GITHUB_WORKFLOW_REF"
-		containerCmd += " -e GITHUB_WORKFLOW_SHA"
-		// GitHub Actions ref context
-		containerCmd += " -e GITHUB_REF"
-		containerCmd += " -e GITHUB_REF_NAME"
-		containerCmd += " -e GITHUB_REF_TYPE"
-		containerCmd += " -e GITHUB_HEAD_REF"
-		containerCmd += " -e GITHUB_BASE_REF"
-		// Environment variables used by safeinputs MCP server
-		// Only add if safe-inputs is actually enabled (has tools configured)
-		if IsSafeInputsEnabled(workflowData.SafeInputs, workflowData) {
-			containerCmd += " -e GH_AW_SAFE_INPUTS_PORT"
-			containerCmd += " -e GH_AW_SAFE_INPUTS_API_KEY"
-		}
-		// Environment variables used by safeoutputs MCP server
-		// Only add if safe-outputs is actually enabled (has tools configured)
-		if HasSafeOutputsEnabled(workflowData.SafeOutputs) {
-			containerCmd += " -e GH_AW_SAFE_OUTPUTS_PORT"
-			containerCmd += " -e GH_AW_SAFE_OUTPUTS_API_KEY"
-		}
-		if len(gatewayConfig.Env) > 0 {
-			// Using functional helper to extract map keys
-			envVarNames := sliceutil.MapToSlice(gatewayConfig.Env)
-			sort.Strings(envVarNames)
-			for _, envVarName := range envVarNames {
-				containerCmd += " -e " + envVarName
-			}
-		}
-
-		// Add environment variables collected from HTTP MCP servers (e.g., TAVILY_API_KEY)
-		// These are needed for the gateway to resolve ${VAR} references in MCP server configs
-		if len(mcpEnvVars) > 0 {
-			// Get list of environment variable names already added to avoid duplicates
-			addedEnvVars := make(map[string]bool)
-
-			// Mark standard environment variables as already added
-			standardEnvVars := []string{
-				"MCP_GATEWAY_PORT", "MCP_GATEWAY_DOMAIN", "MCP_GATEWAY_API_KEY", "MCP_GATEWAY_PAYLOAD_DIR", "DEBUG",
-				"MCP_GATEWAY_LOG_DIR", "GH_AW_MCP_LOG_DIR", "GH_AW_SAFE_OUTPUTS",
-				"GH_AW_SAFE_OUTPUTS_CONFIG_PATH", "GH_AW_SAFE_OUTPUTS_TOOLS_PATH",
-				"GH_AW_ASSETS_BRANCH", "GH_AW_ASSETS_MAX_SIZE_KB", "GH_AW_ASSETS_ALLOWED_EXTS",
-				"DEFAULT_BRANCH", "GITHUB_MCP_SERVER_TOKEN", "GITHUB_MCP_LOCKDOWN",
-				"GITHUB_REPOSITORY", "GITHUB_SERVER_URL", "GITHUB_SHA", "GITHUB_WORKSPACE",
-				"GITHUB_TOKEN", "GITHUB_RUN_ID", "GITHUB_RUN_NUMBER", "GITHUB_RUN_ATTEMPT",
-				"GITHUB_JOB", "GITHUB_ACTION", "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH",
-				"GITHUB_ACTOR", "GITHUB_ACTOR_ID", "GITHUB_TRIGGERING_ACTOR",
-				"GITHUB_WORKFLOW", "GITHUB_WORKFLOW_REF", "GITHUB_WORKFLOW_SHA",
-				"GITHUB_REF", "GITHUB_REF_NAME", "GITHUB_REF_TYPE", "GITHUB_HEAD_REF", "GITHUB_BASE_REF",
-			}
-			for _, envVar := range standardEnvVars {
-				addedEnvVars[envVar] = true
-			}
-
-			// Mark conditionally added environment variables
-			if hasGitHub && getGitHubType(githubTool) == "remote" && engine.GetID() == "copilot" {
-				addedEnvVars["GITHUB_PERSONAL_ACCESS_TOKEN"] = true
-			}
-			if IsSafeInputsEnabled(workflowData.SafeInputs, workflowData) {
-				addedEnvVars["GH_AW_SAFE_INPUTS_PORT"] = true
-				addedEnvVars["GH_AW_SAFE_INPUTS_API_KEY"] = true
-			}
-			if HasSafeOutputsEnabled(workflowData.SafeOutputs) {
-				addedEnvVars["GH_AW_SAFE_OUTPUTS_PORT"] = true
-				addedEnvVars["GH_AW_SAFE_OUTPUTS_API_KEY"] = true
-			}
-
-			// Mark gateway config environment variables as added
-			if len(gatewayConfig.Env) > 0 {
-				for envVarName := range gatewayConfig.Env {
-					addedEnvVars[envVarName] = true
-				}
-			}
-
-			// Add remaining environment variables from mcpEnvVars
-			var envVarNames []string
-			for envVarName := range mcpEnvVars {
-				if !addedEnvVars[envVarName] {
-					envVarNames = append(envVarNames, envVarName)
-				}
-			}
-			sort.Strings(envVarNames)
-
-			for _, envVarName := range envVarNames {
-				containerCmd += " -e " + envVarName
-			}
-
-			if mcpSetupGeneratorLog.Enabled() && len(envVarNames) > 0 {
-				mcpSetupGeneratorLog.Printf("Added %d HTTP MCP environment variables to gateway container: %v", len(envVarNames), envVarNames)
-			}
-		}
-
-		// Add volume mounts
-		// First, add the payload directory mount (rw for both agent and gateway)
-		if payloadDir != "" {
-			containerCmd += " -v " + payloadDir + ":" + payloadDir + ":rw"
-		}
-
-		// Then add user-configured mounts
-		if len(gatewayConfig.Mounts) > 0 {
-			for _, mount := range gatewayConfig.Mounts {
-				containerCmd += " -v " + mount
-			}
-		}
-
-		// Add entrypoint override if specified
-		if gatewayConfig.Entrypoint != "" {
-			containerCmd += " --entrypoint " + shellEscapeArg(gatewayConfig.Entrypoint)
-		}
-
-		containerCmd += " " + containerImage
-
-		if len(gatewayConfig.EntrypointArgs) > 0 {
-			for _, arg := range gatewayConfig.EntrypointArgs {
-				containerCmd += " " + shellEscapeArg(arg)
-			}
-		}
-
-		if len(gatewayConfig.Args) > 0 {
-			for _, arg := range gatewayConfig.Args {
-				containerCmd += " " + shellEscapeArg(arg)
-			}
-		}
-
-		// Build the export command with proper quoting that allows variable expansion
-		// We need to break out of quotes for ${GITHUB_WORKSPACE} variables
-		cmdWithExpandableVars := buildDockerCommandWithExpandableVars(containerCmd)
-		yaml.WriteString("          export MCP_GATEWAY_DOCKER_COMMAND=" + cmdWithExpandableVars + "\n")
-		yaml.WriteString("          \n")
-
-		// Render MCP config - this will pipe directly to the gateway script
-		engine.RenderMCPConfig(yaml, tools, mcpTools, workflowData)
 	}
-	// Note: When sandbox is disabled, gateway config will be nil and MCP config will be generated
-	// without the gateway section. The engine's RenderMCPConfig handles both cases.
+	payloadDir := gatewayConfig.PayloadDir
+	if payloadDir == "" {
+		payloadDir = constants.DefaultMCPGatewayPayloadDir
+	}
+	payloadSizeThreshold := gatewayConfig.PayloadSizeThreshold
+	if payloadSizeThreshold == 0 {
+		payloadSizeThreshold = constants.DefaultMCPGatewayPayloadSizeThreshold
+	}
+	return port, domain, payloadDir, gatewayConfig.PayloadPathPrefix, payloadSizeThreshold
+}
+
+// writeMCPGatewayExportsOptions holds configuration for writeMCPGatewayExports.
+type writeMCPGatewayExportsOptions struct {
+	engine               CodingAgentEngine
+	workflowData         *WorkflowData
+	gatewayConfig        *MCPGatewayRuntimeConfig
+	hasGitHub            bool
+	githubTool           map[string]any
+	port                 int
+	domain               string
+	payloadDir           string
+	payloadPathPrefix    string
+	payloadSizeThreshold int
+}
+
+func writeMCPGatewayExports(yaml *strings.Builder, opts writeMCPGatewayExportsOptions) {
+	engine := opts.engine
+	workflowData := opts.workflowData
+	gatewayConfig := opts.gatewayConfig
+	hasGitHub := opts.hasGitHub
+	githubTool := opts.githubTool
+	port := opts.port
+	domain := opts.domain
+	payloadDir := opts.payloadDir
+	payloadPathPrefix := opts.payloadPathPrefix
+	payloadSizeThreshold := opts.payloadSizeThreshold
+	yaml.WriteString("          \n")
+	yaml.WriteString("          # Export gateway environment variables for MCP config and gateway script\n")
+	yaml.WriteString("          export MCP_GATEWAY_PORT=\"" + strconv.Itoa(port) + "\"\n")
+	yaml.WriteString("          export MCP_GATEWAY_DOMAIN=\"" + domain + "\"\n")
+	// MCP_GATEWAY_HOST_DOMAIN is the domain used by host-side clients (e.g. Gemini CLI).
+	// When MCP_GATEWAY_DOMAIN is host.docker.internal (only reachable from containers),
+	// or when network isolation is active (gateway on bridge; host reaches it via the
+	// published 127.0.0.1 port), use localhost instead; otherwise inherit the domain.
+	hostDomain := domain
+	if domain == "host.docker.internal" || isAWFNetworkIsolationEnabled(workflowData) {
+		hostDomain = "localhost"
+	}
+	yaml.WriteString("          export MCP_GATEWAY_HOST_DOMAIN=\"" + hostDomain + "\"\n")
+	if gatewayConfig.APIKey == "" {
+		yaml.WriteString("          MCP_GATEWAY_API_KEY=$(openssl rand -base64 45 | tr -d '/+=')\n")
+		yaml.WriteString("          echo \"::add-mask::${MCP_GATEWAY_API_KEY}\"\n")
+		yaml.WriteString("          export MCP_GATEWAY_API_KEY\n")
+	} else {
+		yaml.WriteString("          export MCP_GATEWAY_API_KEY=\"" + gatewayConfig.APIKey + "\"\n")
+		yaml.WriteString("          echo \"::add-mask::${MCP_GATEWAY_API_KEY}\"\n")
+	}
+	yaml.WriteString("          export MCP_GATEWAY_PAYLOAD_DIR=\"" + payloadDir + "\"\n")
+	yaml.WriteString("          mkdir -p \"${MCP_GATEWAY_PAYLOAD_DIR}\"\n")
+	if payloadPathPrefix != "" {
+		yaml.WriteString("          export MCP_GATEWAY_PAYLOAD_PATH_PREFIX=\"" + payloadPathPrefix + "\"\n")
+	}
+	yaml.WriteString("          export MCP_GATEWAY_PAYLOAD_SIZE_THRESHOLD=\"" + strconv.Itoa(payloadSizeThreshold) + "\"\n")
+	yaml.WriteString("          export DEBUG=\"*\"\n")
+	yaml.WriteString("          \n")
+	yaml.WriteString("          export GH_AW_ENGINE=\"" + engine.GetID() + "\"\n")
+	if cliServers := getMCPCLIExcludeFromAgentConfig(workflowData); len(cliServers) > 0 {
+		cliServersJSON, err := json.Marshal(cliServers)
+		if err == nil {
+			escapedCLIServersJSON := shellEscapeArg(string(cliServersJSON))
+			yaml.WriteString("          export GH_AW_MCP_CLI_SERVERS=" + escapedCLIServersJSON + "\n")
+		}
+	}
+	if hasGitHub && getGitHubType(githubTool) == GitHubMCPModeRemote && engine.GetID() == "copilot" {
+		yaml.WriteString("          export GITHUB_PERSONAL_ACCESS_TOKEN=\"$GITHUB_MCP_SERVER_TOKEN\"\n")
+	}
+	if len(gatewayConfig.Env) > 0 {
+		envVarNames := sliceutil.MapKeys(gatewayConfig.Env)
+		sort.Strings(envVarNames)
+		for _, envVarName := range envVarNames {
+			fmt.Fprintf(yaml, "          export %s=%s\n", envVarName, gatewayConfig.Env[envVarName])
+		}
+	}
+}
+
+// buildMCPGatewayContainerCommandOptions holds configuration for buildMCPGatewayContainerCommand.
+type buildMCPGatewayContainerCommandOptions struct {
+	engine            CodingAgentEngine
+	workflowData      *WorkflowData
+	gatewayConfig     *MCPGatewayRuntimeConfig
+	mcpEnvVars        map[string]string
+	payloadDir        string
+	payloadPathPrefix string
+	hasGitHub         bool
+	githubTool        map[string]any
+	tools             map[string]any
+}
+
+func buildMCPGatewayContainerCommand(opts buildMCPGatewayContainerCommandOptions) string {
+	engine := opts.engine
+	workflowData := opts.workflowData
+	gatewayConfig := opts.gatewayConfig
+	mcpEnvVars := opts.mcpEnvVars
+	payloadDir := opts.payloadDir
+	payloadPathPrefix := opts.payloadPathPrefix
+	hasGitHub := opts.hasGitHub
+	githubTool := opts.githubTool
+	tools := opts.tools
+	containerImage := gatewayConfig.Container
+	if gatewayConfig.Version != "" {
+		containerImage += ":" + gatewayConfig.Version
+	} else {
+		containerImage += ":" + string(constants.DefaultMCPGatewayVersion)
+	}
+	var containerCmd strings.Builder
+	// Pre-size the builder to avoid reallocations. The base flags from
+	// appendMCPGatewayBaseEnvFlags alone write ~2KB of -e flags; allocating
+	// 2048 bytes upfront covers the common case without overcommitting.
+	containerCmd.Grow(2048)
+	containerCmd.WriteString("docker run -i --rm")
+	if isAWFNetworkIsolationEnabled(workflowData) {
+		containerCmd.WriteString(" --network bridge")
+		// Publish the gateway port to the host so host-side clients (e.g. Gemini CLI)
+		// can reach the gateway at localhost:${MCP_GATEWAY_PORT}.
+		containerCmd.WriteString(" -p 127.0.0.1:${MCP_GATEWAY_PORT}:${MCP_GATEWAY_PORT}")
+	} else {
+		containerCmd.WriteString(" --network host")
+	}
+	containerCmd.WriteString(" --name awmg-mcpg")
+	if !isAWFNetworkIsolationEnabled(workflowData) {
+		containerCmd.WriteString(" --add-host host.docker.internal:127.0.0.1")
+	}
+	containerCmd.WriteString(" --user ${MCP_GATEWAY_UID}:${MCP_GATEWAY_GID}")
+	containerCmd.WriteString(" --group-add ${DOCKER_SOCK_GID}")
+	containerCmd.WriteString(" -v ${DOCKER_SOCK_PATH}:/var/run/docker.sock")
+	appendMCPGatewayBaseEnvFlags(&containerCmd, payloadPathPrefix)
+	appendMCPGatewayConditionalEnvFlags(&containerCmd, workflowData, engine, hasGitHub, githubTool, tools)
+	appendMCPGatewayCustomAndHTTPEnvFlags(&containerCmd, workflowData, gatewayConfig, mcpEnvVars, hasGitHub, githubTool, tools, engine)
+	if payloadDir != "" {
+		containerCmd.WriteString(" -v " + payloadDir + ":" + payloadDir + ":rw")
+	}
+	for _, mount := range gatewayConfig.Mounts {
+		containerCmd.WriteString(" -v " + mount)
+	}
+	if gatewayConfig.Entrypoint != "" {
+		containerCmd.WriteString(" --entrypoint " + shellEscapeArg(gatewayConfig.Entrypoint))
+	}
+	containerCmd.WriteString(" " + containerImage)
+	for _, arg := range gatewayConfig.EntrypointArgs {
+		containerCmd.WriteString(" " + shellEscapeArg(arg))
+	}
+	for _, arg := range gatewayConfig.Args {
+		containerCmd.WriteString(" " + shellEscapeArg(arg))
+	}
+	return containerCmd.String()
+}
+
+func appendMCPGatewayBaseEnvFlags(containerCmd *strings.Builder, payloadPathPrefix string) {
+	containerCmd.WriteString(" -e MCP_GATEWAY_PORT")
+	containerCmd.WriteString(" -e MCP_GATEWAY_DOMAIN")
+	containerCmd.WriteString(" -e MCP_GATEWAY_API_KEY")
+	containerCmd.WriteString(" -e MCP_GATEWAY_PAYLOAD_DIR")
+	if payloadPathPrefix != "" {
+		containerCmd.WriteString(" -e MCP_GATEWAY_PAYLOAD_PATH_PREFIX")
+	}
+	containerCmd.WriteString(" -e MCP_GATEWAY_PAYLOAD_SIZE_THRESHOLD")
+	// Override DOCKER_HOST inside the gateway to match the fixed mount destination,
+	// regardless of what the runner's DOCKER_HOST was (custom path, tcp://, etc.).
+	containerCmd.WriteString(" -e DOCKER_HOST=unix:///var/run/docker.sock")
+	containerCmd.WriteString(" -e DEBUG")
+	containerCmd.WriteString(" -e MCP_GATEWAY_LOG_DIR")
+	containerCmd.WriteString(" -e GH_AW_MCP_LOG_DIR")
+	containerCmd.WriteString(" -e GH_AW_SAFE_OUTPUTS")
+	containerCmd.WriteString(" -e GH_AW_SAFE_OUTPUTS_CONFIG_PATH")
+	containerCmd.WriteString(" -e GH_AW_SAFE_OUTPUTS_TOOLS_PATH")
+	containerCmd.WriteString(" -e GH_AW_ASSETS_BRANCH")
+	containerCmd.WriteString(" -e GH_AW_ASSETS_MAX_SIZE_KB")
+	containerCmd.WriteString(" -e GH_AW_ASSETS_ALLOWED_EXTS")
+	containerCmd.WriteString(" -e DEFAULT_BRANCH")
+	containerCmd.WriteString(" -e GITHUB_MCP_SERVER_TOKEN")
+	containerCmd.WriteString(" -e GITHUB_MCP_GUARD_MIN_INTEGRITY")
+	containerCmd.WriteString(" -e GITHUB_MCP_GUARD_REPOS")
+	containerCmd.WriteString(" -e GITHUB_REPOSITORY")
+	containerCmd.WriteString(" -e GITHUB_SERVER_URL")
+	containerCmd.WriteString(" -e GITHUB_SHA")
+	containerCmd.WriteString(" -e GITHUB_WORKSPACE")
+	containerCmd.WriteString(" -e GITHUB_TOKEN")
+	containerCmd.WriteString(" -e GITHUB_RUN_ID")
+	containerCmd.WriteString(" -e GITHUB_RUN_NUMBER")
+	containerCmd.WriteString(" -e GITHUB_RUN_ATTEMPT")
+	containerCmd.WriteString(" -e GITHUB_JOB")
+	containerCmd.WriteString(" -e GITHUB_ACTION")
+	containerCmd.WriteString(" -e GITHUB_EVENT_NAME")
+	containerCmd.WriteString(" -e GITHUB_EVENT_PATH")
+	containerCmd.WriteString(" -e GITHUB_ACTOR")
+	containerCmd.WriteString(" -e GITHUB_ACTOR_ID")
+	containerCmd.WriteString(" -e GITHUB_TRIGGERING_ACTOR")
+	containerCmd.WriteString(" -e GITHUB_WORKFLOW")
+	containerCmd.WriteString(" -e GITHUB_WORKFLOW_REF")
+	containerCmd.WriteString(" -e GITHUB_WORKFLOW_SHA")
+	containerCmd.WriteString(" -e GITHUB_REF")
+	containerCmd.WriteString(" -e GITHUB_REF_NAME")
+	containerCmd.WriteString(" -e GITHUB_REF_TYPE")
+	containerCmd.WriteString(" -e GITHUB_HEAD_REF")
+	containerCmd.WriteString(" -e GITHUB_BASE_REF")
+	containerCmd.WriteString(" -e RUNNER_TEMP")
+}
+
+func appendMCPGatewayConditionalEnvFlags(containerCmd *strings.Builder, workflowData *WorkflowData, engine CodingAgentEngine, hasGitHub bool, githubTool map[string]any, tools map[string]any) {
+	if hasGitHub && getGitHubType(githubTool) == GitHubMCPModeRemote && engine.GetID() == "copilot" {
+		containerCmd.WriteString(" -e GITHUB_PERSONAL_ACCESS_TOKEN")
+	}
+	if IsMCPScriptsEnabled(workflowData.MCPScripts) {
+		containerCmd.WriteString(" -e GH_AW_MCP_SCRIPTS_PORT")
+		containerCmd.WriteString(" -e GH_AW_MCP_SCRIPTS_API_KEY")
+	}
+	if workflowData.OTLPEndpoint != "" {
+		containerCmd.WriteString(" -e GITHUB_AW_OTEL_TRACE_ID")
+		containerCmd.WriteString(" -e GITHUB_AW_OTEL_PARENT_SPAN_ID")
+		// Pass OTEL_EXPORTER_OTLP_HEADERS as an env var so that auth credentials
+		// are not embedded in the stdin JSON config pipe. mcpg reads this env var
+		// as the standard OTel mechanism for providing OTLP authentication headers.
+		containerCmd.WriteString(" -e OTEL_EXPORTER_OTLP_HEADERS")
+	}
+	if hasGitHubOIDCAuthInTools(tools) {
+		containerCmd.WriteString(" -e ACTIONS_ID_TOKEN_REQUEST_URL")
+		containerCmd.WriteString(" -e ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+	}
+}
+
+func appendMCPGatewayCustomAndHTTPEnvFlags(containerCmd *strings.Builder, workflowData *WorkflowData, gatewayConfig *MCPGatewayRuntimeConfig, mcpEnvVars map[string]string, hasGitHub bool, githubTool map[string]any, tools map[string]any, engine CodingAgentEngine) {
+	if len(gatewayConfig.Env) > 0 {
+		envVarNames := sliceutil.MapKeys(gatewayConfig.Env)
+		sort.Strings(envVarNames)
+		for _, envVarName := range envVarNames {
+			containerCmd.WriteString(" -e " + envVarName)
+		}
+	}
+	if len(mcpEnvVars) == 0 {
+		return
+	}
+	addedEnvVars := buildAddedGatewayEnvVarSet(workflowData, gatewayConfig, hasGitHub, githubTool, tools, engine)
+	var envVarNames []string
+	for envVarName := range mcpEnvVars {
+		if !setutil.Contains(addedEnvVars, envVarName) {
+			envVarNames = append(envVarNames, envVarName)
+		}
+	}
+	sort.Strings(envVarNames)
+	for _, envVarName := range envVarNames {
+		containerCmd.WriteString(" -e " + envVarName)
+	}
+	if mcpSetupGeneratorLog.Enabled() && len(envVarNames) > 0 {
+		mcpSetupGeneratorLog.Printf("Added %d HTTP MCP environment variables to gateway container: %v", len(envVarNames), envVarNames)
+	}
+}
+
+func buildAddedGatewayEnvVarSet(workflowData *WorkflowData, gatewayConfig *MCPGatewayRuntimeConfig, hasGitHub bool, githubTool map[string]any, tools map[string]any, engine CodingAgentEngine) map[string]struct {
+} {
+	addedEnvVars := make(map[string]struct {
+	})
+	standardEnvVars := []string{
+		"MCP_GATEWAY_PORT", "MCP_GATEWAY_DOMAIN", "MCP_GATEWAY_API_KEY", "MCP_GATEWAY_PAYLOAD_DIR", "DEBUG",
+		"MCP_GATEWAY_LOG_DIR", "GH_AW_MCP_LOG_DIR", "GH_AW_SAFE_OUTPUTS",
+		"GH_AW_SAFE_OUTPUTS_CONFIG_PATH", "GH_AW_SAFE_OUTPUTS_TOOLS_PATH",
+		"GH_AW_ASSETS_BRANCH", "GH_AW_ASSETS_MAX_SIZE_KB", "GH_AW_ASSETS_ALLOWED_EXTS",
+		"DEFAULT_BRANCH", "GITHUB_MCP_SERVER_TOKEN", "GITHUB_MCP_GUARD_MIN_INTEGRITY", "GITHUB_MCP_GUARD_REPOS",
+		"GITHUB_REPOSITORY", "GITHUB_SERVER_URL", "GITHUB_SHA", "GITHUB_WORKSPACE",
+		"RUNNER_TEMP",
+		"GITHUB_TOKEN", "GITHUB_RUN_ID", "GITHUB_RUN_NUMBER", "GITHUB_RUN_ATTEMPT",
+		"GITHUB_JOB", "GITHUB_ACTION", "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH",
+		"GITHUB_ACTOR", "GITHUB_ACTOR_ID", "GITHUB_TRIGGERING_ACTOR",
+		"GITHUB_WORKFLOW", "GITHUB_WORKFLOW_REF", "GITHUB_WORKFLOW_SHA",
+		"GITHUB_REF", "GITHUB_REF_NAME", "GITHUB_REF_TYPE", "GITHUB_HEAD_REF", "GITHUB_BASE_REF",
+	}
+	for _, envVar := range standardEnvVars {
+		addedEnvVars[envVar] = struct {
+		}{}
+	}
+	if hasGitHub && getGitHubType(githubTool) == GitHubMCPModeRemote && engine.GetID() == "copilot" {
+		addedEnvVars["GITHUB_PERSONAL_ACCESS_TOKEN"] = struct {
+		}{}
+	}
+	if IsMCPScriptsEnabled(workflowData.MCPScripts) {
+		addedEnvVars["GH_AW_MCP_SCRIPTS_PORT"] = struct {
+		}{}
+		addedEnvVars["GH_AW_MCP_SCRIPTS_API_KEY"] = struct {
+		}{}
+	}
+	if workflowData.OTLPEndpoint != "" {
+		addedEnvVars["GITHUB_AW_OTEL_TRACE_ID"] = struct {
+		}{}
+		addedEnvVars["GITHUB_AW_OTEL_PARENT_SPAN_ID"] = struct {
+		}{}
+		addedEnvVars["OTEL_EXPORTER_OTLP_HEADERS"] = struct {
+		}{}
+	}
+	if hasGitHubOIDCAuthInTools(tools) {
+		addedEnvVars["ACTIONS_ID_TOKEN_REQUEST_URL"] = struct {
+		}{}
+		addedEnvVars["ACTIONS_ID_TOKEN_REQUEST_TOKEN"] = struct {
+		}{}
+	}
+	for envVarName := range gatewayConfig.Env {
+		addedEnvVars[envVarName] = struct {
+		}{}
+	}
+	return addedEnvVars
 }

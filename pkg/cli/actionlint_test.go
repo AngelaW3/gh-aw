@@ -3,10 +3,12 @@
 package cli
 
 import (
-	"bytes"
-	"os"
-	"strings"
+	"context"
 	"testing"
+
+	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseAndDisplayActionlintOutput(t *testing.T) {
@@ -26,6 +28,8 @@ func TestParseAndDisplayActionlintOutput(t *testing.T) {
 ]`,
 			expectedOutput: []string{
 				".github/workflows/test.lock.yml:10:14: error: [runner-label] label \"ubuntu-slim\" is unknown",
+				"runs-on: ubuntu-slim",
+				"^",
 			},
 			expectError:   false,
 			expectedCount: 1,
@@ -58,109 +62,6 @@ func TestParseAndDisplayActionlintOutput(t *testing.T) {
 			stdout:      `{invalid json}`,
 			expectError: true,
 		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Capture stderr output
-			originalStderr := os.Stderr
-			r, w, _ := os.Pipe()
-			os.Stderr = w
-
-			count, kinds, err := parseAndDisplayActionlintOutput(tt.stdout, tt.verbose)
-
-			// Restore stderr and get output
-			w.Close()
-			os.Stderr = originalStderr
-			var buf bytes.Buffer
-			buf.ReadFrom(r)
-			output := buf.String()
-
-			// Check error expectation
-			if tt.expectError && err == nil {
-				t.Errorf("Expected error but got none")
-			}
-			if !tt.expectError && err != nil {
-				t.Errorf("Unexpected error: %v", err)
-			}
-
-			// Check count
-			if count != tt.expectedCount {
-				t.Errorf("Expected count %d, got %d", tt.expectedCount, count)
-			}
-
-			// Check kinds map
-			if !tt.expectError && tt.expectedKinds != nil {
-				if len(kinds) != len(tt.expectedKinds) {
-					t.Errorf("Expected %d kinds, got %d", len(tt.expectedKinds), len(kinds))
-				}
-				for kind, expectedCount := range tt.expectedKinds {
-					if kinds[kind] != expectedCount {
-						t.Errorf("Expected %d errors of kind %s, got %d", expectedCount, kind, kinds[kind])
-					}
-				}
-			}
-
-			// Check expected output strings are present
-			for _, expected := range tt.expectedOutput {
-				if !strings.Contains(output, expected) {
-					t.Errorf("Expected output to contain %q, but it didn't.\nGot: %s", expected, output)
-				}
-			}
-		})
-	}
-}
-
-func TestGetActionlintVersion(t *testing.T) {
-	// Reset the cached version before test
-	originalVersion := actionlintVersion
-	defer func() { actionlintVersion = originalVersion }()
-
-	tests := []struct {
-		name          string
-		presetVersion string
-		expectCached  bool
-	}{
-		{
-			name:          "first call fetches version",
-			presetVersion: "",
-			expectCached:  false,
-		},
-		{
-			name:          "second call returns cached version",
-			presetVersion: "1.7.9",
-			expectCached:  true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			actionlintVersion = tt.presetVersion
-
-			// If we preset a version, this should return immediately
-			if tt.expectCached {
-				version, err := getActionlintVersion()
-				if err != nil {
-					t.Errorf("Unexpected error: %v", err)
-				}
-				if version != tt.presetVersion {
-					t.Errorf("Expected cached version %q, got %q", tt.presetVersion, version)
-				}
-			}
-		})
-	}
-}
-
-func TestParseAndDisplayActionlintOutputMultiFile(t *testing.T) {
-	tests := []struct {
-		name           string
-		stdout         string
-		verbose        bool
-		expectedOutput []string
-		expectError    bool
-		expectedCount  int
-		expectedKinds  map[string]int
-	}{
 		{
 			name: "multiple errors from multiple files",
 			stdout: `[
@@ -195,60 +96,47 @@ func TestParseAndDisplayActionlintOutputMultiFile(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Capture stderr output
-			originalStderr := os.Stderr
-			r, w, _ := os.Pipe()
-			os.Stderr = w
+			var count int
+			var kinds map[string]int
+			var err error
 
-			count, kinds, err := parseAndDisplayActionlintOutput(tt.stdout, tt.verbose)
+			output := testutil.CaptureStderr(t, func() {
+				count, kinds, err = parseAndDisplayActionlintOutput(tt.stdout, tt.verbose)
+			})
 
-			// Restore stderr and get output
-			w.Close()
-			os.Stderr = originalStderr
-			var buf bytes.Buffer
-			buf.ReadFrom(r)
-			output := buf.String()
-
-			// Check error expectation
-			if tt.expectError && err == nil {
-				t.Errorf("Expected error but got none")
-			}
-			if !tt.expectError && err != nil {
-				t.Errorf("Unexpected error: %v", err)
-			}
-
-			// Check count
-			if count != tt.expectedCount {
-				t.Errorf("Expected count %d, got %d", tt.expectedCount, count)
-			}
-
-			// Check kinds map
-			if !tt.expectError && tt.expectedKinds != nil {
-				if len(kinds) != len(tt.expectedKinds) {
-					t.Errorf("Expected %d kinds, got %d", len(tt.expectedKinds), len(kinds))
+			if tt.expectError {
+				require.Error(t, err, "should return error for invalid input")
+			} else {
+				require.NoError(t, err, "should not return error for valid input")
+				assert.Equal(t, tt.expectedCount, count, "error count should match expected")
+				if tt.expectedKinds != nil {
+					assert.Equal(t, tt.expectedKinds, kinds, "error kinds should match expected")
 				}
-				for kind, expectedCount := range tt.expectedKinds {
-					if kinds[kind] != expectedCount {
-						t.Errorf("Expected %d errors of kind %s, got %d", expectedCount, kind, kinds[kind])
-					}
-				}
-			}
-
-			// Check expected output strings are present
-			for _, expected := range tt.expectedOutput {
-				if !strings.Contains(output, expected) {
-					t.Errorf("Expected output to contain %q, but it didn't.\nGot: %s", expected, output)
+				for _, expected := range tt.expectedOutput {
+					assert.Contains(t, output, expected,
+						"output should contain %q", expected)
 				}
 			}
 		})
 	}
 }
 
+func TestGetActionlintVersion(t *testing.T) {
+	original := actionlintVersion
+	defer func() { actionlintVersion = original }()
+
+	actionlintVersion = "1.7.9"
+	version, err := getActionlintVersion(context.Background())
+	require.NoError(t, err, "should not error when version is cached")
+	assert.Equal(t, "1.7.9", version, "should return cached version")
+}
+
 func TestDisplayActionlintSummary(t *testing.T) {
 	tests := []struct {
-		name             string
-		stats            *ActionlintStats
-		expectedContains []string
+		name                string
+		stats               *ActionlintStats
+		expectedContains    []string
+		notExpectedContains []string
 	}{
 		{
 			name: "summary with errors and warnings",
@@ -309,68 +197,77 @@ func TestDisplayActionlintSummary(t *testing.T) {
 			stats:            nil,
 			expectedContains: []string{},
 		},
+		// Regression tests: integration failures must never produce "No issues found"
+		{
+			name: "integration errors only - no lint issues",
+			stats: &ActionlintStats{
+				TotalWorkflows:    3,
+				TotalErrors:       0,
+				TotalWarnings:     0,
+				IntegrationErrors: 2,
+				ErrorsByKind:      map[string]int{},
+			},
+			expectedContains: []string{
+				"Actionlint Summary",
+				"Checked 3 workflow(s)",
+				"2 actionlint invocation(s) failed",
+				"tooling or integration error",
+			},
+			notExpectedContains: []string{
+				"No issues found",
+			},
+		},
+		{
+			name: "integration errors alongside lint issues",
+			stats: &ActionlintStats{
+				TotalWorkflows:    4,
+				TotalErrors:       5,
+				TotalWarnings:     0,
+				IntegrationErrors: 1,
+				ErrorsByKind:      map[string]int{"syntax": 5},
+			},
+			expectedContains: []string{
+				"Actionlint Summary",
+				"Checked 4 workflow(s)",
+				"Found 5 issue(s)",
+				"1 actionlint invocation(s) also failed with tooling errors",
+			},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Save original stats and restore after test
 			originalStats := actionlintStats
 			defer func() { actionlintStats = originalStats }()
-
-			// Set up test stats
 			actionlintStats = tt.stats
 
-			// Capture stderr output
-			originalStderr := os.Stderr
-			r, w, _ := os.Pipe()
-			os.Stderr = w
+			output := testutil.CaptureStderr(t, displayActionlintSummary)
 
-			displayActionlintSummary()
-
-			// Restore stderr and get output
-			w.Close()
-			os.Stderr = originalStderr
-			var buf bytes.Buffer
-			buf.ReadFrom(r)
-			output := buf.String()
-
-			// Check expected strings are present
 			for _, expected := range tt.expectedContains {
-				if !strings.Contains(output, expected) {
-					t.Errorf("Expected output to contain %q, but it didn't.\nGot: %s", expected, output)
-				}
+				assert.Contains(t, output, expected,
+					"output should contain %q", expected)
+			}
+			for _, notExpected := range tt.notExpectedContains {
+				assert.NotContains(t, output, notExpected,
+					"output must not contain %q", notExpected)
 			}
 		})
 	}
 }
 
 func TestInitActionlintStats(t *testing.T) {
-	// Save original stats and restore after test
 	originalStats := actionlintStats
 	defer func() { actionlintStats = originalStats }()
 
-	// Initialize stats
 	initActionlintStats()
 
-	// Check that stats were initialized
-	if actionlintStats == nil {
-		t.Fatal("actionlintStats should not be nil after initialization")
-	}
-	if actionlintStats.TotalWorkflows != 0 {
-		t.Errorf("TotalWorkflows should be 0, got %d", actionlintStats.TotalWorkflows)
-	}
-	if actionlintStats.TotalErrors != 0 {
-		t.Errorf("TotalErrors should be 0, got %d", actionlintStats.TotalErrors)
-	}
-	if actionlintStats.TotalWarnings != 0 {
-		t.Errorf("TotalWarnings should be 0, got %d", actionlintStats.TotalWarnings)
-	}
-	if actionlintStats.ErrorsByKind == nil {
-		t.Error("ErrorsByKind should not be nil after initialization")
-	}
-	if len(actionlintStats.ErrorsByKind) != 0 {
-		t.Errorf("ErrorsByKind should be empty, got %d entries", len(actionlintStats.ErrorsByKind))
-	}
+	require.NotNil(t, actionlintStats, "actionlintStats should not be nil after initialization")
+	assert.Zero(t, actionlintStats.TotalWorkflows, "TotalWorkflows should start at 0")
+	assert.Zero(t, actionlintStats.TotalErrors, "TotalErrors should start at 0")
+	assert.Zero(t, actionlintStats.TotalWarnings, "TotalWarnings should start at 0")
+	assert.Zero(t, actionlintStats.IntegrationErrors, "IntegrationErrors should start at 0")
+	assert.NotNil(t, actionlintStats.ErrorsByKind, "ErrorsByKind map should be initialized")
+	assert.Empty(t, actionlintStats.ErrorsByKind, "ErrorsByKind should start empty")
 }
 
 func TestGetActionlintDocsURL(t *testing.T) {
@@ -405,6 +302,11 @@ func TestGetActionlintDocsURL(t *testing.T) {
 			expected: "https://github.com/rhysd/actionlint/blob/main/docs/checks.md#check-syntax-expression",
 		},
 		{
+			name:     "syntax-check kind",
+			kind:     "syntax-check",
+			expected: "https://github.com/rhysd/actionlint/blob/main/docs/checks.md#check-unexpected-keys",
+		},
+		{
 			name:     "generic kind with check- prefix",
 			kind:     "check-job-deps",
 			expected: "https://github.com/rhysd/actionlint/blob/main/docs/checks.md#check-job-deps",
@@ -419,9 +321,48 @@ func TestGetActionlintDocsURL(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := getActionlintDocsURL(tt.kind)
-			if result != tt.expected {
-				t.Errorf("getActionlintDocsURL(%q) = %q, want %q", tt.kind, result, tt.expected)
-			}
+			assert.Equal(t, tt.expected, result, "docs URL should match expected for kind %q", tt.kind)
+		})
+	}
+}
+
+func TestBuildActionlintIntegrationStatus(t *testing.T) {
+	tests := []struct {
+		name              string
+		includeShellcheck bool
+		includePyflakes   bool
+		expected          string
+	}{
+		{
+			name:              "both integrations enabled",
+			includeShellcheck: true,
+			includePyflakes:   true,
+			expected:          "with shellcheck/pyflakes",
+		},
+		{
+			name:              "only shellcheck enabled",
+			includeShellcheck: true,
+			includePyflakes:   false,
+			expected:          "with shellcheck only",
+		},
+		{
+			name:              "only pyflakes enabled",
+			includeShellcheck: false,
+			includePyflakes:   true,
+			expected:          "with pyflakes only",
+		},
+		{
+			name:              "both integrations disabled",
+			includeShellcheck: false,
+			includePyflakes:   false,
+			expected:          "without shellcheck/pyflakes",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := buildActionlintIntegrationStatus(tt.includeShellcheck, tt.includePyflakes)
+			assert.Equal(t, tt.expected, result, "integration status should match")
 		})
 	}
 }

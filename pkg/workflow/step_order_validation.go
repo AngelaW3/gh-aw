@@ -1,14 +1,16 @@
 package workflow
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
-	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/constants"
 )
 
-var stepOrderLog = logger.New("workflow:step_order_validation")
+var stepOrderLog = newValidationLogger("step_order")
 
 // StepType represents the type of step being generated
 type StepType int
@@ -115,7 +117,7 @@ func (t *StepOrderTracker) ValidateStepOrdering() error {
 			"compile",
 			"workflow steps",
 			"artifact uploads without secret redaction",
-			fmt.Errorf("artifact uploads found but no secret redaction step was added"),
+			errors.New("artifact uploads found but no secret redaction step was added"),
 			"This is a critical security issue - a compiler bug. Please report this issue to the gh-aw maintainers with your workflow file:\nhttps://github.com/github/gh-aw/issues/new",
 		)
 	}
@@ -176,24 +178,39 @@ func (t *StepOrderTracker) findUnscannablePaths(artifactUploads []StepRecord) []
 }
 
 // isPathScannedBySecretRedaction checks if a path would be scanned by the secret redaction step
+// or is otherwise safe to upload (known engine-controlled diagnostic paths).
 func isPathScannedBySecretRedaction(path string) bool {
-	// Paths must be under /tmp/gh-aw/ or /opt/gh-aw/ to be scanned
-	// Accept both literal paths and environment variable references
-	if !strings.HasPrefix(path, "/tmp/gh-aw/") && !strings.HasPrefix(path, "/opt/gh-aw/") {
-		// Check if it's an environment variable that might resolve to /tmp/gh-aw/ or /opt/gh-aw/
-		// For now, we'll allow ${{ env.* }} patterns through as we can't resolve them at compile time
-		// Assume environment variables that might contain /tmp/gh-aw or /opt/gh-aw paths are safe
-		// This is a conservative assumption - in practice these are controlled by the compiler
-		return strings.Contains(path, "${{ env.")
+	// Exclusion patterns (paths starting with !) are not uploaded - they tell the artifact
+	// action to skip matching files. They do not need to be scanned by secret redaction.
+	if strings.HasPrefix(path, "!") {
+		return true
 	}
 
-	// Path must have one of the scanned extensions: .txt, .json, .log, .jsonl
-	ext := filepath.Ext(path)
-	scannedExtensions := []string{".txt", ".json", ".log", ".jsonl"}
-	for _, scannedExt := range scannedExtensions {
-		if ext == scannedExt {
+	// Paths must be under /tmp/gh-aw/ or ${RUNNER_TEMP}/gh-aw/ to be scanned.
+	// Accept both literal paths and environment variable references.
+	// Engines that produce output outside /tmp/gh-aw/ must move their files into /tmp/gh-aw/
+	// via GetPreBundleSteps before the unified artifact upload (see gemini_engine.go).
+	if !strings.HasPrefix(path, constants.TmpGhAwDirSlash) && !strings.HasPrefix(path, constants.GhAwRootDirShellSlash) && !strings.HasPrefix(path, constants.GhAwRootDirSlash) {
+		// Check if it's an environment variable that might resolve to /tmp/gh-aw/ or ${RUNNER_TEMP}/gh-aw/
+		// For now, we'll allow ${{ env.* }} patterns through as we can't resolve them at compile time
+		// Assume environment variables that might contain /tmp/gh-aw or ${RUNNER_TEMP}/gh-aw paths are safe
+		// This is a conservative assumption - in practice these are controlled by the compiler
+		if strings.Contains(path, "${{ env.") {
 			return true
 		}
+
+		return false
+	}
+
+	// Path must have one of the scanned extensions that the redact_secrets step covers.
+	// .patch files are git-diff output written to /tmp/gh-aw/ by the safe-outputs MCP server
+	// and are covered by the redact_secrets step before the unified artifact is uploaded.
+	// .bundle files are git bundle files written to /tmp/gh-aw/ when patch-format: bundle is
+	// configured. They are binary files but must still pass through secret redaction.
+	ext := filepath.Ext(path)
+	scannedExtensions := []string{".txt", ".json", ".log", ".jsonl", ".patch", ".bundle"}
+	if slices.Contains(scannedExtensions, ext) {
+		return true
 	}
 
 	// If path is a directory (ends with /), we assume it contains scannable files

@@ -1,5 +1,5 @@
 ---
-title: Cross-Repository Issue Tracking
+title: 'Example: Cross-Repository Issue Tracking'
 description: Centralize issue tracking across multiple repositories with automated tracking issue creation and status synchronization.
 sidebar:
   badge: { text: 'Multi-Repo', variant: 'note' }
@@ -13,25 +13,48 @@ Use cross-repo issue tracking for component-based architectures where multiple t
 
 ## How It Works
 
+```mermaid
+flowchart LR
+    subgraph comp["Component repos"]
+        ev1([Issue opened
+component-alpha]) --> agent1[Tracking agent]
+        ev2([Issue opened
+component-beta]) --> agent2[Tracking agent]
+    end
+    agent1 -->|create-issue| central[central-tracker]
+    agent2 -->|create-issue| central
+```
+
 Workflows in component repositories create tracking issues in a central repository when local issues are opened, updated, or closed. The central repository maintains references to all component issues, enabling organization-wide visibility and reporting.
 
 ## Basic Tracking Issue Creation
 
 Create tracking issues in central repository when component issues are opened:
 
+```mermaid
+flowchart LR
+    subgraph comp["component-alpha"]
+        ev([Issue opened]) --> agent[Tracking agent]
+    end
+    agent -->|create-issue| central["central-tracker\n[component-alpha] ..."]
+```
+
 ```aw wrap
 ---
 on:
   issues:
     types: [opened]
+
 permissions:
   contents: read
   actions: read
+
 tools:
   github:
     toolsets: [issues]
+
 safe-outputs:
-  github-token: ${{ secrets.CROSS_REPO_PAT }}
+  github-token: ${{ secrets.GH_AW_CROSS_REPO_PAT }}
   create-issue:
     target-repo: "myorg/central-tracker"
     title-prefix: "[component-alpha] "
@@ -45,7 +68,7 @@ tracking issue in the central tracker.
 
 **Original issue:** ${{ github.event.issue.html_url }}
 **Issue number:** ${{ github.event.issue.number }}
-**Content:** "${{ needs.activation.outputs.text }}"
+**Content:** "${{ steps.sanitized.outputs.text }}"
 
 Create tracking issue with link to original, component identifier, summary, suggested priority, and labels `from-component-alpha` and `tracking-issue`.
 ```
@@ -54,19 +77,31 @@ Create tracking issue with link to original, component identifier, summary, sugg
 
 Update tracking issues when component issues change status:
 
+```mermaid
+flowchart LR
+    subgraph comp["component-alpha"]
+        ev(["Issue closed /\nreopened / labeled"]) --> agent[Tracking agent]
+    end
+    agent -->|find tracking issue| central[central-tracker]
+    agent -->|add-comment| central
+```
+
 ```aw wrap
 ---
 on:
   issues:
     types: [closed, reopened, labeled, unlabeled]
+
 permissions:
   contents: read
   actions: read
+
 tools:
   github:
     toolsets: [issues]
+
 safe-outputs:
-  github-token: ${{ secrets.CROSS_REPO_PAT }}
+  github-token: ${{ secrets.GH_AW_CROSS_REPO_PAT }}
   add-comment:
     target-repo: "myorg/central-tracker"
     target: "*"  # Find related tracking issue
@@ -86,20 +121,33 @@ Search for tracking issue in `myorg/central-tracker` and add comment with status
 
 Track issues that span multiple component repositories:
 
+```mermaid
+flowchart LR
+    subgraph comp["Component repos"]
+        ev([Cross-component\nissue opened]) --> agent[Tracking agent]
+    end
+    agent -->|create-issue primary| central[central-tracker]
+    agent -->|create-issue child| a[component-alpha]
+    agent -->|create-issue child| b[component-beta]
+```
+
 ```aw wrap
 ---
 on:
   issues:
     types: [opened]
     # Triggered when issue has 'cross-component' label
+
 permissions:
   contents: read
   actions: read
+
 tools:
   github:
     toolsets: [issues]
+
 safe-outputs:
-  github-token: ${{ secrets.CROSS_REPO_PAT }}
+  github-token: ${{ secrets.GH_AW_CROSS_REPO_PAT }}
   create-issue:
     max: 3  # May create issues in multiple tracking repos
     target-repo: "myorg/central-tracker"
@@ -120,6 +168,15 @@ Identify affected components, create primary tracking issue in central tracker w
 
 Track issues from external/upstream repositories:
 
+```mermaid
+flowchart LR
+    subgraph trigger["Manual trigger"]
+        ev([workflow_dispatch\nexternal URL]) --> agent[Tracking agent]
+    end
+    agent -->|web-fetch| ext[External issue]
+    agent -->|create-issue| tracker["dependency-tracker\n[upstream] ..."]
+```
+
 ```aw wrap
 ---
 on:
@@ -129,14 +186,17 @@ on:
         description: 'URL of external issue to track'
         required: true
         type: string
+
 permissions:
   contents: read
+
 tools:
   github:
     toolsets: [issues]
   web-fetch:
+
 safe-outputs:
-  github-token: ${{ secrets.CROSS_REPO_PAT }}
+  github-token: ${{ secrets.GH_AW_CROSS_REPO_PAT }}
   create-issue:
     target-repo: "myorg/dependency-tracker"
     title-prefix: "[upstream] "
@@ -156,19 +216,33 @@ Fetch external issue details, identify affected internal projects, and create tr
 
 Triage component issues and route to appropriate trackers:
 
+```mermaid
+flowchart LR
+    subgraph comp["component-alpha"]
+        ev([Issue opened]) --> agent[Triage agent]
+    end
+    agent -->|security| sec[security-tracker]
+    agent -->|feature| feat[feature-tracker]
+    agent -->|bug| bugs[bug-tracker]
+    agent -->|infra| ops[ops-tracker]
+```
+
 ```aw wrap
 ---
 on:
   issues:
     types: [opened]
+
 permissions:
   contents: read
   actions: read
+
 tools:
   github:
     toolsets: [issues]
+
 safe-outputs:
-  github-token: ${{ secrets.CROSS_REPO_PAT }}
+  github-token: ${{ secrets.GH_AW_CROSS_REPO_PAT }}
   create-issue:
     max: 2
     title-prefix: "[auto-triaged] "
@@ -179,7 +253,7 @@ safe-outputs:
 Analyze new issues and create tracking issues in appropriate repositories.
 
 **Original issue:** ${{ github.event.issue.html_url }}
-**Content:** "${{ needs.activation.outputs.text }}"
+**Content:** "${{ steps.sanitized.outputs.text }}"
 
 Analyze issue severity and route to appropriate tracker: security issues to `myorg/security-tracker`, features to `myorg/feature-tracker`, bugs to `myorg/bug-tracker`, or infrastructure to `myorg/ops-tracker`. Include original link, triage reasoning, priority, affected components, and SLA targets.
 ```
@@ -188,16 +262,31 @@ Analyze issue severity and route to appropriate tracker: security issues to `myo
 
 Create weekly summary of tracked issues:
 
+```mermaid
+flowchart LR
+    schedule([Weekly schedule]) --> agent[Report agent]
+    subgraph sources["Component repos"]
+        a[component-alpha]
+        b[component-beta]
+        n[component-N]
+    end
+    agent -->|query issues| a & b & n
+    agent -->|create-discussion| central["central-tracker\nweekly summary"]
+```
+
 ```aw wrap
 ---
 on: weekly on monday
+
 permissions:
   contents: read
+
 tools:
   github:
     toolsets: [issues]
+
 safe-outputs:
-  github-token: ${{ secrets.CROSS_REPO_PAT }}
+  github-token: ${{ secrets.GH_AW_CROSS_REPO_PAT }}
   create-discussion:
     target-repo: "myorg/central-tracker"
     category: "Status Reports"
@@ -215,20 +304,32 @@ Summarize issues from all component repositories including open counts by priori
 
 Maintain references between component and tracking issues:
 
+```mermaid
+flowchart LR
+    subgraph comp["component-alpha"]
+        ev([Issue opened]) --> agent[Tracking agent]
+        original[original issue]
+    end
+    agent -->|create-issue| central["central-tracker\n[linked] ..."]
+    agent -->|add-comment| original
+```
+
 ```aw wrap
 ---
 on:
   issues:
     types: [opened]
+
 permissions:
   contents: read
-  issues: write
   actions: read
+
 tools:
   github:
     toolsets: [issues]
+
 safe-outputs:
-  github-token: ${{ secrets.CROSS_REPO_PAT }}
+  github-token: ${{ secrets.GH_AW_CROSS_REPO_PAT }}
   create-issue:
     target-repo: "myorg/central-tracker"
     title-prefix: "[linked] "
@@ -249,19 +350,33 @@ Create tracking issue in `myorg/central-tracker` with title "[linked] ${{ github
 
 Route issues to different trackers based on priority:
 
+```mermaid
+flowchart LR
+    subgraph comp["component-alpha"]
+        ev(["Issue opened /\nlabeled"]) --> agent[Priority router]
+    end
+    agent -->|P0| inc[incidents]
+    agent -->|P1| p1[priority-tracker]
+    agent -->|P2| central[central-tracker]
+    agent -->|P3| backlog[backlog]
+```
+
 ```aw wrap
 ---
 on:
   issues:
     types: [opened, labeled]
+
 permissions:
   contents: read
   actions: read
+
 tools:
   github:
     toolsets: [issues]
+
 safe-outputs:
-  github-token: ${{ secrets.CROSS_REPO_PAT }}
+  github-token: ${{ secrets.GH_AW_CROSS_REPO_PAT }}
   create-issue:
     max: 1
     title-prefix: "[priority-routed] "
@@ -285,7 +400,7 @@ Cross-repo issue tracking requires appropriate authentication:
 
 ```bash
 # Create PAT with issues and repository read permissions
-gh aw secrets set CROSS_REPO_PAT --value "ghp_your_token_here"
+gh aw secrets set GH_AW_CROSS_REPO_PAT --value "ghp_your_token_here"
 ```
 
 **Required Permissions:**
@@ -294,23 +409,11 @@ gh aw secrets set CROSS_REPO_PAT --value "ghp_your_token_here"
 
 ### GitHub App Configuration
 
-```yaml wrap
-safe-outputs:
-  app:
-    app-id: ${{ vars.TRACKER_APP_ID }}
-    private-key: ${{ secrets.TRACKER_APP_PRIVATE_KEY }}
-    repositories: ["central-tracker", "security-tracker", "feature-tracker"]
-  create-issue:
-    target-repo: "myorg/central-tracker"
-```
-
-## Best Practices
-
-Use consistent title prefixes and component labels for organization. Automate status synchronization when component issues change, including closures and reopens. Implement a consistent tagging strategy and document conventions for discoverability. For scaling, space out tracking issue creation to avoid rate limits, batch updates when possible, and archive old trackers periodically.
+For enhanced security, use GitHub App installation tokens. See [Using a GitHub App for Authentication](/gh-aw/reference/auth/#using-a-github-app-for-authentication) for complete configuration including repository scoping options.
 
 ## Related Documentation
 
-- [MultiRepoOps Design Pattern](/gh-aw/patterns/multirepoops/) - Complete multi-repo overview
+- [MultiRepoOps Design Pattern](/gh-aw/patterns/multi-repo-ops/) - Complete multi-repo overview
 - [Feature Synchronization](/gh-aw/examples/multi-repo/feature-sync/) - Code sync patterns
 - [Safe Outputs Reference](/gh-aw/reference/safe-outputs/) - Issue creation configuration
-- [GitHub Tools](/gh-aw/reference/tools/#github-tools-github) - API access configuration
+- [GitHub Tools](/gh-aw/reference/github-tools/) - API access configuration

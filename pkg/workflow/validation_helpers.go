@@ -6,20 +6,10 @@
 //
 // # Available Helper Functions
 //
+//   - newValidationLogger() - Creates a standardized logger for a validation domain
 //   - validateIntRange() - Validates that an integer value is within a specified range
-//   - ValidateRequired() - Validates that a required field is not empty
-//   - ValidateMaxLength() - Validates that a field does not exceed maximum length
-//   - ValidateMinLength() - Validates that a field meets minimum length requirement
-//   - ValidateInList() - Validates that a value is in an allowed list
-//   - ValidatePositiveInt() - Validates that a value is a positive integer
-//   - ValidateNonNegativeInt() - Validates that a value is a non-negative integer
-//   - fileExists() - Checks if a file exists at the given path
-//   - isEmptyOrNil() - Checks if a value is empty, nil, or zero (Phase 2)
-//   - getMapFieldAsString() - Safely extracts a string field from a map[string]any (Phase 2)
-//   - getMapFieldAsMap() - Safely extracts a nested map from a map[string]any (Phase 2)
-//   - getMapFieldAsBool() - Safely extracts a boolean field from a map[string]any (Phase 2)
-//   - getMapFieldAsInt() - Safely extracts an integer field from a map[string]any (Phase 2)
-//   - dirExists() - Checks if a directory exists at the given path (Phase 2)
+//   - validateMountStringFormat() - Parses and validates a "source:dest:mode" mount string
+//   - containsTrigger() - Reports whether an 'on:' section includes a named trigger
 //
 // # Design Rationale
 //
@@ -31,18 +21,32 @@
 //   - Reduce cognitive overhead when writing new validators
 //
 // For the validation architecture overview, see validation.go.
+// Parse/coercion helpers live in parse_helpers.go and config_preprocessing.go.
 
 package workflow
 
 import (
+	"errors"
 	"fmt"
-	"os"
+	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
 )
 
 var validationHelpersLog = logger.New("workflow:validation_helpers")
+
+// newValidationLogger creates a standardized logger for a validation domain.
+// It follows the naming convention "workflow:<domain>_validation" used across
+// all *_validation.go files.
+//
+// Example:
+//
+//	var engineValidationLog = newValidationLogger("engine")
+//	// produces logger named "workflow:engine_validation"
+func newValidationLogger(domain string) *logger.Logger {
+	return logger.New("workflow:" + domain + "_validation")
+}
 
 // validateIntRange validates that a value is within the specified inclusive range [min, max].
 // It returns an error if the value is outside the range, with a descriptive message
@@ -72,360 +76,148 @@ func validateIntRange(value, min, max int, fieldName string) error {
 	return nil
 }
 
-// ValidateRequired validates that a required field is not empty
-func ValidateRequired(field, value string) error {
-	if strings.TrimSpace(value) == "" {
-		validationHelpersLog.Printf("Required field validation failed: field=%s", field)
-		return NewValidationError(
-			field,
-			value,
-			"field is required and cannot be empty",
-			fmt.Sprintf("Provide a non-empty value for '%s'", field),
-		)
+// validateMountStringFormat parses a mount string and validates its basic format.
+// Expected format: "source:destination:mode" where mode is "ro" or "rw".
+// Returns (source, dest, mode, nil) on success, or ("", "", "", error) on failure.
+// The error message describes which aspect of the format is invalid.
+// Callers are responsible for wrapping the error with context-appropriate error types.
+func validateMountStringFormat(mount string) (source, dest, mode string, err error) {
+	parts := strings.Split(mount, ":")
+	if len(parts) != 3 {
+		validationHelpersLog.Printf("Invalid mount format: %q (expected 3 colon-separated parts, got %d)", mount, len(parts))
+		return "", "", "", errors.New("must follow 'source:destination:mode' format with exactly 3 colon-separated parts")
 	}
-	return nil
+	mode = parts[2]
+	if mode != "ro" && mode != "rw" {
+		validationHelpersLog.Printf("Invalid mount mode: %q in %q (must be 'ro' or 'rw')", mode, mount)
+		return parts[0], parts[1], parts[2], fmt.Errorf("mode must be 'ro' or 'rw', got %q", mode)
+	}
+	validationHelpersLog.Printf("Valid mount: source=%s, dest=%s, mode=%s", parts[0], parts[1], mode)
+	return parts[0], parts[1], parts[2], nil
 }
 
-// ValidateMaxLength validates that a field does not exceed maximum length
-func ValidateMaxLength(field, value string, maxLength int) error {
-	if len(value) > maxLength {
-		return NewValidationError(
-			field,
-			value,
-			fmt.Sprintf("field exceeds maximum length of %d characters (actual: %d)", maxLength, len(value)),
-			fmt.Sprintf("Shorten '%s' to %d characters or less", field, maxLength),
-		)
-	}
-	return nil
+// mountValidationKind classifies the result of parsing and validating a mount entry.
+// Callers use it to translate shared parsing results into context-specific errors
+// without re-implementing format, mode, and empty-path branching.
+type mountValidationKind int
+
+const (
+	// mountValidationOK indicates the mount parsed successfully and both paths are non-empty.
+	mountValidationOK mountValidationKind = iota
+	// mountValidationFormatError indicates the mount did not have exactly three colon-separated parts.
+	mountValidationFormatError
+	// mountValidationModeError indicates the mount mode was present but not one of "ro" or "rw".
+	mountValidationModeError
+	// mountValidationEmptySource indicates the mount source path was empty after successful parsing.
+	mountValidationEmptySource
+	// mountValidationEmptyDestination indicates the mount destination path was empty after successful parsing.
+	mountValidationEmptyDestination
+)
+
+// mountParts contains the parsed components of a mount string.
+// Fields may still be populated when validation fails after parsing, such as for
+// invalid modes or empty source/destination paths.
+type mountParts struct {
+	source string
+	dest   string
+	mode   string
 }
 
-// ValidateMinLength validates that a field meets minimum length requirement
-func ValidateMinLength(field, value string, minLength int) error {
-	if len(value) < minLength {
-		return NewValidationError(
-			field,
-			value,
-			fmt.Sprintf("field is shorter than minimum length of %d characters (actual: %d)", minLength, len(value)),
-			fmt.Sprintf("Ensure '%s' is at least %d characters long", field, minLength),
-		)
-	}
-	return nil
-}
-
-// ValidateInList validates that a value is in an allowed list
-func ValidateInList(field, value string, allowedValues []string) error {
-	for _, allowed := range allowedValues {
-		if value == allowed {
-			return nil
-		}
-	}
-
-	validationHelpersLog.Printf("List validation failed: field=%s, value=%s not in allowed list", field, value)
-	return NewValidationError(
-		field,
-		value,
-		fmt.Sprintf("value is not in allowed list: %v", allowedValues),
-		fmt.Sprintf("Choose one of the allowed values for '%s': %s", field, strings.Join(allowedValues, ", ")),
-	)
-}
-
-// ValidatePositiveInt validates that a value is a positive integer
-func ValidatePositiveInt(field string, value int) error {
-	if value <= 0 {
-		return NewValidationError(
-			field,
-			fmt.Sprintf("%d", value),
-			"value must be a positive integer",
-			fmt.Sprintf("Provide a positive integer value for '%s'", field),
-		)
-	}
-	return nil
-}
-
-// ValidateNonNegativeInt validates that a value is a non-negative integer
-func ValidateNonNegativeInt(field string, value int) error {
-	if value < 0 {
-		return NewValidationError(
-			field,
-			fmt.Sprintf("%d", value),
-			"value must be a non-negative integer",
-			fmt.Sprintf("Provide a non-negative integer value for '%s'", field),
-		)
-	}
-	return nil
-}
-
-// fileExists checks if a file exists at the given path.
-// Returns true if the file exists and is accessible, false otherwise.
-//
-// This helper consolidates common file existence checking patterns.
-//
-// Example:
-//
-//	if !fileExists(agentPath) {
-//	    return NewValidationError("agent.file", agentPath, "file does not exist", "...")
-//	}
-func fileExists(path string) bool {
-	if path == "" {
-		validationHelpersLog.Print("File existence check failed: empty path")
-		return false
-	}
-
-	info, err := os.Stat(path)
+// parseMountEntry parses a mount string and classifies the validation result.
+// It returns the parsed parts together with a mountValidationKind so callers can
+// map the shared result to their own error constructors. On format errors the
+// returned parts are empty; on mode and empty-path errors any successfully parsed
+// fields are preserved in mountParts.
+func parseMountEntry(mount string) (mountParts, mountValidationKind) {
+	source, dest, mode, err := validateMountStringFormat(mount)
 	if err != nil {
-		validationHelpersLog.Printf("File existence check failed: path=%s, error=%v", path, err)
-		return false
+		if source == "" && dest == "" && mode == "" {
+			return mountParts{}, mountValidationFormatError
+		}
+		return mountParts{source: source, dest: dest, mode: mode}, mountValidationModeError
 	}
-
-	return !info.IsDir()
+	if source == "" {
+		return mountParts{source: source, dest: dest, mode: mode}, mountValidationEmptySource
+	}
+	if dest == "" {
+		return mountParts{source: source, dest: dest, mode: mode}, mountValidationEmptyDestination
+	}
+	return mountParts{source: source, dest: dest, mode: mode}, mountValidationOK
 }
 
-// isEmptyOrNil evaluates whether a value represents an empty or absent state.
-// This consolidates various emptiness checks across the codebase into a single
-// reusable function. The function handles multiple value types with appropriate
-// emptiness semantics for each.
+// validateStringEnumField checks that a config field, if present, contains one
+// of the allowed string values. Non-string values and unrecognised strings are
+// removed from the map (treated as absent) and a warning is logged. Use this
+// for fields that are pure string enums with no boolean shorthand.
 //
-// Returns true when encountering:
-//   - nil values (representing absence)
-//   - strings that are empty or contain only whitespace
-//   - numeric types equal to zero
-//   - boolean false
-//   - collections (slices, maps) with no elements
-//
-// Usage pattern:
-//
-//	if isEmptyOrNil(configValue) {
-//	    return NewValidationError("fieldName", "", "required field missing", "provide a value")
-//	}
-func isEmptyOrNil(candidate any) bool {
-	// Handle nil case first
-	if candidate == nil {
-		return true
+// GitHub Actions expression strings (e.g. "${{ inputs.policy }}") are accepted
+// without enum validation and passed through unchanged; the resolved value is
+// validated at runtime by the safe-output handler.
+func validateStringEnumField(configData map[string]any, fieldName string, allowed []string, debugLog *logger.Logger) {
+	if configData == nil {
+		return
 	}
+	val, exists := configData[fieldName]
+	if !exists || val == nil {
+		return
+	}
+	strVal, ok := val.(string)
+	if !ok {
+		if debugLog != nil {
+			debugLog.Printf("Invalid %s value %v (must be one of %v), ignoring", fieldName, val, allowed)
+		}
+		delete(configData, fieldName)
+		return
+	}
+	// GitHub Actions expressions are validated at runtime by the handler.
+	if containsExpression(strVal) {
+		if debugLog != nil {
+			debugLog.Printf("%s value is a GitHub Actions expression, skipping compile-time enum validation", fieldName)
+		}
+		return
+	}
+	if !slices.Contains(allowed, strVal) {
+		if debugLog != nil {
+			debugLog.Printf("Invalid %s value %v (must be one of %v), ignoring", fieldName, val, allowed)
+		}
+		delete(configData, fieldName)
+	}
+}
 
-	// Type-specific emptiness checks using reflection-free approach
-	switch typedValue := candidate.(type) {
+// validateNoDuplicateIDs checks that all items have unique IDs extracted by idFunc.
+// The onDuplicate callback creates the error to return when a duplicate is found.
+func validateNoDuplicateIDs[T any](items []T, idFunc func(T) string, onDuplicate func(string) error) error {
+	seen := make(map[string]struct{})
+	for _, item := range items {
+		id := idFunc(item)
+		if _, ok := seen[id]; ok {
+			return onDuplicate(id)
+		}
+		seen[id] = struct{}{}
+	}
+	return nil
+}
+
+// containsTrigger reports whether the given 'on:' section value includes
+// the named trigger. It handles the three GitHub Actions forms:
+//   - string:          "on: <triggerName>"
+//   - []any:           "on: [push, <triggerName>]"
+//   - map[string]any:  "on:\n  <triggerName>: ..."
+func containsTrigger(onSection any, triggerName string) bool {
+	found := false
+	switch on := onSection.(type) {
 	case string:
-		// String is empty if blank after trimming whitespace
-		return len(strings.TrimSpace(typedValue)) == 0
-	case int:
-		return typedValue == 0
-	case int8:
-		return typedValue == 0
-	case int16:
-		return typedValue == 0
-	case int32:
-		return typedValue == 0
-	case int64:
-		return typedValue == 0
-	case uint:
-		return typedValue == 0
-	case uint8:
-		return typedValue == 0
-	case uint16:
-		return typedValue == 0
-	case uint32:
-		return typedValue == 0
-	case uint64:
-		return typedValue == 0
-	case float32:
-		return typedValue == 0.0
-	case float64:
-		return typedValue == 0.0
-	case bool:
-		// false represents empty boolean state
-		return !typedValue
+		found = on == triggerName
 	case []any:
-		return len(typedValue) == 0
+		for _, trigger := range on {
+			if triggerStr, ok := trigger.(string); ok && triggerStr == triggerName {
+				found = true
+				break
+			}
+		}
 	case map[string]any:
-		return len(typedValue) == 0
+		_, found = on[triggerName]
 	}
-
-	// Non-nil values of unrecognized types are considered non-empty
-	return false
-}
-
-// getMapFieldAsString retrieves a string value from a configuration map with safe type handling.
-// This function wraps the common pattern of extracting string fields from map[string]any structures
-// that result from YAML parsing, providing consistent error behavior and logging.
-//
-// The function returns the fallback value in these scenarios:
-//   - Source map is nil
-//   - Requested key doesn't exist in map
-//   - Value at key is not a string type
-//
-// Parameters:
-//   - source: The configuration map to query
-//   - fieldKey: The key to look up in the map
-//   - fallback: Value returned when extraction fails
-//
-// Example usage:
-//
-//	titleValue := getMapFieldAsString(frontmatter, "title", "")
-//	if titleValue == "" {
-//	    return NewValidationError("title", "", "title required", "provide a title")
-//	}
-func getMapFieldAsString(source map[string]any, fieldKey string, fallback string) string {
-	// Early return for nil map
-	if source == nil {
-		return fallback
-	}
-
-	// Attempt to retrieve value
-	retrievedValue, keyFound := source[fieldKey]
-	if !keyFound {
-		return fallback
-	}
-
-	// Verify type before returning
-	stringValue, isString := retrievedValue.(string)
-	if !isString {
-		validationHelpersLog.Printf("Type mismatch for key %q: expected string, found %T", fieldKey, retrievedValue)
-		return fallback
-	}
-
-	return stringValue
-}
-
-// getMapFieldAsMap retrieves a nested map value from a configuration map with safe type handling.
-// This consolidates the pattern of extracting nested configuration sections while handling
-// type mismatches gracefully. Returns nil when the field cannot be extracted as a map.
-//
-// Parameters:
-//   - source: The parent configuration map
-//   - fieldKey: The key identifying the nested map
-//
-// Example usage:
-//
-//	toolsSection := getMapFieldAsMap(config, "tools")
-//	if toolsSection != nil {
-//	    playwrightConfig := getMapFieldAsMap(toolsSection, "playwright")
-//	}
-func getMapFieldAsMap(source map[string]any, fieldKey string) map[string]any {
-	// Guard against nil source
-	if source == nil {
-		return nil
-	}
-
-	// Look up the field
-	retrievedValue, keyFound := source[fieldKey]
-	if !keyFound {
-		return nil
-	}
-
-	// Type assert to nested map
-	mapValue, isMap := retrievedValue.(map[string]any)
-	if !isMap {
-		validationHelpersLog.Printf("Type mismatch for key %q: expected map[string]any, found %T", fieldKey, retrievedValue)
-		return nil
-	}
-
-	return mapValue
-}
-
-// getMapFieldAsBool retrieves a boolean value from a configuration map with safe type handling.
-// This wraps the pattern of extracting boolean configuration flags while providing consistent
-// fallback behavior when the value is missing or has an unexpected type.
-//
-// Parameters:
-//   - source: The configuration map to query
-//   - fieldKey: The key to look up
-//   - fallback: Value returned when extraction fails
-//
-// Example usage:
-//
-//	sandboxEnabled := getMapFieldAsBool(config, "sandbox", false)
-//	if sandboxEnabled {
-//	    // Enable sandbox mode
-//	}
-func getMapFieldAsBool(source map[string]any, fieldKey string, fallback bool) bool {
-	// Handle nil source
-	if source == nil {
-		return fallback
-	}
-
-	// Retrieve value from map
-	retrievedValue, keyFound := source[fieldKey]
-	if !keyFound {
-		return fallback
-	}
-
-	// Verify boolean type
-	booleanValue, isBoolean := retrievedValue.(bool)
-	if !isBoolean {
-		validationHelpersLog.Printf("Type mismatch for key %q: expected bool, found %T", fieldKey, retrievedValue)
-		return fallback
-	}
-
-	return booleanValue
-}
-
-// getMapFieldAsInt retrieves an integer value from a configuration map with automatic numeric type conversion.
-// This function handles the common pattern of extracting numeric config values that may be represented
-// as various numeric types in YAML (int, int64, float64, uint64). It delegates to parseIntValue for
-// the actual type conversion logic.
-//
-// Parameters:
-//   - source: The configuration map to query
-//   - fieldKey: The key to look up
-//   - fallback: Value returned when extraction or conversion fails
-//
-// Example usage:
-//
-//	retentionDays := getMapFieldAsInt(config, "retention-days", 30)
-//	if err := validateIntRange(retentionDays, 1, 90, "retention-days"); err != nil {
-//	    return err
-//	}
-func getMapFieldAsInt(source map[string]any, fieldKey string, fallback int) int {
-	// Guard against nil source
-	if source == nil {
-		return fallback
-	}
-
-	// Look up the value
-	retrievedValue, keyFound := source[fieldKey]
-	if !keyFound {
-		return fallback
-	}
-
-	// Attempt numeric conversion using existing utility
-	convertedInt, conversionOk := parseIntValue(retrievedValue)
-	if !conversionOk {
-		validationHelpersLog.Printf("Failed to convert key %q to int: got %T", fieldKey, retrievedValue)
-		return fallback
-	}
-
-	return convertedInt
-}
-
-// dirExists verifies that a filesystem path exists and represents a directory.
-// This consolidates directory existence checking patterns used throughout validation code.
-// Returns false for empty paths, non-existent paths, or paths that reference files.
-//
-// Example usage:
-//
-//	if !dirExists(workflowDirectory) {
-//	    return NewValidationError("directory", workflowDirectory, "directory not found", "create the directory")
-//	}
-func dirExists(targetPath string) bool {
-	// Reject empty paths immediately
-	if len(targetPath) == 0 {
-		validationHelpersLog.Print("Directory check received empty path")
-		return false
-	}
-
-	// Stat the path to check existence and type
-	pathInfo, statError := os.Stat(targetPath)
-	if statError != nil {
-		validationHelpersLog.Printf("Directory check failed for %q: %v", targetPath, statError)
-		return false
-	}
-
-	// Verify it's actually a directory
-	isDirectory := pathInfo.IsDir()
-	if !isDirectory {
-		validationHelpersLog.Printf("Path %q exists but is not a directory", targetPath)
-	}
-
-	return isDirectory
+	validationHelpersLog.Printf("containsTrigger: trigger=%s, found=%t", triggerName, found)
+	return found
 }

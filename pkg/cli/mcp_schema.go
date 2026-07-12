@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/github/gh-aw/pkg/logger"
 	"github.com/google/jsonschema-go/jsonschema"
 )
+
+var mcpSchemaLog = logger.New("cli:mcp_schema")
 
 // GenerateSchema generates a JSON schema from a Go struct type.
 // This is used for both MCP tool input parameters (InputSchema) and output data types.
@@ -35,12 +38,6 @@ func GenerateSchema[T any]() (*jsonschema.Schema, error) {
 	return jsonschema.For[T](nil)
 }
 
-// GenerateOutputSchema is deprecated. Use GenerateSchema instead.
-// This function is kept for backward compatibility but will be removed in a future version.
-func GenerateOutputSchema[T any]() (*jsonschema.Schema, error) {
-	return GenerateSchema[T]()
-}
-
 // AddSchemaDefault adds a default value to a property in a JSON schema.
 // This is useful for elicitation defaults (SEP-1024) that improve UX by
 // suggesting sensible starting values to MCP clients.
@@ -60,7 +57,7 @@ func AddSchemaDefault(schema *jsonschema.Schema, propertyName string, value any)
 
 	prop, ok := schema.Properties[propertyName]
 	if !ok {
-		return nil // Property doesn't exist, nothing to do
+		return fmt.Errorf("schema property %q not found", propertyName)
 	}
 
 	// Marshal the value to JSON
@@ -69,6 +66,7 @@ func AddSchemaDefault(schema *jsonschema.Schema, propertyName string, value any)
 		return fmt.Errorf("failed to marshal default value for %s: %w", propertyName, err)
 	}
 
+	mcpSchemaLog.Printf("Setting default value for schema property: %s", propertyName)
 	prop.Default = json.RawMessage(defaultBytes)
 	return nil
 }

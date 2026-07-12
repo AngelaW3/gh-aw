@@ -10,7 +10,7 @@
 - Full JSON Schema Draft 2020-12 support
 - Type-safe schema generation from Go structs
 - Built-in validation engine
-- Active maintenance and community support
+- MIT licensed; maintained by Google
 
 **Maintainers:** Google (github.com/google)
 
@@ -37,7 +37,7 @@ The library is used for **automatic JSON schema generation for MCP (Model Contex
 import "github.com/google/jsonschema-go/jsonschema"
 
 schema, err := jsonschema.ForType(typ, &jsonschema.ForOptions{})
-```text
+```
 
 **Purpose:** Generates JSON Schema from Go `reflect.Type`, automatically inferring schema properties from struct fields.
 
@@ -48,9 +48,9 @@ func GenerateOutputSchema[T any]() (*jsonschema.Schema, error) {
     typ := reflect.TypeOf(zero)
     return jsonschema.ForType(typ, &jsonschema.ForOptions{})
 }
-```text
+```
 
-**Purpose:** Provides a generic wrapper for schema generation, leveraging Go 1.18+ generics for compile-time type safety.
+**Purpose:** Provides a generic wrapper for schema generation, using Go 1.18+ generics for compile-time type safety.
 
 ### Usage Patterns Observed
 
@@ -83,7 +83,7 @@ tool := &mcp.Tool{
     Description:  "My tool description",
     OutputSchema: schema,
 }
-```text
+```
 
 ## Research Summary
 
@@ -106,28 +106,27 @@ tool := &mcp.Tool{
 3. **Validation Engine**
    - Direct validation of Go values against schemas
    - No intermediate JSON marshaling required for validation
-   - Comprehensive error reporting
+   - Error reporting
 
-4. **Developer-Friendly API**
-   - Concise function signatures following Go idioms
-   - Good integration with Go idioms
+4. **API Design**
+   - Function signatures follow Go idioms
    - Clear documentation and examples
 
 ### Recent Changes (v0.3.0 and Beyond)
 
 Based on upstream activity and community discussions:
 
-- **Enhanced Type Mapping:** Improved handling of pointer types for nullable fields
+- **Type Mapping:** Improved handling of pointer types for nullable fields
 - **Better Error Messages:** More descriptive validation errors, especially for `additionalProperties` violations
 - **Performance Improvements:** Optimizations in validation logic
 - **TypeSchemas Key Update:** Changed from `any` to `reflect.Type` for better type safety
-- **Struct Tag Support:** Comprehensive support for `json` and `jsonschema` struct tags
+- **Struct Tag Support:** Support for `json` and `jsonschema` struct tags
 
 ### Anticipated v0.4.0 Features
 
 While not officially released, upstream development suggests:
 - Deeper customization for schema inference
-- Enhanced default value support
+- Expanded default value support
 - More informative validation error messages
 - Better meta-schema integration
 - Improved handling of complex Go types
@@ -145,8 +144,8 @@ While not officially released, upstream development suggests:
    - Could add schema validation for MCP tool inputs/outputs
    - Would provide runtime type safety for AI agent interactions
 
-3. **Leverage Schema Descriptions**
-   - Expand `jsonschema:` tag usage for richer tool documentation
+3. **Use Schema Descriptions**
+   - Expand `jsonschema:` tag usage for more detailed tool documentation
    - More detailed descriptions help AI agents understand tool outputs
 
 ### Feature Opportunities
@@ -186,7 +185,7 @@ While not officially released, upstream development suggests:
    - 💡 Could extend pattern to other schema operations
 
 4. **Testing Coverage**
-   - ✅ Comprehensive test coverage for schema generation
+   - ✅ Test coverage for schema generation
    - ✅ Tests for scalar types, nested objects, and array elements
    - 💡 Could add validation tests for schema correctness
 
@@ -228,7 +227,7 @@ if err != nil {
 tool := &mcp.Tool{
     OutputSchema: schema,
 }
-```text
+```
 
 ### Schema Generation Guidelines
 

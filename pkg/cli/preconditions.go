@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -12,52 +13,6 @@ import (
 )
 
 var preconditionsLog = logger.New("cli:preconditions")
-
-// PreconditionCheckResult holds the result of precondition checks
-type PreconditionCheckResult struct {
-	RepoSlug     string // The repository slug (owner/repo)
-	IsPublicRepo bool   // Whether the repository is public
-}
-
-// CheckInteractivePreconditions runs common precondition checks for interactive commands
-// like `gh aw add` and `gh aw init`. These checks verify:
-// - GitHub CLI authentication
-// - Git repository presence
-// - GitHub Actions enabled
-// - User has write permissions
-//
-// The verbose parameter controls whether success messages are printed.
-// Returns the repository slug and whether it's public on success.
-func CheckInteractivePreconditions(verbose bool) (*PreconditionCheckResult, error) {
-	result := &PreconditionCheckResult{}
-
-	// Step 1: Check gh auth status
-	if err := checkGHAuthStatusShared(verbose); err != nil {
-		return nil, err
-	}
-
-	// Step 2: Check git repository and get org/repo
-	repoSlug, err := checkGitRepositoryShared(verbose)
-	if err != nil {
-		return nil, err
-	}
-	result.RepoSlug = repoSlug
-
-	// Step 3: Check GitHub Actions is enabled
-	if err := checkActionsEnabledShared(repoSlug, verbose); err != nil {
-		return nil, err
-	}
-
-	// Step 4: Check user permissions
-	if err := checkUserPermissionsShared(repoSlug, verbose); err != nil {
-		return nil, err
-	}
-
-	// Step 5: Check repository visibility
-	result.IsPublicRepo = checkRepoVisibilityShared(repoSlug)
-
-	return result, nil
-}
 
 // checkGHAuthStatusShared verifies the user is logged in to GitHub CLI
 func checkGHAuthStatusShared(verbose bool) error {
@@ -72,7 +27,7 @@ func checkGHAuthStatusShared(verbose bool) error {
 		fmt.Fprintln(os.Stderr, "")
 		fmt.Fprintln(os.Stderr, console.FormatCommandMessage("  gh auth login"))
 		fmt.Fprintln(os.Stderr, "")
-		return fmt.Errorf("not authenticated with GitHub CLI")
+		return errors.New("not authenticated with GitHub CLI")
 	}
 
 	if verbose {
@@ -81,42 +36,6 @@ func checkGHAuthStatusShared(verbose bool) error {
 	}
 
 	return nil
-}
-
-// checkGitRepositoryShared verifies we're in a git repo and returns the repo slug
-func checkGitRepositoryShared(verbose bool) (string, error) {
-	preconditionsLog.Print("Checking git repository status")
-
-	// Check if we're in a git repository
-	if !isGitRepo() {
-		fmt.Fprintln(os.Stderr, console.FormatErrorMessage("Not in a git repository."))
-		fmt.Fprintln(os.Stderr, "")
-		fmt.Fprintln(os.Stderr, "Please navigate to a git repository or initialize one with:")
-		fmt.Fprintln(os.Stderr, "")
-		fmt.Fprintln(os.Stderr, console.FormatCommandMessage("  git init"))
-		fmt.Fprintln(os.Stderr, "")
-		return "", fmt.Errorf("not in a git repository")
-	}
-
-	// Try to get the repository slug
-	repoSlug, err := GetCurrentRepoSlug()
-	if err != nil {
-		preconditionsLog.Printf("Could not determine repository automatically: %v", err)
-		fmt.Fprintln(os.Stderr, console.FormatErrorMessage("Could not determine the repository automatically."))
-		fmt.Fprintln(os.Stderr, "")
-		fmt.Fprintln(os.Stderr, "Please ensure you have a remote configured:")
-		fmt.Fprintln(os.Stderr, "")
-		fmt.Fprintln(os.Stderr, console.FormatCommandMessage("  git remote add origin https://github.com/owner/repo.git"))
-		fmt.Fprintln(os.Stderr, "")
-		return "", fmt.Errorf("could not determine repository: %w", err)
-	}
-
-	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("Target repository: %s", repoSlug)))
-	}
-	preconditionsLog.Printf("Target repository: %s", repoSlug)
-
-	return repoSlug, nil
 }
 
 // checkActionsEnabledShared verifies that GitHub Actions is enabled for the repository
@@ -173,7 +92,7 @@ func checkActionsEnabledShared(repoSlug string, verbose bool) error {
 		fmt.Fprintln(os.Stderr, "Note: For organization repositories, this setting may be controlled at the org level.")
 		fmt.Fprintln(os.Stderr, "Contact an organization owner if you cannot change this setting.")
 		fmt.Fprintln(os.Stderr, "")
-		return fmt.Errorf("") // Error already displayed above
+		return errors.New("repository action permissions prevent agentic workflows from running")
 	case "selected":
 		// Selected actions - need to check if GitHub-owned actions are allowed
 		if err := checkSelectedActionsPermissions(permissions.SelectedActionsURL, verbose); err != nil {
@@ -225,7 +144,7 @@ func checkSelectedActionsPermissions(selectedActionsURL string, verbose bool) er
 		fmt.Fprintln(os.Stderr, "Note: For organization repositories, this setting may be controlled at the org level.")
 		fmt.Fprintln(os.Stderr, "Contact an organization owner if you cannot change this setting.")
 		fmt.Fprintln(os.Stderr, "")
-		return fmt.Errorf("") // Error already displayed above
+		return errors.New("GitHub-owned actions are not allowed in this repository")
 	}
 
 	if verbose {
@@ -240,22 +159,25 @@ func parseJSON(data []byte, v any) error {
 	return json.Unmarshal(data, v)
 }
 
-// checkUserPermissionsShared verifies the user has write/admin access
-func checkUserPermissionsShared(repoSlug string, verbose bool) error {
+// checkUserPermissionsShared verifies the user has write/admin access.
+// Returns (hasWriteAccess, error) to allow callers to track write access status.
+func checkUserPermissionsShared(repoSlug string, verbose bool) (bool, error) {
 	preconditionsLog.Print("Checking user permissions")
 
 	parts := strings.Split(repoSlug, "/")
 	if len(parts) != 2 {
-		return fmt.Errorf("invalid repository format: %s", repoSlug)
+		return false, fmt.Errorf("invalid repository format: %s", repoSlug)
 	}
 	owner, repo := parts[0], parts[1]
 
 	hasAccess, err := checkRepositoryAccess(owner, repo)
 	if err != nil {
 		preconditionsLog.Printf("Failed to check repository access: %v", err)
-		// If we can't check, warn but continue - actual operations will fail if no access
+		// If we can't verify permissions, assume no write access to avoid
+		// prompting users for secrets they cannot configure. Users can always
+		// set secrets manually later with: gh aw secrets set <SECRET> --repo <REPO>
 		fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Could not verify repository permissions. Proceeding anyway..."))
-		return nil
+		return false, nil
 	}
 
 	if !hasAccess {
@@ -267,7 +189,7 @@ func checkUserPermissionsShared(repoSlug string, verbose bool) error {
 		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Repository permissions verified"))
 	}
 
-	return nil
+	return hasAccess, nil
 }
 
 // checkRepoVisibilityShared checks if the repository is public or private
@@ -275,7 +197,7 @@ func checkRepoVisibilityShared(repoSlug string) bool {
 	preconditionsLog.Print("Checking repository visibility")
 
 	// Use gh api to check repository visibility
-	output, err := workflow.RunGH("Checking repository visibility...", "api", fmt.Sprintf("/repos/%s", repoSlug), "--jq", ".visibility")
+	output, err := workflow.RunGH("Checking repository visibility...", "api", "/repos/"+repoSlug, "--jq", ".visibility")
 	if err != nil {
 		preconditionsLog.Printf("Could not check repository visibility: %v", err)
 		// Default to public if we can't determine

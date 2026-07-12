@@ -51,16 +51,15 @@ Test workflow with lock-for-agent enabled.
 	}
 
 	// Generate YAML and verify it contains lock/unlock steps
-	yamlContent, err := compiler.generateYAML(workflowData, testFile)
+	yamlContent, _, _, err := compiler.generateYAML(workflowData, testFile)
 	if err != nil {
 		t.Fatalf("Failed to generate YAML: %v", err)
 	}
 
 	// Check for lock-specific content in generated YAML
 	expectedStrings := []string{
-		"Lock issue for agent workflow",
-		"Unlock issue after agent workflow",
-		"GH_AW_LOCK_FOR_AGENT: \"true\"",
+		"Lock issue for agentic workflow",
+		"Unlock issue after agentic workflow",
 		"lock-issue.cjs",   // Check for require() call to lock-issue script
 		"unlock-issue.cjs", // Check for require() call to unlock-issue script
 	}
@@ -73,19 +72,19 @@ Test workflow with lock-for-agent enabled.
 
 	// Verify lock step is in activation job
 	activationJobSection := extractJobSection(yamlContent, "activation")
-	if !strings.Contains(activationJobSection, "Lock issue for agent workflow") {
+	if !strings.Contains(activationJobSection, "Lock issue for agentic workflow") {
 		t.Error("Activation job should contain the lock step")
 	}
 
-	// Verify unlock step is in conclusion job
-	conclusionJobSection := extractJobSection(yamlContent, "conclusion")
-	if !strings.Contains(conclusionJobSection, "Unlock issue after agent workflow") {
-		t.Error("Conclusion job should contain the unlock step")
+	// Verify dedicated unlock job exists and has always() && not-skipped condition
+	unlockJobSection := extractJobSection(yamlContent, "unlock")
+	if !strings.Contains(unlockJobSection, "Unlock issue after agentic workflow") {
+		t.Error("Unlock job should contain the unlock step")
 	}
 
-	// Verify unlock step has always() condition
-	if !strings.Contains(conclusionJobSection, "if: (always())") {
-		t.Error("Unlock step should have always() condition")
+	// Verify unlock job has always() && activation-not-skipped condition at job level
+	if !strings.Contains(unlockJobSection, "always() && needs.activation.result != 'skipped'") {
+		t.Error("Unlock job should have always() && activation not-skipped condition")
 	}
 }
 
@@ -128,17 +127,17 @@ Test workflow with lock-for-agent but no reaction.
 	}
 
 	// Generate YAML and verify it contains lock/unlock steps
-	yamlContent, err := compiler.generateYAML(workflowData, testFile)
+	yamlContent, _, _, err := compiler.generateYAML(workflowData, testFile)
 	if err != nil {
 		t.Fatalf("Failed to generate YAML: %v", err)
 	}
 
 	// Lock and unlock steps should still be present
-	if !strings.Contains(yamlContent, "Lock issue for agent workflow") {
+	if !strings.Contains(yamlContent, "Lock issue for agentic workflow") {
 		t.Error("Generated YAML should contain lock step even without reaction")
 	}
 
-	if !strings.Contains(yamlContent, "Unlock issue after agent workflow") {
+	if !strings.Contains(yamlContent, "Unlock issue after agentic workflow") {
 		t.Error("Generated YAML should contain unlock step even without reaction")
 	}
 
@@ -199,17 +198,17 @@ Test workflow without lock-for-agent.
 	}
 
 	// Generate YAML and verify it does not contain lock/unlock steps
-	yamlContent, err := compiler.generateYAML(workflowData, testFile)
+	yamlContent, _, _, err := compiler.generateYAML(workflowData, testFile)
 	if err != nil {
 		t.Fatalf("Failed to generate YAML: %v", err)
 	}
 
 	// Lock and unlock steps should not be present
-	if strings.Contains(yamlContent, "Lock issue for agent workflow") {
+	if strings.Contains(yamlContent, "Lock issue for agentic workflow") {
 		t.Error("Generated YAML should not contain lock step when lock-for-agent is disabled")
 	}
 
-	if strings.Contains(yamlContent, "Unlock issue after agent workflow") {
+	if strings.Contains(yamlContent, "Unlock issue after agentic workflow") {
 		t.Error("Generated YAML should not contain unlock step when lock-for-agent is disabled")
 	}
 
@@ -264,17 +263,17 @@ Test workflow without lock-for-agent and without reaction.
 	}
 
 	// Generate YAML and verify it does not contain lock/unlock steps
-	yamlContent, err := compiler.generateYAML(workflowData, testFile)
+	yamlContent, _, _, err := compiler.generateYAML(workflowData, testFile)
 	if err != nil {
 		t.Fatalf("Failed to generate YAML: %v", err)
 	}
 
 	// Lock and unlock steps should not be present
-	if strings.Contains(yamlContent, "Lock issue for agent workflow") {
+	if strings.Contains(yamlContent, "Lock issue for agentic workflow") {
 		t.Error("Generated YAML should not contain lock step when lock-for-agent is disabled")
 	}
 
-	if strings.Contains(yamlContent, "Unlock issue after agent workflow") {
+	if strings.Contains(yamlContent, "Unlock issue after agentic workflow") {
 		t.Error("Generated YAML should not contain unlock step when lock-for-agent is disabled")
 	}
 
@@ -319,13 +318,13 @@ Test that lock-for-agent on issues doesn't break PR workflows.
 	}
 
 	// Generate YAML - should succeed without errors
-	yamlContent, err := compiler.generateYAML(workflowData, testFile)
+	yamlContent, _, _, err := compiler.generateYAML(workflowData, testFile)
 	if err != nil {
 		t.Fatalf("Failed to generate YAML: %v", err)
 	}
 
 	// Lock steps should not be present for PR event (no lock-for-agent in on.pull_request)
-	if strings.Contains(yamlContent, "Lock issue for agent workflow") {
+	if strings.Contains(yamlContent, "Lock issue for agentic workflow") {
 		t.Error("Generated YAML should not contain lock step for pull_request event")
 	}
 }
@@ -370,16 +369,15 @@ Test workflow with lock-for-agent enabled for issue_comment events.
 	}
 
 	// Generate YAML and verify it contains lock/unlock steps
-	yamlContent, err := compiler.generateYAML(workflowData, testFile)
+	yamlContent, _, _, err := compiler.generateYAML(workflowData, testFile)
 	if err != nil {
 		t.Fatalf("Failed to generate YAML: %v", err)
 	}
 
 	// Check for lock-specific content in generated YAML
 	expectedStrings := []string{
-		"Lock issue for agent workflow",
-		"Unlock issue after agent workflow",
-		"GH_AW_LOCK_FOR_AGENT: \"true\"",
+		"Lock issue for agentic workflow",
+		"Unlock issue after agentic workflow",
 		"lock-issue.cjs",   // Check for require() call to lock-issue script
 		"unlock-issue.cjs", // Check for require() call to unlock-issue script
 	}
@@ -392,7 +390,7 @@ Test workflow with lock-for-agent enabled for issue_comment events.
 
 	// Verify lock step is in activation job
 	activationJobSection := extractJobSection(yamlContent, "activation")
-	if !strings.Contains(activationJobSection, "Lock issue for agent workflow") {
+	if !strings.Contains(activationJobSection, "Lock issue for agentic workflow") {
 		t.Error("Activation job should contain the lock step")
 	}
 
@@ -401,20 +399,20 @@ Test workflow with lock-for-agent enabled for issue_comment events.
 		t.Error("Lock step condition should check for issue_comment event")
 	}
 
-	// Verify unlock step is in conclusion job
-	conclusionJobSection := extractJobSection(yamlContent, "conclusion")
-	if !strings.Contains(conclusionJobSection, "Unlock issue after agent workflow") {
-		t.Error("Conclusion job should contain the unlock step")
+	// Verify dedicated unlock job exists
+	unlockJobSection := extractJobSection(yamlContent, "unlock")
+	if !strings.Contains(unlockJobSection, "Unlock issue after agentic workflow") {
+		t.Error("Unlock job should contain the unlock step")
 	}
 
 	// Verify unlock condition includes issue_comment
-	if !strings.Contains(conclusionJobSection, "github.event_name == 'issue_comment'") {
+	if !strings.Contains(unlockJobSection, "github.event_name == 'issue_comment'") {
 		t.Error("Unlock step condition should check for issue_comment event")
 	}
 
-	// Verify unlock step has always() condition
-	if !strings.Contains(conclusionJobSection, "if: (always())") {
-		t.Error("Unlock step should have always() condition")
+	// Verify unlock job has always() && activation-not-skipped condition at job level
+	if !strings.Contains(unlockJobSection, "always() && needs.activation.result != 'skipped'") {
+		t.Error("Unlock job should have always() && activation not-skipped condition")
 	}
 
 	// Verify activation job has issues: write permission
@@ -422,9 +420,9 @@ Test workflow with lock-for-agent enabled for issue_comment events.
 		t.Error("Activation job should have issues: write permission when lock-for-agent is enabled")
 	}
 
-	// Verify conclusion job has issues: write permission
-	if !strings.Contains(conclusionJobSection, "issues: write") {
-		t.Error("Conclusion job should have issues: write permission when lock-for-agent is enabled")
+	// Verify unlock job has issues: write permission
+	if !strings.Contains(unlockJobSection, "issues: write") {
+		t.Error("Unlock job should have issues: write permission when lock-for-agent is enabled")
 	}
 }
 
@@ -470,7 +468,7 @@ Test that lock-for-agent is commented out in generated YAML.
 	}
 
 	// Generate YAML
-	yamlContent, err := compiler.generateYAML(workflowData, testFile)
+	yamlContent, _, _, err := compiler.generateYAML(workflowData, testFile)
 	if err != nil {
 		t.Fatalf("Failed to generate YAML: %v", err)
 	}
@@ -517,7 +515,7 @@ safe-outputs:
 
 # Lock For Agent with Safe Outputs Test
 
-Test that issue is unlocked in safe_outputs job before processing safe outputs.
+Test that safe_outputs job depends on unlock job.
 `
 
 	testFile := filepath.Join(tmpDir, "test-lock-for-agent-safe-outputs.md")
@@ -539,17 +537,15 @@ Test that issue is unlocked in safe_outputs job before processing safe outputs.
 	}
 
 	// Generate YAML
-	yamlContent, err := compiler.generateYAML(workflowData, testFile)
+	yamlContent, _, _, err := compiler.generateYAML(workflowData, testFile)
 	if err != nil {
 		t.Fatalf("Failed to generate YAML: %v", err)
 	}
 
 	// Check for lock and unlock steps in the workflow
 	expectedStrings := []string{
-		"Lock issue for agent workflow",                  // In activation job
-		"Unlock issue after agent workflow",              // In conclusion job
-		"Unlock issue for safe output operations",        // NEW: In safe_outputs job
-		"id: unlock-issue-for-safe-outputs",              // NEW: Step ID
+		"Lock issue for agentic workflow",                // In activation job
+		"Unlock issue after agentic workflow",            // In dedicated unlock job
 		"needs.activation.outputs.issue_locked == 'true", // Condition check
 		"unlock-issue.cjs",                               // Script reference
 	}
@@ -562,33 +558,24 @@ Test that issue is unlocked in safe_outputs job before processing safe outputs.
 
 	// Verify lock step is in activation job
 	activationJobSection := extractJobSection(yamlContent, "activation")
-	if !strings.Contains(activationJobSection, "Lock issue for agent workflow") {
+	if !strings.Contains(activationJobSection, "Lock issue for agentic workflow") {
 		t.Error("Activation job should contain the lock step")
 	}
 
-	// Verify unlock step is in safe_outputs job
+	// Verify dedicated unlock job exists with always() && not-skipped condition
+	unlockJobSection := extractJobSection(yamlContent, "unlock")
+	if !strings.Contains(unlockJobSection, "Unlock issue after agentic workflow") {
+		t.Error("Unlock job should contain the unlock step")
+	}
+
+	// Verify unlock job has always() && activation-not-skipped condition at job level
+	if !strings.Contains(unlockJobSection, "always() && needs.activation.result != 'skipped'") {
+		t.Error("Unlock job should have always() && activation not-skipped condition")
+	}
+
+	// Verify safe_outputs job depends on unlock job
 	safeOutputsJobSection := extractJobSection(yamlContent, "safe_outputs")
-	if !strings.Contains(safeOutputsJobSection, "Unlock issue for safe output operations") {
-		t.Error("safe_outputs job should contain the unlock step")
-	}
-
-	// Verify the unlock step appears BEFORE the safe output processing steps
-	unlockPos := strings.Index(safeOutputsJobSection, "Unlock issue for safe output operations")
-	processPos := strings.Index(safeOutputsJobSection, "Process Safe Outputs")
-	if unlockPos == -1 || processPos == -1 {
-		t.Error("Both unlock and process steps should exist in safe_outputs job")
-	} else if unlockPos > processPos {
-		t.Error("Unlock step should appear BEFORE Process Safe Outputs step")
-	}
-
-	// Verify unlock step in conclusion job still exists
-	conclusionJobSection := extractJobSection(yamlContent, "conclusion")
-	if !strings.Contains(conclusionJobSection, "Unlock issue after agent workflow") {
-		t.Error("Conclusion job should still contain the unlock step")
-	}
-
-	// Verify conclusion unlock has always() condition
-	if !strings.Contains(conclusionJobSection, "if: (always())") {
-		t.Error("Conclusion unlock step should have always() condition")
+	if !strings.Contains(safeOutputsJobSection, "unlock") {
+		t.Error("safe_outputs job should depend on unlock job")
 	}
 }

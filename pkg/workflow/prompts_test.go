@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/parser"
 	"github.com/github/gh-aw/pkg/stringutil"
 )
 
@@ -15,115 +16,10 @@ import (
 // Safe Outputs Prompt Tests
 // ============================================================================
 
-func TestGenerateSafeOutputsPromptStep_IncludesWhenEnabled(t *testing.T) {
-	// Test that safe outputs are included in unified prompt step when enabled
-	compiler := &Compiler{}
-	var yaml strings.Builder
-
-	// Create a config with create-issue enabled
-	safeOutputs := &SafeOutputsConfig{
-		CreateIssues: &CreateIssuesConfig{},
-	}
-
-	data := &WorkflowData{
-		ParsedTools: NewTools(map[string]any{}),
-		SafeOutputs: safeOutputs,
-	}
-
-	compiler.generateUnifiedPromptStep(&yaml, data)
-
-	output := yaml.String()
-	if !strings.Contains(output, "Create prompt with built-in context") {
-		t.Error("Expected unified prompt step to be generated when safe outputs enabled")
-	}
-	if !strings.Contains(output, "safe output tool") {
-		t.Error("Expected prompt to mention safe output tools")
-	}
-	if !strings.Contains(output, "gh CLI is NOT authenticated") {
-		t.Error("Expected prompt to warn about gh CLI not being authenticated")
-	}
-	if !strings.Contains(output, "safeoutputs MCP server") {
-		t.Error("Expected prompt to mention safeoutputs MCP server")
-	}
-}
-
-func TestGenerateSafeOutputsPromptStep_SkippedWhenDisabled(t *testing.T) {
-	// Test that safe outputs are not included in unified prompt step when disabled
-	compiler := &Compiler{}
-	var yaml strings.Builder
-
-	data := &WorkflowData{
-		ParsedTools: NewTools(map[string]any{}),
-		SafeOutputs: nil,
-	}
-
-	compiler.generateUnifiedPromptStep(&yaml, data)
-
-	output := yaml.String()
-	// Should still have unified step (for temp folder), but not safe outputs
-	if strings.Contains(output, "<safe-outputs>") {
-		t.Error("Expected safe outputs section to NOT be in unified prompt when disabled")
-	}
-}
-
 func TestSafeOutputsPromptText_FollowsXMLFormat(t *testing.T) {
 	// This test is for the embedded prompt text which is no longer used
 	// Skip it as we now generate the prompt dynamically
 	t.Skip("Safe outputs prompt is now generated dynamically based on enabled tools")
-}
-
-func TestSafeOutputsPrompt_NeverListsToolNames(t *testing.T) {
-	// CRITICAL: This test ensures tool names are NEVER listed in the safe outputs prompt.
-	// The agent must query the MCP server to discover available tools - listing them
-	// directly causes the agent to try accessing them before MCP setup is complete.
-	compiler := &Compiler{}
-	var yaml strings.Builder
-
-	// Create a config with multiple safe outputs enabled
-	safeOutputs := &SafeOutputsConfig{
-		CreateIssues:      &CreateIssuesConfig{},
-		AddComments:       &AddCommentsConfig{},
-		CreateDiscussions: &CreateDiscussionsConfig{},
-		UpdateIssues:      &UpdateIssuesConfig{},
-	}
-
-	data := &WorkflowData{
-		ParsedTools: NewTools(map[string]any{}),
-		SafeOutputs: safeOutputs,
-	}
-
-	compiler.generateUnifiedPromptStep(&yaml, data)
-	output := yaml.String()
-
-	// Verify safe outputs section exists
-	if !strings.Contains(output, "<safe-outputs>") {
-		t.Fatal("Expected safe outputs section in generated prompt")
-	}
-
-	// CRITICAL: Ensure tool names are NEVER listed in the prompt
-	forbiddenToolNames := []string{
-		"create_issue",
-		"add_comment",
-		"create_discussion",
-		"update_issue",
-		"update_pull_request",
-		"close_issue",
-		"close_pull_request",
-		"create_pull_request",
-		"add_labels",
-		"remove_labels",
-	}
-
-	for _, toolName := range forbiddenToolNames {
-		if strings.Contains(output, toolName) {
-			t.Errorf("CRITICAL: Safe outputs prompt must NOT list tool name %q. Agent should discover tools via MCP server query.", toolName)
-		}
-	}
-
-	// Verify the correct instruction is present
-	if !strings.Contains(output, "Discover available tools from the safeoutputs MCP server") {
-		t.Error("Expected prompt to instruct agent to query MCP server for tools")
-	}
 }
 
 // ============================================================================
@@ -188,8 +84,8 @@ This is a test workflow with cache-memory enabled.
 	}
 
 	// Test 3: Verify the template file is used (not inline text)
-	if !strings.Contains(lockStr, "/opt/gh-aw/prompts/cache_memory_prompt.md") {
-		t.Error("Expected '/opt/gh-aw/prompts/cache_memory_prompt.md' reference in generated workflow")
+	if !strings.Contains(lockStr, "${RUNNER_TEMP}/gh-aw/prompts/cache_memory_prompt.md") {
+		t.Error("Expected '${RUNNER_TEMP}/gh-aw/prompts/cache_memory_prompt.md' reference in generated workflow")
 	}
 
 	// Test 4: Verify the instruction mentions persistent cache
@@ -305,12 +201,12 @@ This is a test workflow with multiple cache-memory entries.
 		t.Error("Expected 'Create prompt with built-in context' step in generated workflow")
 	}
 
-	// Test 2: Verify plural form is used for multiple caches
-	if !strings.Contains(lockStr, "Cache Folders Available") {
-		t.Error("Expected 'Cache Folders Available' (plural) header for multiple caches")
+	// Test 2: Verify multi-cache template file is referenced
+	if !strings.Contains(lockStr, "cache_memory_prompt_multi.md") {
+		t.Error("Expected 'cache_memory_prompt_multi.md' template file reference for multiple caches")
 	}
 
-	// Test 3: Verify both cache directories are mentioned
+	// Test 3: Verify both cache directories are mentioned in environment variables
 	if !strings.Contains(lockStr, "/tmp/gh-aw/cache-memory/") {
 		t.Error("Expected '/tmp/gh-aw/cache-memory/' reference for default cache")
 	}
@@ -320,6 +216,232 @@ This is a test workflow with multiple cache-memory entries.
 	}
 
 	t.Logf("Successfully verified cache memory instructions handle multiple caches")
+}
+
+func TestDailyFunctionNamerColdStartHandling(t *testing.T) {
+	repoRoot, err := findRepoRoot()
+	if err != nil {
+		t.Fatalf("Failed to find repo root: %v", err)
+	}
+
+	workflowFile := filepath.Join(repoRoot, ".github", "workflows", "daily-function-namer.md")
+	content, err := os.ReadFile(workflowFile)
+	if err != nil {
+		t.Fatalf("Failed to read workflow file: %v", err)
+	}
+
+	workflow := string(content)
+	coldStartGuidance := "**On cold start** (`/tmp/gh-aw/cache-memory/function-namer-state.json` missing): treat this as expected initialization, not a failure. Do **not** call `missing_data` for a missing state file on first run or cold cache; run the Step 1 script as written, accept `LAST_INDEX=-1`, and continue."
+	if !strings.Contains(workflow, coldStartGuidance) {
+		t.Fatal("Expected daily-function-namer workflow to include explicit cold-start guidance")
+	}
+
+	stepFiveGuidance := "If the state file was missing at the start of the run, initialize it from scratch here instead of reporting missing cache data."
+	if !strings.Contains(workflow, stepFiveGuidance) {
+		t.Fatal("Expected daily-function-namer workflow to initialize missing cold-start state instead of reporting missing data")
+	}
+}
+
+func TestDailyFunctionNamerUsesConcreteClaudeModelsForExperiment(t *testing.T) {
+	// daily-function-namer was migrated to the Pi engine (copilot/gpt-5.4). The
+	// orphaned Claude experiments block was removed because Pi never consumed those
+	// variants. Verify no experiments block is present to prevent future drift.
+	repoRoot, err := findRepoRoot()
+	if err != nil {
+		t.Fatalf("Failed to find repo root: %v", err)
+	}
+
+	workflowFile := filepath.Join(repoRoot, ".github", "workflows", "daily-function-namer.md")
+	content, err := os.ReadFile(workflowFile)
+	if err != nil {
+		t.Fatalf("Failed to read workflow file: %v", err)
+	}
+
+	parsed, err := parser.ExtractFrontmatterFromContent(string(content))
+	if err != nil {
+		t.Fatalf("Failed to parse workflow frontmatter: %v", err)
+	}
+
+	if _, ok := parsed.Frontmatter["experiments"]; ok {
+		t.Fatal("daily-function-namer uses Pi engine and must not have an experiments block; remove orphaned experiment variants")
+	}
+
+	// Verify it uses the Pi engine
+	engine, ok := parsed.Frontmatter["engine"].(map[string]any)
+	if !ok {
+		t.Fatal("Expected daily-function-namer to define engine")
+	}
+	if engine["id"] != "pi" {
+		t.Fatalf("Expected daily-function-namer to use Pi engine, got %q", engine["id"])
+	}
+}
+
+func TestDailyCavemanOptimizerUsesConcreteClaudeModelsForExperiment(t *testing.T) {
+	repoRoot, err := findRepoRoot()
+	if err != nil {
+		t.Fatalf("Failed to find repo root: %v", err)
+	}
+
+	workflowFile := filepath.Join(repoRoot, ".github", "workflows", "daily-caveman-optimizer.md")
+	content, err := os.ReadFile(workflowFile)
+	if err != nil {
+		t.Fatalf("Failed to read workflow file: %v", err)
+	}
+
+	parsed, err := parser.ExtractFrontmatterFromContent(string(content))
+	if err != nil {
+		t.Fatalf("Failed to parse workflow frontmatter: %v", err)
+	}
+
+	experiments, ok := parsed.Frontmatter["experiments"].(map[string]any)
+	if !ok {
+		t.Fatal("Expected daily-caveman-optimizer workflow to define experiments")
+	}
+	modelSize, ok := experiments["model_size"].(map[string]any)
+	if !ok {
+		t.Fatal("Expected daily-caveman-optimizer workflow to define experiments.model_size")
+	}
+	variants, ok := modelSize["variants"].([]any)
+	if !ok {
+		t.Fatal("Expected daily-caveman-optimizer workflow to define experiments.model_size.variants")
+	}
+	if len(variants) != 2 {
+		t.Fatalf("Expected exactly 2 concrete Claude variants, got %#v", variants)
+	}
+	expected := map[any]bool{
+		"claude-sonnet-4.6": true,
+		"claude-haiku-4.5":  true,
+	}
+	for _, variant := range variants {
+		if !expected[variant] {
+			t.Fatalf("Expected concrete Claude variants [claude-sonnet-4.6, claude-haiku-4.5], got %#v", variants)
+		}
+	}
+}
+
+func TestDailyFormalSpecVerifierDefinesDirectSafeOutputContract(t *testing.T) {
+	repoRoot, err := findRepoRoot()
+	if err != nil {
+		t.Fatalf("Failed to find repo root: %v", err)
+	}
+
+	workflowFile := filepath.Join(repoRoot, ".github", "workflows", "daily-formal-spec-verifier.md")
+	content, err := os.ReadFile(workflowFile)
+	if err != nil {
+		t.Fatalf("Failed to read workflow file: %v", err)
+	}
+
+	workflow := string(content)
+	requiredContract := "Draft the title and body locally first if needed, but emit exactly one final `create_issue` safe output only after the full payload is complete."
+	if !strings.Contains(workflow, requiredContract) {
+		t.Fatal("Expected daily-formal-spec-verifier workflow to require a single final create_issue safe output")
+	}
+
+	noShellGuidance := "Do **not** use `bash`, `cli-proxy`, or the `safeoutputs` CLI to create the issue or inspect the tool schema. Emit the safe output directly with `title` and `body` arguments."
+	if !strings.Contains(workflow, noShellGuidance) {
+		t.Fatal("Expected daily-formal-spec-verifier workflow to forbid bash/CLI safe-output invocation")
+	}
+
+	reportIncompleteGuidance := "If the quality checks below cannot be met, emit `report_incomplete` directly as a safe output instead of `create_issue`."
+	if !strings.Contains(workflow, reportIncompleteGuidance) {
+		t.Fatal("Expected daily-formal-spec-verifier workflow to require direct report_incomplete fallback")
+	}
+}
+
+func TestDailyFormalSpecVerifierAllowsReadOnlyFileInspection(t *testing.T) {
+	repoRoot, err := findRepoRoot()
+	if err != nil {
+		t.Fatalf("Failed to find repo root: %v", err)
+	}
+
+	workflowFile := filepath.Join(repoRoot, ".github", "workflows", "daily-formal-spec-verifier.md")
+	content, err := os.ReadFile(workflowFile)
+	if err != nil {
+		t.Fatalf("Failed to read workflow file: %v", err)
+	}
+
+	workflow := string(content)
+	if !strings.Contains(workflow, "edit: null") {
+		t.Fatal("Expected daily-formal-spec-verifier workflow to enable built-in file inspection tools")
+	}
+	if !strings.Contains(workflow, `- "sed *"`) {
+		t.Fatal("Expected daily-formal-spec-verifier workflow to allow ranged sed reads")
+	}
+}
+
+func TestDailySPDDSpecPlannerAllowsReadOnlyFileInspection(t *testing.T) {
+	repoRoot, err := findRepoRoot()
+	if err != nil {
+		t.Fatalf("Failed to find repo root: %v", err)
+	}
+
+	workflowFile := filepath.Join(repoRoot, ".github", "workflows", "daily-spdd-spec-planner.md")
+	content, err := os.ReadFile(workflowFile)
+	if err != nil {
+		t.Fatalf("Failed to read workflow file: %v", err)
+	}
+
+	workflow := string(content)
+	if !strings.Contains(workflow, "edit: null") {
+		t.Fatal("Expected daily-spdd-spec-planner workflow to enable built-in file inspection tools")
+	}
+	if !strings.Contains(workflow, `- "sed *"`) {
+		t.Fatal("Expected daily-spdd-spec-planner workflow to allow ranged sed reads")
+	}
+}
+
+func TestDailyCacheStrategyAnalyzerUsesCodexCompatibleModelsForExperiment(t *testing.T) {
+	repoRoot, err := findRepoRoot()
+	if err != nil {
+		t.Fatalf("Failed to find repo root: %v", err)
+	}
+
+	workflowFile := filepath.Join(repoRoot, ".github", "workflows", "daily-cache-strategy-analyzer.md")
+	content, err := os.ReadFile(workflowFile)
+	if err != nil {
+		t.Fatalf("Failed to read workflow file: %v", err)
+	}
+
+	parsed, err := parser.ExtractFrontmatterFromContent(string(content))
+	if err != nil {
+		t.Fatalf("Failed to parse workflow frontmatter: %v", err)
+	}
+
+	experiments, ok := parsed.Frontmatter["experiments"].(map[string]any)
+	if !ok {
+		t.Fatal("Expected daily-cache-strategy-analyzer workflow to define experiments")
+	}
+	modelSize, ok := experiments["model_size"].(map[string]any)
+	if !ok {
+		t.Fatal("Expected daily-cache-strategy-analyzer workflow to define experiments.model_size")
+	}
+	variants, ok := modelSize["variants"].([]any)
+	if !ok {
+		t.Fatal("Expected daily-cache-strategy-analyzer workflow to define experiments.model_size.variants")
+	}
+	if len(variants) != 2 {
+		t.Fatalf("Expected exactly 2 codex-compatible variants, got %#v", variants)
+	}
+	want := map[string]bool{
+		"gpt-5.4":    true,
+		"gpt-5-mini": true,
+	}
+	got := make(map[string]bool, len(variants))
+	for _, v := range variants {
+		s, ok := v.(string)
+		if !ok {
+			t.Fatalf("Expected all variants to be strings, got %T in %#v", v, variants)
+		}
+		if !want[s] {
+			t.Fatalf("Unexpected variant %q; want exactly [gpt-5.4, gpt-5-mini], got %#v", s, variants)
+		}
+		got[s] = true
+	}
+	for k := range want {
+		if !got[k] {
+			t.Fatalf("Missing expected variant %q; got %#v", k, variants)
+		}
+	}
 }
 
 // ============================================================================
@@ -373,7 +495,7 @@ This is a test workflow with playwright enabled.
 	}
 
 	// Test 2: Verify the cat command for playwright prompt file is included
-	if !strings.Contains(lockStr, "cat \"/opt/gh-aw/prompts/playwright_prompt.md\" >> \"$GH_AW_PROMPT\"") {
+	if !strings.Contains(lockStr, "cat \"${RUNNER_TEMP}/gh-aw/prompts/playwright_prompt.md\"") {
 		t.Error("Expected cat command for playwright prompt file in generated workflow")
 	}
 
@@ -550,7 +672,7 @@ This is a test workflow with issue_comment trigger.
 	}
 
 	// Test 2: Verify the cat command for PR context prompt file is included
-	if !strings.Contains(lockStr, "cat \"/opt/gh-aw/prompts/pr_context_prompt.md\" >> \"$GH_AW_PROMPT\"") {
+	if !strings.Contains(lockStr, "cat \"${RUNNER_TEMP}/gh-aw/prompts/pr_context_prompt.md\"") {
 		t.Error("Expected cat command for PR context prompt file in generated workflow")
 	}
 

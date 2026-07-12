@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "📊"
 description: Generate an organization-wide health report for all public repositories in the GitHub org
 on:
   schedule: weekly on monday around 09:00
@@ -9,10 +11,14 @@ permissions:
   issues: read
   pull-requests: read
   discussions: read
-engine: copilot
+engine:
+  id: copilot
+  copilot-sdk: true
 tools:
+  cli-proxy: true
   github:
-    lockdown: true
+    mode: gh-proxy
+    min-integrity: approved
     toolsets:
       - repos
       - issues
@@ -23,23 +29,28 @@ tools:
     - "*"
 safe-outputs:
   create-discussion:
+    expires: 1d
     category: "reports"
     max: 1
     close-older-discussions: true
-  upload-asset:
+  upload-artifact:
+    max-uploads: 3
+    retention-days: 30
+    skip-archive: true
 timeout-minutes: 60
 strict: true
-features:
-  dangerous-permissions-write: true
 network:
   allowed:
     - defaults
     - python
 imports:
-  - shared/mood.md
+  - shared/github-guard-policy.md
   - shared/python-dataviz.md
-  - shared/jqschema.md
+  - ../skills/jqschema/SKILL.md
   - shared/reporting.md
+
+
+  - shared/otlp.md
 ---
 
 # Organization Health Report
@@ -69,10 +80,10 @@ Generate an organization-wide health report that:
 Create working directories for data storage and processing:
 
 ```bash
-mkdir -p /tmp/gh-aw/org-health
-mkdir -p /tmp/gh-aw/org-health/repos
-mkdir -p /tmp/gh-aw/org-health/issues
-mkdir -p /tmp/gh-aw/org-health/prs
+mkdir -p /tmp/gh-aw/agent/org-health
+mkdir -p /tmp/gh-aw/agent/org-health/repos
+mkdir -p /tmp/gh-aw/agent/org-health/issues
+mkdir -p /tmp/gh-aw/agent/org-health/prs
 mkdir -p /tmp/gh-aw/python/data
 mkdir -p /tmp/gh-aw/cache-memory/org-health
 ```
@@ -85,17 +96,17 @@ mkdir -p /tmp/gh-aw/cache-memory/org-health
    - Query: `org:github archived:false`
    - Fetch repositories in batches with pagination
    - Add 2-3 second delays between pages to avoid rate limiting
-   - Save repository list to `/tmp/gh-aw/org-health/repos/repositories.json`
+   - Save repository list to `/tmp/gh-aw/agent/org-health/repos/repositories.json`
 
 2. **Extract repository names** for subsequent queries:
    ```bash
    jq '[.[] | {name: .name, full_name: .full_name, stars: .stargazers_count, open_issues: .open_issues_count}]' \
-     /tmp/gh-aw/org-health/repos/repositories.json > /tmp/gh-aw/org-health/repos/repo_list.json
+     /tmp/gh-aw/agent/org-health/repos/repositories.json > /tmp/gh-aw/agent/org-health/repos/repo_list.json
    ```
 
 3. **Log progress**:
    ```bash
-   echo "Found $(jq 'length' /tmp/gh-aw/org-health/repos/repo_list.json) public repositories"
+   echo "Found $(jq 'length' /tmp/gh-aw/agent/org-health/repos/repo_list.json) public repositories"
    ```
 
 ### Phase 2: Collect Issues Data
@@ -108,7 +119,7 @@ mkdir -p /tmp/gh-aw/cache-memory/org-health
    - Use the `search_issues` tool with query: `repo:github/{repo_name} is:issue`
    - Collect: state, created date, closed date, author, labels, assignees, comments count
    - Add **5 second delay** between repository queries
-   - Save to individual JSON files: `/tmp/gh-aw/org-health/issues/{repo_name}.json`
+   - Save to individual JSON files: `/tmp/gh-aw/agent/org-health/issues/{repo_name}.json`
 
 2. **Alternative approach for large orgs**: Use organization-wide search:
    - Query: `org:github is:issue created:>=YYYY-MM-DD` for last 30 days
@@ -117,7 +128,7 @@ mkdir -p /tmp/gh-aw/cache-memory/org-health
 
 3. **Aggregate data**:
    ```bash
-   jq -s 'add' /tmp/gh-aw/org-health/issues/*.json > /tmp/gh-aw/org-health/all_issues.json
+   jq -s 'add' /tmp/gh-aw/agent/org-health/issues/*.json > /tmp/gh-aw/agent/org-health/all_issues.json
    ```
 
 ### Phase 3: Collect Pull Requests Data
@@ -130,7 +141,7 @@ mkdir -p /tmp/gh-aw/cache-memory/org-health
    - Use the `search_pull_requests` tool with query: `repo:github/{repo_name} is:pr`
    - Collect: state, created date, closed date, merged status, author, comments count
    - Add **5 second delay** between repository queries
-   - Save to individual JSON files: `/tmp/gh-aw/org-health/prs/{repo_name}.json`
+   - Save to individual JSON files: `/tmp/gh-aw/agent/org-health/prs/{repo_name}.json`
 
 2. **Alternative approach for large orgs**: Use organization-wide search:
    - Query: `org:github is:pr created:>=YYYY-MM-DD` for last 30 days
@@ -139,7 +150,7 @@ mkdir -p /tmp/gh-aw/cache-memory/org-health
 
 3. **Aggregate data**:
    ```bash
-   jq -s 'add' /tmp/gh-aw/org-health/prs/*.json > /tmp/gh-aw/org-health/all_prs.json
+   jq -s 'add' /tmp/gh-aw/agent/org-health/prs/*.json > /tmp/gh-aw/agent/org-health/all_prs.json
    ```
 
 ### Phase 4: Process and Analyze Data with Python
@@ -160,10 +171,10 @@ from datetime import datetime, timedelta
 from collections import Counter
 
 # Load data
-with open('/tmp/gh-aw/org-health/all_issues.json') as f:
+with open('/tmp/gh-aw/agent/org-health/all_issues.json') as f:
     issues_data = json.load(f)
 
-with open('/tmp/gh-aw/org-health/all_prs.json') as f:
+with open('/tmp/gh-aw/agent/org-health/all_prs.json') as f:
     prs_data = json.load(f)
 
 # Convert to DataFrames
@@ -345,13 +356,13 @@ Create a comprehensive markdown report with the following sections:
 Use the `create discussion` safe-output to publish the report:
 
 ```markdown
-# Organization Health Report - [Date]
+### 🏥 Organization Health Report - [Date]
 
 [Executive Summary]
 
-## 📊 Volume Metrics
+### 📊 Volume Metrics
 
-### Overall Status
+#### Overall Status
 
 | Metric | Count |
 |--------|-------|
@@ -360,7 +371,7 @@ Use the `create discussion` safe-output to publish the report:
 | Total Open PRs | X |
 | Total Closed PRs | X |
 
-### Recent Activity (7 Days)
+#### Recent Activity (7 Days)
 
 | Metric | Count |
 |--------|-------|
@@ -369,7 +380,7 @@ Use the `create discussion` safe-output to publish the report:
 | PRs Opened | X |
 | PRs Closed | X |
 
-### Recent Activity (30 Days)
+#### Recent Activity (30 Days)
 
 | Metric | Count |
 |--------|-------|
@@ -378,7 +389,7 @@ Use the `create discussion` safe-output to publish the report:
 | PRs Opened | X |
 | PRs Closed | X |
 
-## 🏆 Top 5 Most Active Repositories
+### 🏆 Top 5 Most Active Repositories
 
 | Repository | Recent Issues | Recent PRs | Comments | Activity Score |
 |------------|---------------|------------|----------|----------------|
@@ -386,7 +397,8 @@ Use the `create discussion` safe-output to publish the report:
 | repo2 | X | X | X | X |
 ...
 
-## 👥 Top 10 Most Active Authors
+<details>
+<summary>Top 10 Most Active Authors</summary>
 
 | Author | Issues Opened | PRs Opened | Activity Score |
 |--------|---------------|------------|----------------|
@@ -394,44 +406,46 @@ Use the `create discussion` safe-output to publish the report:
 | user2 | X | X | X |
 ...
 
-## 🔥 High-Activity Unresolved Items
+</details>
 
-### Hot Issues (Need Attention)
+### 🔥 High-Activity Unresolved Items
+
+#### Hot Issues (Need Attention)
 
 | Issue | Repository | Comments | Age (days) | Link |
 |-------|------------|----------|------------|------|
 | #123: Title | repo | X | X | [View](#) |
 ...
 
-### Hot PRs (Need Review)
+#### Hot PRs (Need Review)
 
 | PR | Repository | Comments | Age (days) | Link |
 |----|------------|----------|------------|------|
 | #456: Title | repo | X | X | [View](#) |
 ...
 
-## ⚠️ Items Needing Attention
+### ⚠️ Items Needing Attention
 
 - **Stale Issues**: X issues open for 30+ days with no recent activity
 - **Stale PRs**: X PRs open for 30+ days with no recent activity
 - **Unassigned Issues**: X open issues without assignees
 - **Unlabeled Issues**: X open issues without labels
 
-## 💡 Commentary and Recommendations
+### 💡 Commentary and Recommendations
 
 [Analysis of the metrics and suggestions for where maintainers should focus their attention]
 
 <details>
-<summary><b>Full Data and Methodology</b></summary>
+<summary>Full Data and Methodology</summary>
 
-## Data Collection
+#### Data Collection
 
 - **Date Range**: [dates]
 - **Repositories Analyzed**: X public, non-archived repositories
 - **Issues Analyzed**: X issues
 - **PRs Analyzed**: X pull requests
 
-## Methodology
+#### Methodology
 
 - Data collected using GitHub API via MCP server
 - Analyzed using Python pandas for efficient data processing
@@ -490,3 +504,5 @@ A successful health report:
 - ✅ Completes within 60 minute timeout
 
 Begin the organization health report analysis now. Follow the phases in order, add appropriate delays, and generate a comprehensive report for maintainers.
+
+{{#runtime-import shared/noop-reminder.md}}

@@ -32,7 +32,7 @@ The workflow compiler generates inline JavaScript code embedded in YAML files us
 2. **Limited Reusability**: Same JavaScript logic is duplicated across multiple workflows
 3. **Testing Challenges**: Inline scripts are harder to test independently
 4. **Maintenance Burden**: Changes require recompiling all affected workflows
-5. **Distribution Issues**: Cannot easily share actions across repositories
+5. **Distribution Issues**: No mechanism for sharing actions across repositories
 
 ### Solution
 
@@ -41,7 +41,7 @@ Create a custom actions system that:
 - Provides versioning through Git tags/releases
 - Enables reuse via `uses: ./actions/{action-name}`
 - Supports independent testing and validation
-- Leverages existing bundler infrastructure from workflow compilation
+- Reuses existing bundler infrastructure from workflow compilation
 
 ## Architecture
 
@@ -105,7 +105,7 @@ Create a custom actions system that:
 │  │  └── README.md                                     │ │
 │  └────────────────────────────────────────────────────┘ │
 └─────────────────────────────────────────────────────────┘
-```text
+```
 
 ### Component Responsibilities
 
@@ -166,7 +166,7 @@ gh-aw/
 ├── Makefile                         # Build targets (NO sync-shell-scripts or sync-js-scripts)
 └── .github/workflows/
     └── ci.yml                       # CI pipeline
-```text
+```
 
 **Runtime File Copy Flow (Current Architecture):**
 
@@ -197,7 +197,7 @@ actions/{action-name}/
 ├── src/                # Source files
 │   └── index.js        # Main entry point with FILES placeholder
 └── README.md           # Action documentation
-```text
+```
 
 ### action.yml Format
 
@@ -212,7 +212,7 @@ inputs:
 runs:
   using: 'node20'
   main: 'index.js'
-```text
+```
 
 ### Source File Pattern
 
@@ -234,7 +234,7 @@ for (const [filename, content] of Object.entries(FILES)) {
   fs.mkdirSync(path.dirname(filepath), { recursive: true });
   fs.writeFileSync(filepath, content, 'utf8');
 }
-```text
+```
 
 ## Build System
 
@@ -261,7 +261,7 @@ The build system is implemented entirely in Go and follows these steps:
 ```text
 actions/setup/js/*.cjs  (SOURCE OF TRUTH)  →  Runtime copy to /tmp/gh-aw/actions
 actions/setup/sh/*.sh   (SOURCE OF TRUTH)  →  Runtime copy to /tmp/gh-aw/actions
-```text
+```
 
 **Why this pattern?**
 - JavaScript and shell scripts live in `actions/setup/js/` and `actions/setup/sh/` as source of truth
@@ -283,7 +283,7 @@ make actions-validate
 
 # Clean generated files
 make actions-clean
-```text
+```
 
 ### Implementation Details
 
@@ -301,7 +301,7 @@ func getActionDependencies(actionName string) []string {
 
     return []string{}
 }
-```text
+```
 
 #### File Embedding
 
@@ -314,13 +314,13 @@ outputContent := filesRegex.ReplaceAllString(
     string(sourceContent), 
     fmt.Sprintf("const FILES = %s;", strings.TrimSpace(indentedJSON))
 )
-```text
+```
 
 ## Architectural Decisions
 
 ### Decision 1: Reuse Workflow Bundler Infrastructure
 
-**Decision**: Leverage existing `workflow.GetJavaScriptSources()` instead of creating separate bundling system.
+**Decision**: Reuse existing `workflow.GetJavaScriptSources()` instead of creating a separate bundling system.
 
 **Rationale**:
 - Eliminates code duplication
@@ -402,13 +402,13 @@ jobs:
   my-job:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       
       - name: Setup Workflow Scripts
         uses: ./actions/setup
         with:
           destination: /tmp/scripts
-```text
+```
 
 ### Creating a New Action
 
@@ -491,7 +491,7 @@ actions-build:
   needs: [lint]
   runs-on: ubuntu-latest
   steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v6
     - uses: actions/setup-go@v6
       with:
         go-version-file: go.mod
@@ -499,7 +499,7 @@ actions-build:
     - run: go mod verify
     - run: make actions-build
     - run: make actions-validate
-```text
+```
 
 ### Trigger Conditions
 
@@ -676,7 +676,7 @@ The custom GitHub Actions build system provides a foundation for migrating from 
 ✅ **Setup action** for workflow script management
 ✅ **Complete documentation** for future development
 
-The system is production-ready and extensible, with clear paths for enhancement and migration of existing inline scripts.
+The system supports enhancement and migration of existing inline scripts via the extension points documented above.
 
 ## Compiler Integration: Action Modes
 
@@ -745,7 +745,7 @@ Script mode implements direct shell script execution instead of using GitHub Act
 **Checkout Step** (`generateCheckoutActionsFolder`):
 ```yaml
 - name: Checkout actions folder
-  uses: actions/checkout@v5
+  uses: actions/checkout@v6
   with:
     repository: github/gh-aw
     sparse-checkout: |
@@ -842,7 +842,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout actions folder
-        uses: actions/checkout@v5
+        uses: actions/checkout@v6
         with:
           sparse-checkout: |
             actions
@@ -867,7 +867,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout actions folder
-        uses: actions/checkout@v5
+        uses: actions/checkout@v6
         with:
           repository: github/gh-aw
           sparse-checkout: |
@@ -904,7 +904,7 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
             // JavaScript code here
-```text
+```
 
 ### Design Decisions
 
@@ -912,7 +912,7 @@ jobs:
 2. **Fallback strategy**: If action path not found, automatically falls back to inline mode
 3. **Backward compatibility**: Default mode is inline, no breaking changes to existing workflows
 4. **Token mapping**: Custom actions use `token` input instead of `github-token` parameter
-5. **Reuse existing infrastructure**: Leverages the same script registry and bundler used for inline mode
+5. **Reuse existing infrastructure**: Uses the same script registry and bundler as inline mode
 
 ### Integration Points
 
@@ -963,7 +963,7 @@ EOF
 # Update dependency mapping in pkg/cli/actions_build_command.go
 # Build the action
 make actions-build
-```text
+```
 
 #### 2. Register and Compile
 
@@ -980,7 +980,7 @@ workflow.DefaultScriptRegistry.RegisterWithAction(
 compiler := workflow.NewCompilerWithVersion("1.0.0")
 compiler.SetActionMode(workflow.ActionModeDev)
 compiler.CompileWorkflow("workflow.md")
-```text
+```
 
 #### 3. Result
 
@@ -995,7 +995,7 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           agent-output: /tmp/agent-output.json
-```text
+```
 
 ### Current Status
 

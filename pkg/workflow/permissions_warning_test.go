@@ -33,7 +33,6 @@ permissions:
 tools:
   github:
     toolsets: [repos, issues]
-    read-only: false
 ---
 
 # Test Workflow
@@ -41,7 +40,7 @@ tools:
 			strict:         false,
 			expectError:    false,
 			expectWarning:  true,
-			warningMessage: "Missing required permissions for github toolsets:",
+			warningMessage: "Missing required permissions for GitHub toolsets:",
 		},
 		{
 			name: "missing permissions in strict mode produces error",
@@ -49,15 +48,9 @@ tools:
 on: push
 permissions:
   contents: read
-engine: copilot
-strict: false
-network:
-  allowed:
-    - "api.example.com"
 tools:
   github:
     toolsets: [repos, issues]
-    read-only: false
 ---
 
 # Test Workflow
@@ -68,15 +61,53 @@ tools:
 			warningMessage: "",
 		},
 		{
+			name: "default toolset only in strict mode produces warning",
+			content: `---
+on: push
+strict: true
+permissions:
+  contents: read
+  issues: read
+tools:
+  github:
+    toolsets: [default]
+---
+
+# Test Workflow
+`,
+			strict:         true,
+			expectError:    false,
+			expectWarning:  true,
+			warningMessage: "Some of the GitHub tools will not be available until the missing permissions are granted.",
+		},
+		{
+			name: "implied default toolset in strict mode produces warning",
+			content: `---
+on: push
+strict: true
+permissions:
+  contents: read
+  issues: read
+tools:
+  github:
+    min-integrity: none
+---
+
+# Test Workflow
+`,
+			strict:         true,
+			expectError:    false,
+			expectWarning:  true,
+			warningMessage: "Some of the GitHub tools will not be available until the missing permissions are granted.",
+		},
+		{
 			name: "sufficient permissions in non-strict mode produces no warning",
 			content: `---
 on: push
 permissions:
-  contents: write
-  issues: write
+  contents: read
+  issues: read
 strict: false
-features:
-  dangerous-permissions-write: true
 tools:
   github:
     toolsets: [repos, issues]
@@ -95,11 +126,6 @@ on: push
 permissions:
   contents: read
   issues: read
-engine: copilot
-strict: false
-network:
-  allowed:
-    - "api.example.com"
 tools:
   github:
     toolsets: [repos, issues]
@@ -191,7 +217,6 @@ permissions:
 tools:
   github:
     toolsets: [repos, issues, pull_requests]
-    read-only: false
 ---
 
 # Test Workflow
@@ -224,15 +249,13 @@ tools:
 
 	// Check that the warning includes both options
 	expectedPhrases := []string{
-		"Missing required permissions for github toolsets:",
+		"Missing required permissions for GitHub toolsets:",
 		"Option 1: Add missing permissions to your workflow frontmatter:",
 		"Option 2: Reduce the required toolsets in your workflow:",
 		"issues",
 		"pull_requests",
-		"repos",
-		"contents: write",
-		"issues: write",
-		"pull-requests: write",
+		"issues: read",
+		"pull-requests: read",
 	}
 
 	for _, phrase := range expectedPhrases {

@@ -2,7 +2,10 @@ package workflow
 
 import (
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/logger"
 )
+
+var mcpConfigTypesLog = logger.New("workflow:mcp_config_types")
 
 // WellKnownContainer represents a container configuration for a well-known command
 type WellKnownContainer struct {
@@ -24,7 +27,13 @@ func getWellKnownContainer(command string) *WellKnownContainer {
 		},
 	}
 
-	return wellKnownContainers[command]
+	container := wellKnownContainers[command]
+	if container != nil {
+		mcpConfigTypesLog.Printf("Found well-known container for command: command=%s, image=%s", command, container.Image)
+	} else {
+		mcpConfigTypesLog.Printf("No well-known container found for command: %s", command)
+	}
+	return container
 }
 
 // MCPConfigRenderer contains configuration options for rendering MCP config
@@ -38,6 +47,11 @@ type MCPConfigRenderer struct {
 	// RewriteLocalhostToDocker indicates if localhost URLs should be rewritten to host.docker.internal
 	// This is needed when the agent runs inside a firewall container and needs to access MCP servers on the host
 	RewriteLocalhostToDocker bool
+	// GuardPolicies contains the write-sink guard policies to render at the end of the MCP server configuration.
+	// For JSON format, they are added as the last field inside the server object.
+	// For TOML format, they are added as a separate TOML section after the server config.
+	// Nil when no guard policies should be applied.
+	GuardPolicies map[string]any
 }
 
 // ToolConfig represents a tool configuration interface for type safety
@@ -97,6 +111,8 @@ func (m MapToolConfig) GetStringMap(key string) (map[string]string, bool) {
 }
 
 func (m MapToolConfig) GetAny(key string) (any, bool) {
-	value, exists := m[key]
-	return value, exists
+	if value, exists := m[key]; exists {
+		return value, true
+	}
+	return nil, false
 }

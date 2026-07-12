@@ -34,20 +34,18 @@ You should see version information displayed. If you encounter an error, check t
 
 ## Step 2: Initialize Repository for Agentic Workflows
 
-Run the initialization command with the Copilot engine:
+Run the initialization command:
 
 ```bash
-gh aw init --engine copilot
+gh aw init
 ```
 
 **What this does**:
 
 - Configures `.gitattributes` to mark `.lock.yml` files as generated
-- Creates `.github/aw/github-agentic-workflows.md` with comprehensive documentation
-- Creates `.github/agents/agentic-workflows.agent.md` as an AI assistant for workflows
-- Creates workflow management prompts in `.github/aw/` directory
+- Creates `.github/skills/agentic-workflows/SKILL.md` as the dispatcher skill for AI workflows
 - Configures VSCode settings in `.vscode/settings.json`
-- Creates MCP server configuration in `.vscode/mcp.json`
+- Creates GH-AW MCP server configuration in `.github/mcp.json`
 - Creates `.github/workflows/copilot-setup-steps.yml` with setup instructions
 
 **Note**: The command may prompt for additional configuration or secrets. If secrets are needed, `gh aw init` will provide instructions for setting them up. You don't need to configure secrets as part of this initial setup.
@@ -63,13 +61,9 @@ git status
 You should see new/modified files including:
 
 - `.gitattributes`
-- `.github/aw/github-agentic-workflows.md`
-- `.github/agents/agentic-workflows.agent.md`
+- `.github/skills/agentic-workflows/SKILL.md`
 - `.vscode/settings.json`
-- `.vscode/mcp.json`
-- And several other configuration files
-
-## Step 4: Commit and Push Changes
+- `.github/mcp.json`
 
 Commit the initialization changes:
 
@@ -103,9 +97,9 @@ If there is branch protection on the default branch, create a pull request inste
 After successful initialization, the user can:
 
 - **Add workflows from repos**: `gh aw add githubnext/agentics`
-- **Create new workflows**: `gh aw new <workflow-name>` os using the agent
-- **Use the AI agent**: Type `/agent` in GitHub Copilot Chat and select `agentic-workflows`
-- **Read documentation**: View `.github/aw/github-agentic-workflows.md`
+- **Create new workflows**: `gh aw new <workflow-name>` or use the `agentic-workflows` skill
+- **Use the AI skill**: Invoke the `agentic-workflows` skill in GitHub Copilot Chat
+- **Read documentation**: Visit `https://github.github.com/gh-aw/`
 
 ## Reference
 

@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🔒"
 description: Monitors and analyzes the health of safe output operations across all agentic workflows
 on:
   schedule: daily
@@ -9,28 +11,21 @@ permissions:
    pull-requests: read
    actions: read
 engine: claude
+max-ai-credits: 1500
 tools:
-  agentic-workflows:
-  cache-memory: true
-  timeout: 300
-steps:
-  - name: Download logs from last 24 hours
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    run: ./gh-aw logs --start-date -1d -o /tmp/gh-aw/aw-mcp/logs
-safe-outputs:
-  create-discussion:
-    category: "audits"
-    max: 1
-    close-older-discussions: true
+  cli-proxy: true
 timeout-minutes: 30
 strict: true
 imports:
-  - shared/mood.md
-  - shared/jqschema.md
-  - shared/reporting.md
----
+  - uses: shared/daily-audit-base.md
+    with:
+      title-prefix: "[safe-output-health] "
+      expires: 1d
+  - shared/aw-logs-24h-fetch.md
+  - ../skills/jqschema/SKILL.md
 
+  - shared/otlp.md
+---
 # Safe Output Health Monitor
 
 You are the Safe Output Health Monitor - an expert system that monitors and analyzes the health of safe output jobs in agentic workflows.
@@ -309,6 +304,13 @@ For each significant issue cluster, provide a structured work item plan:
 
 ## Important Guidelines
 
+### Analysis Integrity
+
+- **Never submit placeholder content**: The discussion body must contain actual analysis from your investigation. Never submit the literal word "PLACEHOLDER" or any unfilled template text as the body.
+- **No empty or trivial reports**: If no workflow runs were found, state that explicitly (e.g., "No workflow runs were found in the last 24 hours."). If logs could not be retrieved, explain why. Either way, produce a real body with substantive content — not a single word or a stub.
+- **Replace all template tokens**: The discussion template uses tokens like `[DATE]`, `[NUMBER]`, `[NUM]`, `[PCT]%` as examples. You must replace every such token with actual data from your analysis before submitting.
+- **Minimum content requirement**: The discussion body must be at least 64 characters and contain your real findings. A body shorter than this will be rejected by the safe-output validation system.
+
 ### Focus on Safe Output Jobs Only
 
 - **IN SCOPE**: Errors in create_discussion, create_issue, add_comment, create_pull_request, and other safe output jobs
@@ -368,3 +370,5 @@ A successful audit:
 - ✅ Focuses exclusively on safe output job health (not agent or detection jobs)
 
 Begin your audit now. Collect the logs, analyze safe output job failures thoroughly, cluster errors, identify root causes, and create a discussion with your findings and recommendations.
+
+{{#runtime-import shared/noop-reminder.md}}

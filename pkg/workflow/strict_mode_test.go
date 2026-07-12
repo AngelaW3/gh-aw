@@ -29,7 +29,7 @@ permissions:
 engine: copilot
 network:
   allowed:
-    - "api.example.com"
+    - defaults
 ---
 
 # Test Workflow`,
@@ -47,7 +47,7 @@ timeout-minutes: 10
 engine: copilot
 network:
   allowed:
-    - "api.example.com"
+    - defaults
 ---
 
 # Test Workflow`,
@@ -100,7 +100,7 @@ timeout-minutes: 10
 engine: copilot
 network:
   allowed:
-    - "api.example.com"
+    - "go"
 ---
 
 # Test Workflow`,
@@ -116,13 +116,11 @@ permissions:
   pull-requests: read
 timeout-minutes: 10
 engine: copilot
-features:
-  dangerous-permissions-write: true
 ---
 
 # Test Workflow`,
 			expectError: true,
-			errorMsg:    "strict mode: write permission 'contents: write' is not allowed",
+			errorMsg:    "strict mode: write permission",
 		},
 		{
 			name: "issues write permission refused in strict mode",
@@ -132,13 +130,11 @@ permissions:
   issues: write
 timeout-minutes: 10
 engine: copilot
-features:
-  dangerous-permissions-write: true
 ---
 
 # Test Workflow`,
 			expectError: true,
-			errorMsg:    "strict mode: write permission 'issues: write' is not allowed",
+			errorMsg:    "strict mode: write permission",
 		},
 		{
 			name: "pull-requests write permission refused in strict mode",
@@ -148,13 +144,11 @@ permissions:
   pull-requests: write
 timeout-minutes: 10
 engine: copilot
-features:
-  dangerous-permissions-write: true
 ---
 
 # Test Workflow`,
 			expectError: true,
-			errorMsg:    "strict mode: write permission 'pull-requests: write' is not allowed",
+			errorMsg:    "strict mode: write permission",
 		},
 		{
 			name: "no permissions specified allowed in strict mode",
@@ -164,11 +158,11 @@ timeout-minutes: 10
 engine: copilot
 network:
   allowed:
-    - "api.example.com"
+    - "rust"
 tools:
   github: false
   playwright:
-    allowed_domains: ["example.com"]
+    mode: cli
 ---
 
 # Test Workflow`,
@@ -179,30 +173,26 @@ tools:
 			content: `---
 on: push
 permissions: write-all
-features:
-  dangerous-permissions-write: true
 timeout-minutes: 10
 engine: copilot
 ---
 
 # Test Workflow`,
 			expectError: true,
-			errorMsg:    "strict mode: write permission 'contents: write' is not allowed",
+			errorMsg:    "strict mode: write permission",
 		},
 		{
 			name: "shorthand write-all permission refused in strict mode",
 			content: `---
 on: push
 permissions: write-all
-features:
-  dangerous-permissions-write: true
 timeout-minutes: 10
 engine: copilot
 ---
 
 # Test Workflow`,
 			expectError: true,
-			errorMsg:    "strict mode: write permission 'contents: write' is not allowed",
+			errorMsg:    "strict mode: write permission",
 		},
 
 		{
@@ -214,7 +204,7 @@ timeout-minutes: 10
 engine: copilot
 network:
   allowed:
-    - "api.example.com"
+    - "java"
 ---
 
 # Test Workflow`,
@@ -230,13 +220,11 @@ permissions:
   pull-requests: read
 timeout-minutes: 10
 engine: copilot
-features:
-  dangerous-permissions-write: true
 ---
 
 # Test Workflow`,
 			expectError: true,
-			errorMsg:    "strict mode: write permission 'contents: write' is not allowed",
+			errorMsg:    "strict mode: write permission",
 		},
 	}
 
@@ -290,7 +278,7 @@ network: defaults
 			expectError: false,
 		},
 		{
-			name: "specific domains allowed in strict mode",
+			name: "specific ecosystem identifiers allowed in strict mode",
 			content: `---
 on: push
 permissions:
@@ -301,8 +289,8 @@ timeout-minutes: 10
 engine: copilot
 network:
   allowed:
-    - "api.example.com"
-    - "*.trusted.com"
+    - "python"
+    - "node"
 ---
 
 # Test Workflow`,
@@ -444,9 +432,6 @@ timeout-minutes: 10
 engine: copilot
 tools:
   bash: ["echo", "ls", "pwd"]
-network:
-  allowed:
-    - "api.example.com"
 ---
 
 # Test Workflow`,
@@ -464,9 +449,6 @@ timeout-minutes: 10
 engine: copilot
 tools:
   bash: []
-network:
-  allowed:
-    - "api.example.com"
 ---
 
 # Test Workflow`,
@@ -484,9 +466,6 @@ timeout-minutes: 10
 engine: copilot
 tools:
   bash: []
-network:
-  allowed:
-    - "api.example.com"
 ---
 
 # Test Workflow`,
@@ -504,9 +483,6 @@ timeout-minutes: 10
 engine: copilot
 tools:
   bash: ["*"]
-network:
-  allowed:
-    - "api.example.com"
 ---
 
 # Test Workflow`,
@@ -524,9 +500,6 @@ timeout-minutes: 10
 engine: copilot
 tools:
   bash: [":*"]
-network:
-  allowed:
-    - "api.example.com"
 ---
 
 # Test Workflow`,
@@ -544,9 +517,6 @@ timeout-minutes: 10
 engine: copilot
 tools:
   bash: ["echo", "ls", "*", "pwd"]
-network:
-  allowed:
-    - "api.example.com"
 ---
 
 # Test Workflow`,
@@ -564,9 +534,6 @@ timeout-minutes: 10
 engine: copilot
 tools:
   bash: ["git:*", "npm:*"]
-network:
-  allowed:
-    - "api.example.com"
 ---
 
 # Test Workflow`,
@@ -610,12 +577,10 @@ func TestNonStrictModeAllowsAll(t *testing.T) {
 	content := `---
 on: push
 permissions:
-  contents: write
-  issues: write
+  contents: read
+  issues: read
   pull-requests: read
 engine: copilot
-features:
-  dangerous-permissions-write: true
 strict: false
 network:
   allowed:
@@ -657,7 +622,7 @@ permissions:
 engine: copilot
 network:
   allowed:
-    - "api.example.com"
+    - "python"
 ---
 
 # Test Workflow`,
@@ -669,12 +634,10 @@ network:
 on: push
 strict: false
 permissions:
-  contents: write
+  contents: read
   issues: read
   pull-requests: read
 engine: copilot
-features:
-  dangerous-permissions-write: true
 ---
 
 # Test Workflow`,
@@ -693,7 +656,7 @@ timeout-minutes: 10
 engine: copilot
 network:
   allowed:
-    - "api.example.com"
+    - "node"
 ---
 
 # Test Workflow`,
@@ -704,17 +667,18 @@ network:
 			content: `---
 on: push
 permissions:
-  contents: write
+  contents: read
   issues: read
   pull-requests: read
 engine: copilot
-features:
-  dangerous-permissions-write: true
+network:
+  allowed:
+    - "*"
 ---
 
 # Test Workflow`,
 			expectError: true,
-			errorMsg:    "strict mode: write permission",
+			errorMsg:    "strict mode:",
 		},
 	}
 
@@ -750,12 +714,13 @@ func TestCLIStrictFlagTakesPrecedence(t *testing.T) {
 on: push
 strict: false
 permissions:
-  contents: write
+  contents: read
   issues: read
   pull-requests: read
 engine: copilot
-features:
-  dangerous-permissions-write: true
+network:
+  allowed:
+    - "*"
 ---
 
 # Test Workflow`
@@ -771,11 +736,11 @@ features:
 	compiler.SetStrictMode(true) // CLI flag sets strict mode
 	err := compiler.CompileWorkflow(testFile)
 
-	// Should fail because CLI flag enforces strict mode and write permission is not allowed
+	// Should fail because CLI flag enforces strict mode and wildcard network is not allowed
 	if err == nil {
 		t.Error("Expected compilation to fail with CLI --strict flag, but it succeeded")
-	} else if !strings.Contains(err.Error(), "write permission") {
-		t.Errorf("Expected write permission error, got: %v", err)
+	} else if !strings.Contains(err.Error(), "strict mode:") {
+		t.Errorf("Expected strict mode error, got: %v", err)
 	}
 }
 
@@ -794,7 +759,7 @@ permissions:
 engine: copilot
 network:
   allowed:
-    - "api.example.com"
+    - "ruby"
 ---
 
 # Strict Workflow`
@@ -803,12 +768,10 @@ network:
 	nonStrictWorkflow := `---
 on: push
 permissions:
-  contents: write
+  contents: read
   issues: read
   pull-requests: read
 engine: copilot
-features:
-  dangerous-permissions-write: true
 strict: false
 ---
 
@@ -855,9 +818,6 @@ permissions:
   issues: read
   pull-requests: read
 engine: copilot
-network:
-  allowed:
-    - "api.example.com"
 ---
 
 # Test Workflow with github.workflow
@@ -875,9 +835,6 @@ permissions:
   issues: read
   pull-requests: read
 engine: copilot
-network:
-  allowed:
-    - "api.example.com"
 ---
 
 # Complex Expression Test
@@ -894,9 +851,6 @@ permissions:
   issues: read
   pull-requests: read
 engine: copilot
-network:
-  allowed:
-    - "api.example.com"
 ---
 
 # Multiple Expressions

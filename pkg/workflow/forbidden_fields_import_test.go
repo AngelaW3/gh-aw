@@ -19,7 +19,6 @@ func TestForbiddenFieldsImportRejection(t *testing.T) {
 	// Use the SharedWorkflowForbiddenFields constant and create YAML examples for each
 	forbiddenFieldYAML := map[string]string{
 		"on":              `on: issues`,
-		"command":         `command: /help`,
 		"concurrency":     `concurrency: production`,
 		"container":       `container: node:lts`,
 		"env":             `env: {NODE_ENV: production}`,
@@ -28,13 +27,11 @@ func TestForbiddenFieldsImportRejection(t *testing.T) {
 		"github-token":    `github-token: ${{ secrets.TOKEN }}`,
 		"if":              `if: success()`,
 		"name":            `name: Test Workflow`,
-		"roles":           `roles: ["admin"]`,
 		"run-name":        `run-name: Test Run`,
 		"runs-on":         `runs-on: ubuntu-latest`,
 		"sandbox":         `sandbox: {enabled: true}`,
 		"strict":          `strict: true`,
 		"timeout-minutes": `timeout-minutes: 30`,
-		"timeout_minutes": `timeout_minutes: 30`,
 		"tracker-id":      `tracker-id: "12345"`,
 	}
 
@@ -78,9 +75,8 @@ This workflow imports a shared workflow with forbidden field.
 			require.NoError(t, os.WriteFile(mainPath, []byte(mainContent), 0644))
 
 			// Try to compile - should fail because shared workflow has forbidden field
-			compiler := NewCompiler(
-				WithCustomOutput(tempDir),
-			)
+			compiler := NewCompiler()
+			compiler.customOutput = tempDir
 			err := compiler.CompileWorkflow(mainPath)
 
 			// Should get error about forbidden field
@@ -99,6 +95,17 @@ func TestAllowedFieldsImportSuccess(t *testing.T) {
 		"tools":       `tools: {bash: true}`,               // Simple nested object
 		"permissions": `permissions: read-all`,             // Simple string value
 		"labels":      `labels: ["automation", "testing"]`, // Array value
+		"on": `on:
+  skip-if-match: "is:issue is:open in:title \"[shared]\""
+  skip-if-no-match:
+    query: "is:issue is:open label:triage"
+    max: 1`,
+		"pre-agent-steps": `pre-agent-steps:
+  - name: Prepare context
+    run: echo "preparing context"`,
+		"post-steps": `post-steps:
+  - name: Upload summary
+    run: echo "uploading summary"`,
 		"inputs": `inputs:
   test_input:
     description: "Test input"
@@ -138,9 +145,8 @@ This workflow imports a shared workflow with allowed field.
 			require.NoError(t, os.WriteFile(mainPath, []byte(mainContent), 0644))
 
 			// Compile - should succeed because shared workflow has allowed field
-			compiler := NewCompiler(
-				WithCustomOutput(tempDir),
-			)
+			compiler := NewCompiler()
+			compiler.customOutput = tempDir
 			err := compiler.CompileWorkflow(mainPath)
 
 			// Should NOT get error about forbidden field
@@ -203,9 +209,8 @@ This workflow imports a shared workflow that itself has imports (nested).
 	require.NoError(t, os.WriteFile(mainPath, []byte(mainContent), 0644))
 
 	// Compile - should succeed because shared workflows can have imports (nested imports are supported)
-	compiler := NewCompiler(
-		WithCustomOutput(tempDir),
-	)
+	compiler := NewCompiler()
+	compiler.customOutput = tempDir
 	err := compiler.CompileWorkflow(mainPath)
 
 	// Should NOT get error about forbidden field

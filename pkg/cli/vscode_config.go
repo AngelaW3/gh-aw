@@ -3,8 +3,12 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+
+	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/fileutil"
 
 	"github.com/github/gh-aw/pkg/logger"
 )
@@ -38,9 +42,7 @@ func (s *VSCodeSettings) UnmarshalJSON(data []byte) error {
 	if s.Other == nil {
 		s.Other = make(map[string]any)
 	}
-	for k, v := range raw {
-		s.Other[k] = v
-	}
+	maps.Copy(s.Other, raw)
 
 	return nil
 }
@@ -51,9 +53,7 @@ func (s VSCodeSettings) MarshalJSON() ([]byte, error) {
 	result := make(map[string]any)
 
 	// Add all other fields first
-	for k, v := range s.Other {
-		result[k] = v
-	}
+	maps.Copy(result, s.Other)
 
 	// Add yaml.schemas if present
 	if len(s.YAMLSchemas) > 0 {
@@ -69,12 +69,11 @@ func ensureVSCodeSettings(verbose bool) error {
 
 	// Create .vscode directory if it doesn't exist
 	vscodeDir := ".vscode"
-	if err := os.MkdirAll(vscodeDir, 0755); err != nil {
+	settingsPath := filepath.Join(vscodeDir, "settings.json")
+	if err := fileutil.EnsureParentDir(settingsPath, constants.DirPermPublic); err != nil {
 		return fmt.Errorf("failed to create .vscode directory: %w", err)
 	}
 	vscodeConfigLog.Printf("Ensured directory exists: %s", vscodeDir)
-
-	settingsPath := filepath.Join(vscodeDir, "settings.json")
 
 	// Check if settings.json already exists
 	if _, err := os.Stat(settingsPath); err == nil {
@@ -100,7 +99,7 @@ func ensureVSCodeSettings(verbose bool) error {
 		return fmt.Errorf("failed to marshal settings.json: %w", err)
 	}
 
-	if err := os.WriteFile(settingsPath, data, 0644); err != nil {
+	if err := os.WriteFile(settingsPath, data, constants.FilePermPublic); err != nil {
 		return fmt.Errorf("failed to write settings.json: %w", err)
 	}
 	vscodeConfigLog.Printf("Wrote settings to: %s", settingsPath)

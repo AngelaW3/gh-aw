@@ -3,8 +3,13 @@
 package workflow
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseSafeJobsConfig(t *testing.T) {
@@ -143,28 +148,6 @@ func TestParseSafeJobsConfig(t *testing.T) {
 	}
 }
 
-func TestHasSafeJobsEnabled(t *testing.T) {
-	// Test that safe-jobs are detected by HasSafeJobsEnabled
-	safeJobs := map[string]*SafeJobConfig{
-		"deploy": {
-			RunsOn: "ubuntu-latest",
-		},
-	}
-
-	if !HasSafeJobsEnabled(safeJobs) {
-		t.Error("Expected HasSafeJobsEnabled to return true when safe-jobs are configured")
-	}
-
-	// Test empty safe-jobs
-	if HasSafeJobsEnabled(nil) {
-		t.Error("Expected HasSafeJobsEnabled to return false when safe-jobs are nil")
-	}
-
-	if HasSafeJobsEnabled(map[string]*SafeJobConfig{}) {
-		t.Error("Expected HasSafeJobsEnabled to return false when safe-jobs are empty")
-	}
-}
-
 func TestBuildSafeJobs(t *testing.T) {
 	c := NewCompiler()
 
@@ -228,7 +211,7 @@ func TestBuildSafeJobs(t *testing.T) {
 	}
 
 	// Check if condition - should now combine safe output type check with user condition
-	expectedIf := "(((!cancelled()) && (needs.agent.result != 'skipped')) && (contains(needs.agent.outputs.output_types, 'deploy'))) && (github.event.issue.number)"
+	expectedIf := "(!cancelled()) && needs.agent.result != 'skipped' && contains(needs.agent.outputs.output_types, 'deploy') && (github.event.issue.number)"
 	if job.If != expectedIf {
 		t.Errorf("Expected if condition to be '%s', got '%s'", expectedIf, job.If)
 	}
@@ -253,9 +236,58 @@ func TestBuildSafeJobs(t *testing.T) {
 		t.Error("Expected main job output to be available as environment variable")
 	}
 
+	if strings.Contains(stepsContent, "Configure Safe Outputs Job Environment Variables") {
+		t.Error("Configure Safe Outputs Job Environment Variables step should have been removed")
+	}
+
 	if strings.Contains(stepsContent, "GLOBAL_VAR=global_value") {
 		t.Error("Safe-jobs should not inherit environment variables from safe-outputs.env (they are now independent)")
 	}
+}
+
+func TestCompileWorkflowConclusionNeedsSafeJobsDeterministically(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "safe-jobs-ordering")
+
+	testContent := `---
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+engine: copilot
+safe-outputs:
+  jobs:
+    zebra-job:
+      steps:
+        - name: Zebra
+          run: echo "zebra"
+    alpha-job:
+      steps:
+        - name: Alpha
+          run: echo "alpha"
+---
+
+# Test deterministic safe-job ordering
+`
+
+	testFile := filepath.Join(tmpDir, "test-safe-jobs-ordering.md")
+	require.NoError(t, os.WriteFile(testFile, []byte(testContent), 0o644))
+
+	compiler := NewCompiler()
+	require.NoError(t, compiler.CompileWorkflow(testFile))
+
+	lockFile := filepath.Join(tmpDir, "test-safe-jobs-ordering.lock.yml")
+	compiled, err := os.ReadFile(lockFile)
+	require.NoError(t, err)
+
+	conclusionSection := extractJobSection(string(compiled), "conclusion")
+	require.NotEmpty(t, conclusionSection)
+
+	alphaIdx := indexInNonCommentLines(conclusionSection, "- alpha_job")
+	zebraIdx := indexInNonCommentLines(conclusionSection, "- zebra_job")
+	require.NotEqual(t, -1, alphaIdx, "conclusion job should depend on alpha_job")
+	require.NotEqual(t, -1, zebraIdx, "conclusion job should depend on zebra_job")
+	require.Less(t, alphaIdx, zebraIdx, "conclusion job should list safe-jobs in deterministic sorted order")
 }
 
 func TestBuildSafeJobsWithNoConfiguration(t *testing.T) {
@@ -332,7 +364,7 @@ func TestBuildSafeJobsWithoutCustomIfCondition(t *testing.T) {
 	}
 
 	// Check if condition - should only have safe output type check (no custom condition)
-	expectedIf := "((!cancelled()) && (needs.agent.result != 'skipped')) && (contains(needs.agent.outputs.output_types, 'notify'))"
+	expectedIf := "(!cancelled()) && needs.agent.result != 'skipped' && contains(needs.agent.outputs.output_types, 'notify')"
 	if job.If != expectedIf {
 		t.Errorf("Expected if condition to be '%s', got '%s'", expectedIf, job.If)
 	}
@@ -380,7 +412,7 @@ func TestBuildSafeJobsWithDashesInName(t *testing.T) {
 	}
 
 	// Check if condition - should check for underscore version in output_types
-	expectedIf := "((!cancelled()) && (needs.agent.result != 'skipped')) && (contains(needs.agent.outputs.output_types, 'send_notification'))"
+	expectedIf := "(!cancelled()) && needs.agent.result != 'skipped' && contains(needs.agent.outputs.output_types, 'send_notification')"
 	if job.If != expectedIf {
 		t.Errorf("Expected if condition to be '%s', got '%s'", expectedIf, job.If)
 	}
@@ -414,7 +446,8 @@ func TestSafeJobsInSafeOutputsConfig(t *testing.T) {
 		},
 	}
 
-	configJSON := generateSafeOutputsConfig(workflowData)
+	configJSON, err := generateSafeOutputsConfig(workflowData)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
 
 	if configJSON == "" {
 		t.Fatal("Expected safe-outputs config JSON to be generated")
@@ -514,72 +547,6 @@ func TestMergeSafeJobs(t *testing.T) {
 	}
 }
 
-func TestMergeSafeJobsFromIncludes(t *testing.T) {
-	c := NewCompiler()
-
-	topSafeJobs := map[string]*SafeJobConfig{
-		"deploy": {
-			RunsOn: "ubuntu-latest",
-		},
-	}
-
-	// Simulate included content JSON that contains safe-outputs.jobs
-	includedJSON := `{
-		"safe-outputs": {
-			"jobs": {
-				"test": {
-					"runs-on": "ubuntu-latest",
-					"inputs": {
-						"suite": {
-							"description": "Test suite to run",
-							"required": true,
-							"type": "string"
-						}
-					}
-				}
-			}
-		}
-	}`
-
-	result, err := c.mergeSafeJobsFromIncludes(topSafeJobs, includedJSON)
-	if err != nil {
-		t.Errorf("Expected no error merging from includes, got %v", err)
-	}
-
-	if len(result) != 2 {
-		t.Errorf("Expected 2 safe-jobs after merge, got %d", len(result))
-	}
-
-	testJob, exists := result["test"]
-	if !exists {
-		t.Error("Expected 'test' job from includes to exist")
-	}
-
-	if testJob.RunsOn != "ubuntu-latest" {
-		t.Errorf("Expected test job runs-on to be 'ubuntu-latest', got '%s'", testJob.RunsOn)
-	}
-
-	// Test conflict detection
-	conflictingJSON := `{
-		"safe-outputs": {
-			"jobs": {
-				"deploy": {
-					"runs-on": "windows-latest"
-				}
-			}
-		}
-	}`
-
-	_, err = c.mergeSafeJobsFromIncludes(topSafeJobs, conflictingJSON)
-	if err == nil {
-		t.Error("Expected error when merging conflicting safe-job from includes")
-	}
-
-	if !strings.Contains(err.Error(), "safe-job name conflict") {
-		t.Errorf("Expected conflict error message, got '%s'", err.Error())
-	}
-}
-
 // TestMergeSafeJobsFromIncludedConfigs tests merging safe-jobs from included safe-outputs configurations
 func TestMergeSafeJobsFromIncludedConfigs(t *testing.T) {
 	c := NewCompiler()
@@ -670,6 +637,67 @@ func TestMergeSafeJobsFromIncludedConfigs(t *testing.T) {
 
 	if !strings.Contains(err.Error(), "safe-job name conflict") {
 		t.Errorf("Expected conflict error message, got '%s'", err.Error())
+	}
+}
+
+// TestBuildSafeJobsEnvExpressionHoisting verifies that no env vars — whether expression-based
+// or literal — are ever written to $GITHUB_OUTPUT, and that all values are injected directly
+// into each downstream step's env: block.
+func TestBuildSafeJobsEnvExpressionHoisting(t *testing.T) {
+	c := NewCompiler()
+
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		SafeOutputs: &SafeOutputsConfig{
+			Jobs: map[string]*SafeJobConfig{
+				"publish": {
+					RunsOn: "ubuntu-latest",
+					Env: map[string]string{
+						"GH_TOKEN":   "${{ github.token }}",
+						"STATIC_VAR": "literal-value",
+					},
+					Steps: []any{
+						map[string]any{
+							"name": "Publish",
+							"run":  "echo 'Publishing'",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	_, err := c.buildSafeJobs(workflowData, false)
+	if err != nil {
+		t.Fatalf("Unexpected error building safe jobs: %v", err)
+	}
+
+	jobs := c.jobManager.GetAllJobs()
+	if len(jobs) != 1 {
+		t.Fatalf("Expected 1 job to be created, got %d", len(jobs))
+	}
+
+	var job *Job
+	for _, j := range jobs {
+		job = j
+		break
+	}
+
+	stepsContent := strings.Join(job.Steps, "")
+
+	// Neither expression-based nor literal env vars must ever be written to $GITHUB_OUTPUT.
+	if strings.Contains(stepsContent, `GITHUB_OUTPUT`) {
+		t.Error("No env var must ever be written to $GITHUB_OUTPUT in safe-jobs (secrets must not be stored in outputs)")
+	}
+
+	// Expression-based values must be injected directly into downstream step env: blocks.
+	if !strings.Contains(stepsContent, "GH_TOKEN: ${{ github.token }}") {
+		t.Error("Expected GH_TOKEN expression to be injected directly into a downstream step env: block")
+	}
+
+	// Literal values must also be injected directly into downstream step env: blocks.
+	if !strings.Contains(stepsContent, "STATIC_VAR: literal-value") {
+		t.Error("Expected literal env var STATIC_VAR to be injected directly into a downstream step env: block")
 	}
 }
 

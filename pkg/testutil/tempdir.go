@@ -1,6 +1,7 @@
 package testutil
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/github/gh-aw/pkg/constants"
 )
 
 var (
@@ -26,7 +29,7 @@ func GetTestRunDir() string {
 
 		// Create gh-aw-test-runs directory in system temp
 		testRunsDir := filepath.Join(systemTempDir, "gh-aw-test-runs")
-		if err := os.MkdirAll(testRunsDir, 0755); err != nil {
+		if err := os.MkdirAll(testRunsDir, constants.DirPermPublic); err != nil {
 			panic(fmt.Sprintf("failed to create test-runs directory: %v", err))
 		}
 
@@ -35,7 +38,7 @@ func GetTestRunDir() string {
 		pid := os.Getpid()
 		testRunDir = filepath.Join(testRunsDir, fmt.Sprintf("%s-%d", timestamp, pid))
 
-		if err := os.MkdirAll(testRunDir, 0755); err != nil {
+		if err := os.MkdirAll(testRunDir, constants.DirPermPublic); err != nil {
 			panic(fmt.Sprintf("failed to create test run directory: %v", err))
 		}
 	})
@@ -66,6 +69,34 @@ func TempDir(t *testing.T, pattern string) string {
 	})
 
 	return tempDir
+}
+
+// CaptureStderr runs fn and returns everything written to os.Stderr during its execution.
+// It restores os.Stderr automatically via t.Cleanup.
+func CaptureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("CaptureStderr: failed to create pipe: %v", err)
+	}
+
+	origStderr := os.Stderr
+	os.Stderr = w
+	defer func() { os.Stderr = origStderr }()
+
+	fn()
+
+	if err = w.Close(); err != nil {
+		t.Fatalf("CaptureStderr: failed to close writer pipe: %v", err)
+	}
+	var buf bytes.Buffer
+	if _, err = buf.ReadFrom(r); err != nil {
+		t.Fatalf("CaptureStderr: failed to read pipe: %v", err)
+	}
+	if err = r.Close(); err != nil {
+		t.Logf("Warning: failed to close stderr capture reader: %v", err)
+	}
+	return buf.String()
 }
 
 // StripYAMLCommentHeader removes the comment header from generated YAML files

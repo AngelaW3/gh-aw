@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/console"
@@ -17,15 +18,16 @@ var fixLog = logger.New("cli:fix_command")
 
 // FixConfig contains configuration for the fix command
 type FixConfig struct {
-	WorkflowIDs []string
-	Write       bool
-	Verbose     bool
-	WorkflowDir string // Custom workflow directory
+	WorkflowIDs        []string
+	Write              bool
+	Verbose            bool
+	WorkflowDir        string   // Custom workflow directory
+	DisabledCodemodIDs []string // Codemod IDs to skip
 }
 
 // RunFix runs the fix command with the given configuration
 func RunFix(config FixConfig) error {
-	return runFixCommand(config.WorkflowIDs, config.Write, config.Verbose, config.WorkflowDir)
+	return runFixCommand(config.WorkflowIDs, config.Write, config.Verbose, config.WorkflowDir, config.DisabledCodemodIDs)
 }
 
 // NewFixCommand creates the fix command
@@ -33,20 +35,12 @@ func NewFixCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "fix [workflow]...",
 		Short: "Apply automatic codemod-style fixes to agentic workflow files",
-		Long: `Apply automatic codemod-style fixes to agentic workflow Markdown files.
+		Long: `Apply automatic codemod-style fixes to agentic workflow files.
 
 This command applies a registry of codemods that automatically update deprecated fields
 and migrate to new syntax. Codemods preserve formatting and comments as much as possible.
 
-Available codemods:
-  • timeout-minutes-migration: Replaces 'timeout_minutes' with 'timeout-minutes'
-  • network-firewall-migration: Removes deprecated 'network.firewall' field
-  • sandbox-agent-false-removal: Removes 'sandbox.agent: false' (firewall now mandatory)
-  • safe-inputs-mode-removal: Removes deprecated 'safe-inputs.mode' field
-  • schedule-at-to-around-migration: Converts 'daily at TIME' to 'daily around TIME'
-  • delete-schema-file: Deletes deprecated .github/aw/schemas/agentic-workflow.json
-  • delete-old-agents: Deletes old .agent.md files moved to .github/aw/
-  • delete-old-templates: Removes old template files from pkg/cli/templates/
+Use --list-codemods to see all available codemods and their descriptions.
 
 If no workflows are specified, all Markdown files in .github/workflows will be processed.
 
@@ -54,16 +48,16 @@ The command will:
   1. Scan workflow files for deprecated fields
   2. Apply relevant codemods to fix issues
   3. Report what was changed in each file
-  4. Write updated files back to disk (with --write flag)
-  5. Update prompt and agent files to latest templates (similar to 'init' command)
-  6. Delete deprecated .github/aw/schemas/agentic-workflow.json file if it exists
-  7. Delete old template files from pkg/cli/templates/ (with --write flag)
-  8. Delete old .agent.md files that have been moved to .github/aw/ (with --write flag)
 
-` + WorkflowIDExplanation + `
+Without --write (dry-run mode), no files are modified. With --write, the command performs
+all steps and additionally:
+  4. Write updated files back to disk
+  5. Delete deprecated .github/aw/schemas/agentic-workflow.json file if it exists
+  6. Delete old template files from previous versions if present
+  7. Delete old workflow-specific .agent.md files from .github/agents/ if present
 
-Examples:
-  ` + string(constants.CLIExtensionPrefix) + ` fix                     # Check all workflows (dry-run)
+` + WorkflowIDExplanation,
+		Example: `  ` + string(constants.CLIExtensionPrefix) + ` fix                     # Check all workflows (dry-run)
   ` + string(constants.CLIExtensionPrefix) + ` fix --write             # Fix all workflows
   ` + string(constants.CLIExtensionPrefix) + ` fix my-workflow         # Check specific workflow
   ` + string(constants.CLIExtensionPrefix) + ` fix my-workflow --write # Fix specific workflow
@@ -74,18 +68,20 @@ Examples:
 			write, _ := cmd.Flags().GetBool("write")
 			verbose, _ := cmd.Flags().GetBool("verbose")
 			dir, _ := cmd.Flags().GetString("dir")
+			disabledCodemods, _ := cmd.Flags().GetStringSlice("disable-codemod")
 
 			if listCodemods {
 				return listAvailableCodemods()
 			}
 
-			return runFixCommand(args, write, verbose, dir)
+			return runFixCommand(args, write, verbose, dir, disabledCodemods)
 		},
 	}
 
-	cmd.Flags().Bool("write", false, "Write changes to files (default is dry-run)")
+	cmd.Flags().Bool("write", false, "Write changes to files (without this flag, no changes are made)")
 	cmd.Flags().Bool("list-codemods", false, "List all available codemods and exit")
 	cmd.Flags().StringP("dir", "d", "", "Workflow directory (default: .github/workflows)")
+	cmd.Flags().StringSlice("disable-codemod", nil, "Disable specific codemod IDs (repeatable)")
 
 	// Register completions
 	cmd.ValidArgsFunction = CompleteWorkflowNames
@@ -115,12 +111,12 @@ func listAvailableCodemods() error {
 }
 
 // runFixCommand runs the fix command on specified or all workflows
-func runFixCommand(workflowIDs []string, write bool, verbose bool, workflowDir string) error {
-	fixLog.Printf("Running fix command: workflowIDs=%v, write=%v, verbose=%v, workflowDir=%s", workflowIDs, write, verbose, workflowDir)
+func runFixCommand(workflowIDs []string, write bool, verbose bool, workflowDir string, disabledCodemodIDs []string) error {
+	fixLog.Printf("Running fix command: workflowIDs=%v, write=%v, verbose=%v, workflowDir=%s, disabledCodemodIDs=%v", workflowIDs, write, verbose, workflowDir, disabledCodemodIDs)
 
 	// Set up workflow directory (using default if not specified)
 	if workflowDir == "" {
-		workflowDir = ".github/workflows"
+		workflowDir = constants.GetWorkflowDir()
 		fixLog.Printf("Using default workflow directory: %s", workflowDir)
 	} else {
 		workflowDir = filepath.Clean(workflowDir)
@@ -154,7 +150,10 @@ func runFixCommand(workflowIDs []string, write bool, verbose bool, workflowDir s
 	}
 
 	// Load all codemods
-	codemods := GetAllCodemods()
+	codemods, err := GetCodemods(disabledCodemodIDs)
+	if err != nil {
+		return err
+	}
 	fixLog.Printf("Loaded %d codemods", len(codemods))
 
 	// Process each file
@@ -183,14 +182,18 @@ func runFixCommand(workflowIDs []string, write bool, verbose bool, workflowDir s
 		}
 	}
 
-	// Update prompt and agent files (similar to init command)
+	// Update prompt and skill files (similar to init command)
 	// This ensures the latest templates are always used
-	fixLog.Print("Updating prompt and agent files")
+	fixLog.Print("Updating prompt and skill files")
 
-	// Update dispatcher agent
+	// Update dispatcher skill
 	if err := ensureAgenticWorkflowsDispatcher(verbose, false); err != nil {
-		fixLog.Printf("Failed to update dispatcher agent: %v", err)
-		fmt.Fprintf(os.Stderr, "%s\n", console.FormatWarningMessage(fmt.Sprintf("Warning: Failed to update dispatcher agent: %v", err)))
+		fixLog.Printf("Failed to update dispatcher skill: %v", err)
+		fmt.Fprintf(os.Stderr, "%s\n", console.FormatWarningMessage(fmt.Sprintf("Warning: Failed to update dispatcher skill: %v", err)))
+	}
+	if err := ensureAgenticWorkflowsAgent(verbose); err != nil {
+		fixLog.Printf("Failed to update agentic workflows custom agent: %v", err)
+		fmt.Fprintf(os.Stderr, "%s\n", console.FormatWarningMessage(fmt.Sprintf("Warning: Failed to update agentic workflows custom agent: %v", err)))
 	}
 
 	// Delete old template files from pkg/cli/templates/ (only with --write)
@@ -205,7 +208,7 @@ func runFixCommand(workflowIDs []string, write bool, verbose bool, workflowDir s
 	// Delete old agent files if write flag is set
 	if write {
 		fixLog.Print("Deleting old agent files")
-		if err := deleteOldAgentFiles(verbose); err != nil {
+		if err := deleteLegacyAgentFiles(verbose); err != nil {
 			fixLog.Printf("Failed to delete old agent files: %v", err)
 			fmt.Fprintf(os.Stderr, "%s\n", console.FormatWarningMessage(fmt.Sprintf("Warning: Failed to delete old agent files: %v", err)))
 		}
@@ -267,12 +270,6 @@ type workflowFixInfo struct {
 	Fixes []string
 }
 
-// processWorkflowFile processes a single workflow file with all codemods
-func processWorkflowFile(filePath string, codemods []Codemod, write bool, verbose bool) (bool, error) {
-	fixed, _, err := processWorkflowFileWithInfo(filePath, codemods, write, verbose)
-	return fixed, err
-}
-
 // processWorkflowFileWithInfo processes a single workflow file and returns detailed fix information
 func processWorkflowFileWithInfo(filePath string, codemods []Codemod, write bool, verbose bool) (bool, []string, error) {
 	fixLog.Printf("Processing workflow file: %s", filePath)
@@ -327,20 +324,101 @@ func processWorkflowFileWithInfo(filePath string, codemods []Codemod, write bool
 	fileName := filepath.Base(filePath)
 	if write {
 		// Write the file with owner-only read/write permissions (0600) for security best practices
-		if err := os.WriteFile(filePath, []byte(currentContent), 0600); err != nil {
+		if err := os.WriteFile(filePath, []byte(currentContent), constants.FilePermSensitive); err != nil {
 			return false, nil, fmt.Errorf("failed to write file: %w", err)
 		}
 
-		fmt.Fprintf(os.Stderr, "%s\n", console.FormatSuccessMessage(fmt.Sprintf("✓ %s", fileName)))
+		if err := scaffoldSerenaSharedWorkflowIfNeeded(filePath, appliedCodemods, currentContent, verbose); err != nil {
+			return false, nil, fmt.Errorf("failed to scaffold shared Serena workflow: %w", err)
+		}
+
+		fmt.Fprintf(os.Stderr, "%s\n", console.FormatSuccessMessage(fileName))
 		for _, codemodName := range appliedCodemods {
 			fmt.Fprintf(os.Stderr, "    • %s\n", codemodName)
 		}
 	} else {
-		fmt.Fprintf(os.Stderr, "%s\n", console.FormatWarningMessage(fmt.Sprintf("⚠ %s", fileName)))
+		fmt.Fprintf(os.Stderr, "%s\n", console.FormatWarningMessage("⚠ "+fileName))
 		for _, codemodName := range appliedCodemods {
 			fmt.Fprintf(os.Stderr, "    • %s\n", codemodName)
 		}
 	}
 
 	return true, appliedCodemods, nil
+}
+
+const scaffoldedSerenaSharedWorkflow = `---
+import-schema:
+  languages:
+    type: array
+    items:
+      type: string
+    required: true
+    description: >
+      List of programming language identifiers to enable for Serena LSP analysis.
+      Supported values include: go, typescript, javascript, python, rust, java,
+      ruby, csharp, cpp, c, kotlin, scala, swift, php, and more.
+
+imports:
+  - uses: github/gh-aw/.github/workflows/shared/mcp/serena.md@main
+    with:
+      languages: ${{ github.aw.import-inputs.languages }}
+---
+`
+
+func scaffoldSerenaSharedWorkflowIfNeeded(filePath string, appliedCodemods []string, content string, verbose bool) error {
+	if !wasAnyCodemodApplied(
+		appliedCodemods,
+		"Migrate tools.serena to shared Serena import",
+		"Migrate tools.serena or engine.tools.serena to shared Serena import",
+	) {
+		return nil
+	}
+	if !strings.Contains(content, "shared/mcp/serena.md") {
+		return nil
+	}
+
+	workflowRoot := resolveWorkflowRoot(filePath)
+	serenaPath := filepath.Join(workflowRoot, "shared", "mcp", "serena.md")
+	if _, err := os.Stat(serenaPath); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	if err := os.MkdirAll(filepath.Dir(serenaPath), constants.DirPermPublic); err != nil {
+		return err
+	}
+
+	if err := os.WriteFile(serenaPath, []byte(scaffoldedSerenaSharedWorkflow), constants.FilePermSensitive); err != nil {
+		return err
+	}
+
+	if verbose {
+		fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage("Scaffolded "+serenaPath))
+	}
+
+	return nil
+}
+
+func wasCodemodApplied(appliedCodemods []string, codemodName string) bool {
+	return slices.Contains(appliedCodemods, codemodName)
+}
+
+func wasAnyCodemodApplied(appliedCodemods []string, codemodNames ...string) bool {
+	for _, codemodName := range codemodNames {
+		if wasCodemodApplied(appliedCodemods, codemodName) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveWorkflowRoot(filePath string) string {
+	clean := filepath.Clean(filePath)
+	needle := filepath.Join(".github", "workflows")
+	needleWithSep := needle + string(filepath.Separator)
+	if idx := strings.Index(clean, needleWithSep); idx >= 0 {
+		return clean[:idx+len(needle)]
+	}
+	return filepath.Dir(clean)
 }

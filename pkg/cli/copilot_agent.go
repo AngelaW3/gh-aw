@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,72 +10,80 @@ import (
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
-	"github.com/github/gh-aw/pkg/workflow"
 )
 
-var copilotAgentLog = logger.New("cli:copilot_agent")
+var copilotCodingAgentLog = logger.New("cli:copilot_agent")
 
-// CopilotAgentDetector contains heuristics to detect if a workflow run was executed by GitHub Copilot agent
-type CopilotAgentDetector struct {
+// agentLogPatterns contains patterns that indicate GitHub Copilot coding agent (not Copilot CLI)
+var agentLogPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)github.*copilot.*agent`),
+	regexp.MustCompile(`(?i)copilot-swe-agent`),
+	regexp.MustCompile(`(?i)@github/copilot-swe-agent`),
+	regexp.MustCompile(`(?i)agent.*task.*execution`),
+	regexp.MustCompile(`(?i)copilot.*agent.*v\d+\.\d+`),
+}
+
+// CopilotCodingAgentDetector contains heuristics to detect if a workflow run was executed by GitHub Copilot coding agent
+type CopilotCodingAgentDetector struct {
 	runDir       string
 	verbose      bool
 	workflowPath string // Optional: workflow file path from GitHub API (e.g., .github/workflows/copilot-swe-agent.yml)
 }
 
-// NewCopilotAgentDetector creates a new detector for GitHub Copilot agent runs
-func NewCopilotAgentDetector(runDir string, verbose bool) *CopilotAgentDetector {
-	return &CopilotAgentDetector{
+// NewCopilotCodingAgentDetector creates a new detector for GitHub Copilot coding agent runs
+func NewCopilotCodingAgentDetector(runDir string, verbose bool) *CopilotCodingAgentDetector {
+	return &CopilotCodingAgentDetector{
 		runDir:  runDir,
 		verbose: verbose,
 	}
 }
 
-// NewCopilotAgentDetectorWithPath creates a detector with workflow path hint
-func NewCopilotAgentDetectorWithPath(runDir string, verbose bool, workflowPath string) *CopilotAgentDetector {
-	return &CopilotAgentDetector{
+// NewCopilotCodingAgentDetectorWithPath creates a detector with workflow path hint
+func NewCopilotCodingAgentDetectorWithPath(runDir string, verbose bool, workflowPath string) *CopilotCodingAgentDetector {
+	return &CopilotCodingAgentDetector{
 		runDir:       runDir,
 		verbose:      verbose,
 		workflowPath: workflowPath,
 	}
 }
 
-// IsGitHubCopilotAgent uses heuristics to determine if this run was executed by GitHub Copilot agent
+// IsGitHubCopilotCodingAgent uses heuristics to determine if this run was executed by GitHub Copilot coding agent
 // (not the Copilot CLI engine or agentic workflows)
-func (d *CopilotAgentDetector) IsGitHubCopilotAgent() bool {
-	copilotAgentLog.Printf("Detecting if run is GitHub Copilot agent: %s", d.runDir)
+func (d *CopilotCodingAgentDetector) IsGitHubCopilotCodingAgent() bool {
+	copilotCodingAgentLog.Printf("Detecting if run is GitHub Copilot coding agent: %s", d.runDir)
 
-	// If aw_info.json exists, this is an agentic workflow, NOT a GitHub Copilot agent run
+	// If aw_info.json exists, this is an agentic workflow, NOT a GitHub Copilot coding agent run
 	awInfoPath := filepath.Join(d.runDir, "aw_info.json")
 	if _, err := os.Stat(awInfoPath); err == nil {
-		copilotAgentLog.Print("Found aw_info.json - this is an agentic workflow, not a GitHub Copilot agent")
+		copilotCodingAgentLog.Print("Found aw_info.json - this is an agentic workflow, not a GitHub Copilot coding agent")
 		return false
 	}
 
 	// Heuristic 1: Check workflow path if provided (most reliable hint from GitHub API)
 	if d.hasAgentWorkflowPath() {
-		copilotAgentLog.Print("Detected copilot-swe-agent in workflow path")
+		copilotCodingAgentLog.Print("Detected copilot-swe-agent in workflow path")
 		return true
 	}
 
 	// Heuristic 2: Check for agent-specific log patterns
 	if d.hasAgentLogPatterns() {
-		copilotAgentLog.Print("Detected agent log patterns")
+		copilotCodingAgentLog.Print("Detected agent log patterns")
 		return true
 	}
 
 	// Heuristic 3: Check for agent-specific artifacts
 	if d.hasAgentArtifacts() {
-		copilotAgentLog.Print("Detected agent artifacts")
+		copilotCodingAgentLog.Print("Detected agent artifacts")
 		return true
 	}
 
-	copilotAgentLog.Print("No GitHub Copilot agent indicators found")
+	copilotCodingAgentLog.Print("No GitHub Copilot coding agent indicators found")
 	return false
 }
 
-// hasAgentWorkflowPath checks if the workflow path indicates a Copilot agent run
-// The workflow ID is always "copilot-swe-agent" for GitHub Copilot agent runs
-func (d *CopilotAgentDetector) hasAgentWorkflowPath() bool {
+// hasAgentWorkflowPath checks if the workflow path indicates a Copilot coding agent run
+// The workflow ID is always "copilot-swe-agent" for GitHub Copilot coding agent runs
+func (d *CopilotCodingAgentDetector) hasAgentWorkflowPath() bool {
 	if d.workflowPath == "" {
 		return false
 	}
@@ -84,11 +93,11 @@ func (d *CopilotAgentDetector) hasAgentWorkflowPath() bool {
 	filename := filepath.Base(d.workflowPath)
 	workflowID := strings.TrimSuffix(filename, filepath.Ext(filename))
 
-	// GitHub Copilot agent runs always use "copilot-swe-agent" as the workflow ID
+	// GitHub Copilot coding agent runs always use "copilot-swe-agent" as the workflow ID
 	if workflowID == "copilot-swe-agent" {
 		if d.verbose {
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(
-				fmt.Sprintf("Detected GitHub Copilot agent from workflow path: %s (ID: %s)", d.workflowPath, workflowID)))
+				fmt.Sprintf("Detected GitHub Copilot coding agent from workflow path: %s (ID: %s)", d.workflowPath, workflowID)))
 		}
 		return true
 	}
@@ -96,21 +105,16 @@ func (d *CopilotAgentDetector) hasAgentWorkflowPath() bool {
 	return false
 }
 
-// hasAgentLogPatterns checks log files for patterns specific to GitHub Copilot agent
-func (d *CopilotAgentDetector) hasAgentLogPatterns() bool {
-	// Patterns that indicate GitHub Copilot agent (not Copilot CLI)
-	agentPatterns := []*regexp.Regexp{
-		regexp.MustCompile(`(?i)github.*copilot.*agent`),
-		regexp.MustCompile(`(?i)copilot-swe-agent`),
-		regexp.MustCompile(`(?i)@github/copilot-swe-agent`),
-		regexp.MustCompile(`(?i)agent.*task.*execution`),
-		regexp.MustCompile(`(?i)copilot.*agent.*v\d+\.\d+`),
-	}
-
+// hasAgentLogPatterns checks log files for patterns specific to GitHub Copilot coding agent
+func (d *CopilotCodingAgentDetector) hasAgentLogPatterns() bool {
 	found := false
 	// Check log files for agent-specific patterns
-	_ = filepath.Walk(d.runDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info == nil || info.IsDir() {
+	if walkErr := filepath.Walk(d.runDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			copilotCodingAgentLog.Printf("walk error at %s: %v", path, err)
+			return nil
+		}
+		if info == nil || info.IsDir() {
 			return nil
 		}
 
@@ -122,7 +126,7 @@ func (d *CopilotAgentDetector) hasAgentLogPatterns() bool {
 				return nil
 			}
 
-			for _, pattern := range agentPatterns {
+			for _, pattern := range agentLogPatterns {
 				if pattern.MatchString(content) {
 					if d.verbose {
 						fmt.Fprintln(os.Stderr, console.FormatInfoMessage(
@@ -135,13 +139,15 @@ func (d *CopilotAgentDetector) hasAgentLogPatterns() bool {
 		}
 
 		return nil
-	})
+	}); walkErr != nil && !errors.Is(walkErr, filepath.SkipAll) {
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("filesystem error walking %s: %v", d.runDir, walkErr)))
+	}
 
 	return found
 }
 
-// hasAgentArtifacts checks for artifacts specific to GitHub Copilot agent runs
-func (d *CopilotAgentDetector) hasAgentArtifacts() bool {
+// hasAgentArtifacts checks for artifacts specific to GitHub Copilot coding agent runs
+func (d *CopilotCodingAgentDetector) hasAgentArtifacts() bool {
 	// Check for agent-specific artifact patterns
 	agentArtifacts := []string{
 		"copilot-agent-output",
@@ -154,7 +160,7 @@ func (d *CopilotAgentDetector) hasAgentArtifacts() bool {
 		if _, err := os.Stat(artifactPath); err == nil {
 			if d.verbose {
 				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(
-					fmt.Sprintf("Found agent artifact: %s", artifactName)))
+					"Found agent artifact: "+artifactName))
 			}
 			return true
 		}
@@ -178,110 +184,4 @@ func readLogHeader(path string, maxBytes int) (string, error) {
 	}
 
 	return string(buffer[:n]), nil
-}
-
-// ParseCopilotAgentLogMetrics extracts metrics from GitHub Copilot agent logs
-// This is different from Copilot CLI logs and requires specialized parsing
-func ParseCopilotAgentLogMetrics(logContent string, verbose bool) workflow.LogMetrics {
-	copilotAgentLog.Printf("Parsing GitHub Copilot agent log metrics: %d bytes", len(logContent))
-
-	var metrics workflow.LogMetrics
-	var maxTokenUsage int
-
-	lines := strings.Split(logContent, "\n")
-	toolCallMap := make(map[string]*workflow.ToolCallInfo)
-	var currentSequence []string
-	turns := 0
-
-	// GitHub Copilot agent log patterns
-	// These patterns are designed to match the specific log format of the agent
-	turnPattern := regexp.MustCompile(`(?i)task.*iteration|agent.*turn|step.*\d+`)
-	toolCallPattern := regexp.MustCompile(`(?i)tool.*call|executing.*tool|calling.*(\w+)`)
-
-	for _, line := range lines {
-		// Skip empty lines
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-
-		// Count turns based on agent iteration patterns
-		if turnPattern.MatchString(line) {
-			turns++
-			// Start of a new turn, save previous sequence if any
-			if len(currentSequence) > 0 {
-				metrics.ToolSequences = append(metrics.ToolSequences, currentSequence)
-				currentSequence = []string{}
-			}
-		}
-
-		// Extract tool calls from agent logs
-		if matches := toolCallPattern.FindStringSubmatch(line); len(matches) > 1 {
-			toolName := extractToolName(line)
-			if toolName != "" {
-				// Track tool call
-				if _, exists := toolCallMap[toolName]; !exists {
-					toolCallMap[toolName] = &workflow.ToolCallInfo{
-						Name:      toolName,
-						CallCount: 0,
-					}
-				}
-				toolCallMap[toolName].CallCount++
-
-				// Add to current sequence
-				currentSequence = append(currentSequence, toolName)
-
-				if verbose {
-					copilotAgentLog.Printf("Found tool call: %s", toolName)
-				}
-			}
-		}
-
-		// Try to extract token usage from JSON format if available
-		jsonMetrics := workflow.ExtractJSONMetrics(line, verbose)
-		if jsonMetrics.TokenUsage > 0 || jsonMetrics.EstimatedCost > 0 {
-			if jsonMetrics.TokenUsage > maxTokenUsage {
-				maxTokenUsage = jsonMetrics.TokenUsage
-			}
-			if jsonMetrics.EstimatedCost > 0 {
-				metrics.EstimatedCost += jsonMetrics.EstimatedCost
-			}
-		}
-	}
-
-	// Add final sequence if any
-	if len(currentSequence) > 0 {
-		metrics.ToolSequences = append(metrics.ToolSequences, currentSequence)
-	}
-
-	// Convert tool call map to slice
-	for _, toolInfo := range toolCallMap {
-		metrics.ToolCalls = append(metrics.ToolCalls, *toolInfo)
-	}
-
-	metrics.TokenUsage = maxTokenUsage
-	metrics.Turns = turns
-
-	copilotAgentLog.Printf("Parsed metrics: tokens=%d, cost=$%.4f, turns=%d",
-		metrics.TokenUsage, metrics.EstimatedCost, metrics.Turns)
-
-	return metrics
-}
-
-// extractToolName extracts a tool name from a log line
-func extractToolName(line string) string {
-	// Try to extract tool name from various patterns
-	patterns := []*regexp.Regexp{
-		regexp.MustCompile(`(?i)tool[:\s]+([a-zA-Z0-9_-]+)`),
-		regexp.MustCompile(`(?i)calling[:\s]+([a-zA-Z0-9_-]+)`),
-		regexp.MustCompile(`(?i)executing[:\s]+([a-zA-Z0-9_-]+)`),
-		regexp.MustCompile(`(?i)using[:\s]+tool[:\s]+([a-zA-Z0-9_-]+)`),
-	}
-
-	for _, pattern := range patterns {
-		if matches := pattern.FindStringSubmatch(line); len(matches) > 1 {
-			return strings.TrimSpace(matches[1])
-		}
-	}
-
-	return ""
 }

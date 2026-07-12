@@ -11,20 +11,6 @@ import (
 	"github.com/github/gh-aw/pkg/testutil"
 )
 
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
 func TestGitPatchGeneration(t *testing.T) {
 	// Create a temporary directory for the test
 	tmpDir := testutil.TempDir(t, "test-*")
@@ -103,13 +89,13 @@ Please do the following tasks:
 	}
 
 	// Verify the upload step uses actions/upload-artifact
-	if !strings.Contains(lockContent, "uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f") {
+	if !strings.Contains(lockContent, "uses: actions/upload-artifact@") { // SHA varies
 		t.Error("Expected upload-artifact action to be used for unified artifact upload step")
 	}
 
-	// Verify the patch path is included in the unified upload
-	if !strings.Contains(lockContent, "/tmp/gh-aw/aw.patch") {
-		t.Error("Expected artifact path '/tmp/gh-aw/aw.patch' in unified upload")
+	// Verify the patch path is included in the unified upload (glob pattern for multiple patches)
+	if !strings.Contains(lockContent, "/tmp/gh-aw/aw-*.patch") {
+		t.Error("Expected artifact path '/tmp/gh-aw/aw-*.patch' in unified upload")
 	}
 
 	// Verify the upload step has ignore for missing files

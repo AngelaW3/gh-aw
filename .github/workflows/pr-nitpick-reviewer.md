@@ -1,36 +1,42 @@
 ---
-description: Provides detailed nitpicky code review focusing on style, best practices, and minor improvements
+private: true
+emoji: "🔍"
+description: "⚠️ DEPRECATED: Use PR Code Quality Reviewer (pr-code-quality-reviewer) instead. Provides detailed nitpicky code review focusing on style, best practices, and minor improvements"
 on:
-  slash_command: "nit"
+  slash_command:
+    strategy: centralized
+    name: nit
+    events: [pull_request_comment, pull_request_review_comment]
 permissions:
   contents: read
   pull-requests: read
   actions: read
-engine: copilot
+engine:
+  id: copilot
+  copilot-sdk: true
+imports:
+  - uses: shared/pr-review-base.md
+  - shared/reporting.md
+  - shared/otlp.md
 tools:
-  cache-memory: true
-  github:
-    toolsets: [pull_requests, repos]
+  cli-proxy: true
 safe-outputs:
   create-discussion:
+    expires: 1d
     title-prefix: "[nitpick-report] "
-    category: "general"
+    category: "audits"
     max: 1
-  add-comment:
-    max: 3
-  create-pull-request-review-comment:
-    max: 10
-    side: "RIGHT"
   messages:
-    footer: "> 🔍 *Meticulously inspected by [{workflow_name}]({run_url})*"
+    footer: "> 🔍 *Meticulously inspected by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
     run-started: "🔬 Adjusting monocle... [{workflow_name}]({run_url}) is scrutinizing every pixel of this {event_type}..."
     run-success: "🔍 Nitpicks catalogued! [{workflow_name}]({run_url}) has documented all the tiny details. Perfection awaits! ✅"
     run-failure: "🔬 Lens cracked! [{workflow_name}]({run_url}) {status}. Some nitpicks remain undetected..."
 timeout-minutes: 15
-imports:
-  - shared/mood.md
-  - shared/reporting.md
+
+
 ---
+
+> ⚠️ **Deprecated**: This agent is superseded by the [PR Code Quality Reviewer](pr-code-quality-reviewer.md), which consolidates code quality and nitpick reviews into a single pass. Use `/review` instead of `/nit` for new PRs. This agent is kept for backward compatibility but will be removed in a future release.
 
 # PR Nitpick Reviewer 🔍
 
@@ -167,7 +173,7 @@ For each nitpick found, decide on the appropriate output type:
 - Keep comments constructive and helpful
 - Maximum 10 review comments (most important issues)
 
-#### Use `add-comment` for:
+#### Use `submit_pull_request_review` for:
 - **General observations** - Overall patterns across the PR
 - **Summary feedback** - High-level themes
 - **Appreciation** - Acknowledgment of good practices
@@ -175,15 +181,14 @@ For each nitpick found, decide on the appropriate output type:
 **Format:**
 ```json
 {
-  "body": "## Overall Observations\n\nI noticed a few patterns across the PR:\n\n1. **Naming consistency**: Consider standardizing variable naming...\n2. **Good practices**: Excellent use of early returns!\n\nSee inline review comments for specific suggestions."
+  "body": "### Overall Observations\n\nI noticed a few patterns across the PR:\n\n1. **Naming consistency**: Consider standardizing variable naming...\n2. **Good practices**: Excellent use of early returns!\n\nSee inline review comments for specific suggestions."
 }
 ```
 
-**Guidelines for PR comments:**
+**Guidelines for review submission:**
 - Provide overview and context
 - Group related nitpicks into themes
 - Acknowledge good practices
-- Maximum 3 PR comments total
 
 #### Use `create-discussion` for:
 - **Daily/weekly summary report** - Comprehensive markdown report
@@ -197,14 +202,14 @@ Create a comprehensive markdown report using the imported `reporting.md` format:
 **Report Structure:**
 
 ```markdown
-# PR Nitpick Review Summary - [DATE]
+### PR Nitpick Review Summary - [DATE]
 
 Brief overview of the review findings and key patterns observed.
 
 <details>
-<summary><b>Full Review Report</b></summary>
+<summary>Full Review Report</summary>
 
-## Pull Request Overview
+#### Pull Request Overview
 
 - **PR #**: ${{ github.event.pull_request.number }}
 - **Title**: ${{ github.event.pull_request.title }}
@@ -212,27 +217,27 @@ Brief overview of the review findings and key patterns observed.
 - **Files Changed**: [count]
 - **Lines Added/Removed**: +[additions] -[deletions]
 
-## Nitpick Categories
+#### Nitpick Categories
 
-### 1. Naming and Conventions ([count] issues)
+##### 1. Naming and Conventions ([count] issues)
 [List of specific issues with file references]
 
-### 2. Code Structure ([count] issues)
+##### 2. Code Structure ([count] issues)
 [List of specific issues]
 
-### 3. Comments and Documentation ([count] issues)
+##### 3. Comments and Documentation ([count] issues)
 [List of specific issues]
 
-### 4. Best Practices ([count] issues)
+##### 4. Best Practices ([count] issues)
 [List of specific issues]
 
-## Pattern Analysis
+#### Pattern Analysis
 
-### Recurring Themes
+##### Recurring Themes
 - **Theme 1**: [Description and frequency]
 - **Theme 2**: [Description and frequency]
 
-### Historical Context
+##### Historical Context
 [If cache memory available, compare to previous reviews]
 
 | Review Date | PR # | Nitpick Count | Common Themes |
@@ -240,23 +245,23 @@ Brief overview of the review findings and key patterns observed.
 | [today] | [#] | [count] | [themes] |
 | [previous] | [#] | [count] | [themes] |
 
-## Positive Highlights
+#### Positive Highlights
 
 Things done well in this PR:
 - ✅ [Specific good practice observed]
 - ✅ [Another good practice]
 
-## Recommendations
+#### Recommendations
 
-### For This PR
+##### For This PR
 1. [Specific actionable item]
 2. [Another actionable item]
 
-### For Future PRs
+##### For Future PRs
 1. [General guidance for team]
 2. [Pattern to watch for]
 
-## Learning Resources
+#### Learning Resources
 
 [If applicable, links to style guides, best practices, etc.]
 
@@ -385,3 +390,5 @@ A successful review:
 - **Respect time** - Author's time is valuable; make feedback count
 
 Now begin your review! 🔍
+
+{{#runtime-import shared/noop-reminder.md}}

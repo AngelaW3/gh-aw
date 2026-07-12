@@ -3,6 +3,7 @@
 package workflow
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,9 +65,7 @@ func TestAccessLogUploadConditional(t *testing.T) {
 			}
 			if tt.mcpServers != nil {
 				// Add mcp servers to tools map for the test
-				for name, config := range tt.mcpServers {
-					testTools[name] = config
-				}
+				maps.Copy(testTools, tt.mcpServers)
 			}
 
 			// Test generateExtractAccessLogs
@@ -119,7 +118,7 @@ post-steps:
   - name: First Post Step
     run: echo "first"
   - name: Second Post Step
-    uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+    uses: actions/upload-artifact@v4 # SHA will be pinned
     with:
       name: test-artifact
       path: test-file.txt
@@ -273,13 +272,13 @@ This workflow should generate a unified artifact upload step that includes the p
 	}
 
 	// Verify the upload step uses the correct action
-	if !strings.Contains(lockYAML, "uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f") {
-		t.Error("Expected 'actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f' action to be used")
+	if !strings.Contains(lockYAML, "uses: actions/upload-artifact@") { // SHA varies
+		t.Error("Expected 'actions/upload-artifact' action to be used")
 	}
 
 	// Verify the unified artifact name
-	if !strings.Contains(lockYAML, "name: agent-artifacts") {
-		t.Error("Expected artifact name to be 'agent-artifacts'")
+	if !strings.Contains(lockYAML, "name: agent\n") {
+		t.Error("Expected artifact name to be 'agent'")
 	}
 
 	// Verify the prompt path is included in the unified upload
@@ -316,4 +315,68 @@ This workflow should generate a unified artifact upload step that includes the p
 	}
 
 	t.Log("Unified artifact upload step verified successfully (includes prompt)")
+}
+
+func TestPatchIncludedInArtifactWhenThreatDetectionEnabled(t *testing.T) {
+	// When push-to-pull-request-branch is staged, usesPatchesAndCheckouts() returns false.
+	// But if threat detection is enabled, the detection job needs patches for security
+	// analysis, so aw-*.patch must still be included in the agent artifact.
+	tmpDir := testutil.TempDir(t, "patch-artifact-test")
+
+	testContent := `---
+on: workflow_dispatch
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+engine: claude
+strict: false
+safe-outputs:
+  push-to-pull-request-branch:
+    staged: true
+---
+
+# Test Patch Upload
+
+Push some changes.
+`
+
+	testFile := filepath.Join(tmpDir, "test-workflow.md")
+	if err := os.WriteFile(testFile, []byte(testContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+	if err := compiler.CompileWorkflow(testFile); err != nil {
+		t.Fatalf("Failed to compile workflow: %v", err)
+	}
+
+	lockFile := stringutil.MarkdownToLockFile(testFile)
+	lockContent, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	lockYAML := string(lockContent)
+
+	// Find the Upload agent artifacts step and verify aw-*.patch is in its paths
+	uploadIdx := strings.Index(lockYAML, "- name: Upload agent artifacts")
+	if uploadIdx == -1 {
+		t.Fatal("Upload agent artifacts step not found")
+	}
+
+	// Extract the section up to the next step
+	afterUpload := lockYAML[uploadIdx:]
+	nextStep := strings.Index(afterUpload[30:], "- name:")
+	if nextStep == -1 {
+		nextStep = len(afterUpload) - 30
+	}
+	uploadSection := afterUpload[:30+nextStep]
+
+	if !strings.Contains(uploadSection, "/tmp/gh-aw/aw-*.patch") {
+		t.Error("Expected '/tmp/gh-aw/aw-*.patch' in unified artifact upload when threat detection is enabled with staged push-to-pull-request-branch")
+	}
+	if !strings.Contains(uploadSection, "/tmp/gh-aw/aw-*.bundle") {
+		t.Error("Expected '/tmp/gh-aw/aw-*.bundle' in unified artifact upload when threat detection is enabled with staged push-to-pull-request-branch")
+	}
 }

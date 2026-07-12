@@ -36,7 +36,10 @@ on:
     types: [completed]
 tools:
   github: false
-sandbox: false
+features:
+  dangerously-disable-sandbox-agent: "controlled environment with no internet access"
+sandbox:
+  agent: false
 ---
 
 # Workflow Run Without Branches
@@ -45,7 +48,7 @@ Test workflow content.`,
 			strictMode:    false,
 			expectError:   false,
 			expectWarning: true,
-			warningCount:  2, // 1 for workflow_run without branches + 1 for sandbox: false
+			warningCount:  2, // 1 for workflow_run without branches + 1 for sandbox.agent: false
 		},
 		{
 			name: "workflow_run without branches - strict mode - should error",
@@ -80,7 +83,10 @@ on:
       - develop
 tools:
   github: false
-sandbox: false
+features:
+  dangerously-disable-sandbox-agent: "controlled environment with no internet access"
+sandbox:
+  agent: false
 ---
 
 # Workflow Run With Branches
@@ -89,7 +95,7 @@ Test workflow content.`,
 			strictMode:    false,
 			expectError:   false,
 			expectWarning: false,
-			warningCount:  1, // 1 for sandbox: false
+			warningCount:  1, // 1 for sandbox.agent: false
 		},
 		{
 			name: "workflow_run with branches - strict mode - should pass",
@@ -114,6 +120,119 @@ Test workflow content.`,
 			warningCount:  0,
 		},
 		{
+			name: "workflow_run with sibling bots - strict mode - should pass",
+			frontmatter: `---
+on:
+  bots:
+    - dependabot
+  workflow_run:
+    workflows:
+      - build
+    types:
+      - completed
+    branches:
+      - main
+tools:
+  github:
+    toolsets: [repos]
+---
+
+# Workflow Run With Bots
+Test workflow content.`,
+			filename:      "workflow-run-with-bots-strict.md",
+			strictMode:    true,
+			expectError:   false,
+			expectWarning: false,
+			warningCount:  0,
+		},
+		{
+			name: "workflow_run with sibling roles all - strict mode - should pass",
+			frontmatter: `---
+on:
+  roles: all
+  workflow_run:
+    workflows:
+      - build
+    types:
+      - completed
+    branches:
+      - main
+tools:
+  github:
+    toolsets: [repos]
+---
+
+# Workflow Run With Roles
+Test workflow content.`,
+			filename:      "workflow-run-with-roles-strict.md",
+			strictMode:    true,
+			expectError:   false,
+			expectWarning: false,
+			warningCount:  0,
+		},
+		{
+			name: "workflow_run without workflows - should error",
+			frontmatter: `---
+strict: false
+on:
+  workflow_run:
+    types: [completed]
+tools:
+  github: false
+---
+
+# Workflow Run Without Workflows
+Test workflow content.`,
+			filename:      "workflow-run-no-workflows.md",
+			strictMode:    false,
+			expectError:   true,
+			expectWarning: false,
+			errorContains: "workflow_run trigger must include a non-empty workflows field",
+			warningCount:  0,
+		},
+		{
+			name: "workflow_run with empty workflows - strict mode - should error",
+			frontmatter: `---
+on:
+  workflow_run:
+    workflows: []
+    types: [completed]
+tools:
+  github:
+    toolsets: [repos]
+---
+
+# Workflow Run Empty Workflows
+Test workflow content.`,
+			filename:      "workflow-run-empty-workflows.md",
+			strictMode:    true,
+			expectError:   true,
+			expectWarning: false,
+			errorContains: "workflow_run trigger must include a non-empty workflows field",
+			warningCount:  0,
+		},
+		{
+			name: "workflow_run with whitespace workflows - non-strict mode - should error",
+			frontmatter: `---
+strict: false
+on:
+  workflow_run:
+    workflows: [" ", ""]
+    types: [completed]
+tools:
+  github: false
+---
+
+# Workflow Run Whitespace Workflows
+Test workflow content.`,
+			filename:      "workflow-run-whitespace-workflows.md",
+			strictMode:    false,
+			expectError:   true,
+			expectWarning: false,
+			errorContains: "workflow_run trigger must include a non-empty workflows field",
+			warningCount:  0,
+		},
+		{
 			name: "no workflow_run - should pass",
 			frontmatter: `---
 strict: false
@@ -122,7 +241,10 @@ on:
     branches: [main]
 tools:
   github: false
-sandbox: false
+features:
+  dangerously-disable-sandbox-agent: "controlled environment with no internet access"
+sandbox:
+  agent: false
 ---
 
 # Push Workflow
@@ -131,7 +253,7 @@ Test workflow content.`,
 			strictMode:    false,
 			expectError:   false,
 			expectWarning: false,
-			warningCount:  1, // 1 for sandbox: false
+			warningCount:  1, // 1 for sandbox.agent: false
 		},
 		{
 			name: "mixed triggers with workflow_run without branches - should warn/error",
@@ -145,7 +267,10 @@ on:
     types: [completed]
 tools:
   github: false
-sandbox: false
+features:
+  dangerously-disable-sandbox-agent: "controlled environment with no internet access"
+sandbox:
+  agent: false
 ---
 
 # Mixed Triggers
@@ -154,7 +279,7 @@ Test workflow content.`,
 			strictMode:    false,
 			expectError:   false,
 			expectWarning: true,
-			warningCount:  2, // 1 for workflow_run without branches + 1 for sandbox: false
+			warningCount:  2, // 1 for workflow_run without branches + 1 for sandbox.agent: false
 		},
 		{
 			name: "workflow_run with empty branches array - should warn/error",
@@ -167,7 +292,10 @@ on:
     branches: []
 tools:
   github: false
-sandbox: false
+features:
+  dangerously-disable-sandbox-agent: "controlled environment with no internet access"
+sandbox:
+  agent: false
 ---
 
 # Workflow Run With Empty Branches
@@ -176,7 +304,7 @@ Test workflow content.`,
 			strictMode:    false,
 			expectError:   false,
 			expectWarning: false,
-			warningCount:  1, // 1 for sandbox: false
+			warningCount:  1, // 1 for sandbox.agent: false
 		},
 	}
 
@@ -236,14 +364,17 @@ strict: false
 on: push
 tools:
   github: false
-sandbox: false
+features:
+  dangerously-disable-sandbox-agent: "controlled environment with no internet access"
+sandbox:
+  agent: false
 ---
 
 # No On Field
 Test workflow content.`,
 			filename:     "no-on-field.md",
 			expectError:  false,
-			warningCount: 1, // 1 for sandbox: false
+			warningCount: 1, // 1 for sandbox.agent: false
 		},
 		{
 			name: "multiple workflow_run configs - first without branches - should warn",
@@ -255,14 +386,17 @@ on:
     types: [completed]
 tools:
   github: false
-sandbox: false
+features:
+  dangerously-disable-sandbox-agent: "controlled environment with no internet access"
+sandbox:
+  agent: false
 ---
 
 # Multiple Workflows
 Test workflow content.`,
 			filename:     "multiple-workflows.md",
 			expectError:  false,
-			warningCount: 2, // 1 for workflow_run without branches + 1 for sandbox: false
+			warningCount: 2, // 1 for workflow_run without branches + 1 for sandbox.agent: false
 		},
 	}
 

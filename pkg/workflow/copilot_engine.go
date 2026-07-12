@@ -7,7 +7,6 @@
 //   - copilot_engine_tools.go: Tool permissions, arguments, and error patterns
 //   - copilot_logs.go: Log parsing, metrics extraction, and log management
 //   - copilot_mcp.go: MCP server configuration rendering
-//   - copilot_srt.go: Sandbox Runtime (SRT) integration
 //   - copilot_participant_steps.go: Copilot CLI participant steps
 //
 // This modular organization improves maintainability and makes it easier
@@ -35,32 +34,58 @@ func NewCopilotEngine() *CopilotEngine {
 	copilotLog.Print("Creating new Copilot engine instance")
 	return &CopilotEngine{
 		BaseEngine: BaseEngine{
-			id:                     "copilot",
-			displayName:            "GitHub Copilot CLI",
-			description:            "Uses GitHub Copilot CLI with MCP server support",
-			experimental:           false,
-			supportsToolsAllowlist: true,
-			supportsHTTPTransport:  true,  // Copilot CLI supports HTTP transport via MCP
-			supportsMaxTurns:       false, // Copilot CLI does not support max-turns feature yet
-			supportsWebFetch:       true,  // Copilot CLI has built-in web-fetch support
-			supportsWebSearch:      false, // Copilot CLI does not have built-in web-search support
-			supportsFirewall:       true,  // Copilot supports network firewalling via AWF
-			supportsPlugins:        true,  // Copilot supports plugin installation
+			id:           "copilot",
+			displayName:  "GitHub Copilot CLI",
+			description:  "Uses GitHub Copilot CLI with MCP server support",
+			experimental: false,
+			capabilities: EngineCapabilities{
+				ToolsAllowlist:   true,
+				MaxTurns:         true,  // AWF max-turns is supported for Copilot runs
+				MaxContinuations: true,  // Copilot CLI supports --autopilot with --max-autopilot-continues
+				WebSearch:        false, // Copilot CLI does not have built-in web-search support
+				BareMode:         true,  // Copilot CLI supports --no-custom-instructions
+			},
+			dedicatedLLMGatewayPort: constants.CopilotLLMGatewayPort,
 		},
 	}
 }
 
-// GetDefaultDetectionModel returns the default model for threat detection
-// Uses gpt-5.1-codex-mini as a cost-effective model for detection tasks (replacement for deprecated gpt-5-mini)
-func (e *CopilotEngine) GetDefaultDetectionModel() string {
-	return string(constants.DefaultCopilotDetectionModel)
+// GetAPMTarget returns "copilot" so that apm-action packs Copilot-specific primitives.
+func (e *CopilotEngine) GetAPMTarget() string {
+	return "copilot"
 }
 
-// GetRequiredSecretNames returns the list of secrets required by the Copilot engine
-// This includes COPILOT_GITHUB_TOKEN and optionally MCP_GATEWAY_API_KEY
+// GetModelEnvVarName returns the native environment variable name that the Copilot CLI uses
+// for model selection. Setting COPILOT_MODEL is equivalent to passing --model to the CLI.
+func (e *CopilotEngine) GetModelEnvVarName() string {
+	return constants.CopilotCLIModelEnvVar
+}
+
+// ResolveLLMProvider returns the effective provider for Copilot inference.
+// Default is github, overridable via engine.model-provider.
+func (e *CopilotEngine) ResolveLLMProvider(workflowData *WorkflowData) string {
+	return resolveEngineLLMProvider(workflowData, LLMProviderGitHub)
+}
+
+// GetRequiredSecretNames returns the list of secrets required by the Copilot engine.
+// This includes COPILOT_GITHUB_TOKEN and optionally MCP_GATEWAY_API_KEY.
+// It also includes COPILOT_PROVIDER_* env var keys that may carry secrets when BYOK mode
+// is configured — allowing them to pass through strict-mode validation and the secret filter.
 func (e *CopilotEngine) GetRequiredSecretNames(workflowData *WorkflowData) []string {
 	copilotLog.Print("Collecting required secrets for Copilot engine")
-	secrets := []string{"COPILOT_GITHUB_TOKEN"}
+	provider := e.ResolveLLMProvider(workflowData)
+	secrets := append([]string{}, llmProviderSecretNames(provider)...)
+	secrets = append(secrets,
+		// BYOK provider variables that may carry secrets in engine.env.
+		// Listed unconditionally: checking for their presence in the current workflow's
+		// EngineConfig.Env would add complexity without security benefit, since these
+		// keys only carry secrets when the workflow author explicitly sets them.
+		// Listing them here allows strict-mode validation to recognise them as engine
+		// credentials and lets FilterEnvForSecrets pass their values through to the step.
+		constants.CopilotProviderBaseURL,
+		constants.CopilotProviderAPIKey,
+		constants.CopilotProviderBearerToken,
+	)
 
 	// Add MCP gateway API key if MCP servers are present (gateway is always started with MCP servers)
 	if HasMCPServers(workflowData) {
@@ -83,14 +108,14 @@ func (e *CopilotEngine) GetRequiredSecretNames(workflowData *WorkflowData) []str
 		copilotLog.Printf("Added %d HTTP MCP header secrets", len(headerSecrets))
 	}
 
-	// Add safe-inputs secret names
-	if IsSafeInputsEnabled(workflowData.SafeInputs, workflowData) {
-		safeInputsSecrets := collectSafeInputsSecrets(workflowData.SafeInputs)
-		for varName := range safeInputsSecrets {
+	// Add mcp-scripts secret names
+	if IsMCPScriptsEnabled(workflowData.MCPScripts) {
+		mcpScriptsSecrets := collectMCPScriptsSecrets(workflowData.MCPScripts)
+		for varName := range mcpScriptsSecrets {
 			secrets = append(secrets, varName)
 		}
-		if len(safeInputsSecrets) > 0 {
-			copilotLog.Printf("Added %d safe-inputs secrets", len(safeInputsSecrets))
+		if len(mcpScriptsSecrets) > 0 {
+			copilotLog.Printf("Added %d mcp-scripts secrets", len(mcpScriptsSecrets))
 		}
 	}
 
@@ -105,15 +130,27 @@ func (e *CopilotEngine) GetDeclaredOutputFiles() []string {
 	return []string{logsFolder}
 }
 
-// extractAddDirPaths extracts all directory paths from copilot args that follow --add-dir flags
-func extractAddDirPaths(args []string) []string {
-	var dirs []string
-	for i := 0; i < len(args)-1; i++ {
-		if args[i] == "--add-dir" {
-			dirs = append(dirs, args[i+1])
-		}
-	}
-	return dirs
+// GetAgentManifestFiles returns instruction files that should be treated as
+// security-sensitive manifests to protect against injection attacks in fork PRs.
+// AGENTS.md is the cross-engine convention read by Copilot; CLAUDE.md and GEMINI.md
+// are also protected so that multi-engine repositories cannot be poisoned via
+// whichever instruction file a given fork PR happens to target.
+func (e *CopilotEngine) GetAgentManifestFiles() []string {
+	return []string{"AGENTS.md", "CLAUDE.md", "GEMINI.md"}
+}
+
+// GetAgentManifestPathPrefixes returns Copilot-specific config directory prefixes
+// that must be protected from fork PR injection.
+// The .github/ directory contains copilot-instructions.md, path-specific instruction
+// files, and copilot-setup-steps.yml — any of which can alter agent behaviour.
+func (e *CopilotEngine) GetAgentManifestPathPrefixes() []string {
+	return []string{constants.GithubDir}
+}
+
+// GetHarnessScriptName returns the filename of the JavaScript harness script that wraps
+// the Copilot CLI with retry logic for transient CAPIError 400 errors.
+func (e *CopilotEngine) GetHarnessScriptName() string {
+	return "copilot_harness.cjs"
 }
 
 // GetExecutionSteps is implemented in copilot_engine_execution.go
@@ -132,11 +169,28 @@ func extractAddDirPaths(args []string) []string {
 
 // GetLogFileForParsing is implemented in copilot_logs.go
 
-// GetFirewallLogsCollectionStep is implemented in copilot_logs.go
+// GetFirewallLogsCollectionStep returns steps for collecting firewall logs and copying session state files
+func (e *CopilotEngine) GetFirewallLogsCollectionStep(workflowData *WorkflowData) []GitHubActionStep {
+	var steps []GitHubActionStep
 
-// GetSquidLogsSteps is implemented in copilot_logs.go
+	// Add step to copy Copilot session state files to logs folder
+	// This ensures session files are in /tmp/gh-aw/ where secret redaction can scan them
+	sessionCopyStep := generateCopilotSessionFileCopyStep()
+	steps = append(steps, sessionCopyStep)
 
-// GetCleanupStep is implemented in copilot_logs.go
+	return steps
+}
+
+// GetSquidLogsSteps returns the steps for uploading and parsing Squid logs (after secret redaction)
+func (e *CopilotEngine) GetSquidLogsSteps(workflowData *WorkflowData) []GitHubActionStep {
+	return defaultGetSquidLogsSteps(workflowData, copilotLog)
+}
+
+// GetCleanupStep returns the post-execution cleanup step (currently empty)
+func (e *CopilotEngine) GetCleanupStep(workflowData *WorkflowData) GitHubActionStep {
+	// Return empty step - cleanup steps have been removed
+	return GitHubActionStep([]string{})
+}
 
 // computeCopilotToolArguments is implemented in copilot_engine_tools.go
 

@@ -213,7 +213,7 @@ This is a test workflow to verify the --no-emit flag functionality.`
 }
 
 func TestRemoveWorkflows(t *testing.T) {
-	err := RemoveWorkflows("test-pattern", false)
+	err := RemoveWorkflows("test-pattern", false, "")
 
 	// Should not error since it's a stub implementation
 	if err != nil {
@@ -230,122 +230,15 @@ func TestStatusWorkflows(t *testing.T) {
 	}
 }
 
-func TestEnableWorkflows(t *testing.T) {
-	err := EnableWorkflows("test-pattern")
-
-	// Should now return an error since no workflows can be found to enable
-	if err == nil {
-		t.Errorf("EnableWorkflows should return error when no workflows found to enable, got nil")
-	}
-
-	// The error should indicate workflows couldn't be found
-	if !strings.Contains(err.Error(), "workflow") {
-		t.Errorf("EnableWorkflows error should mention workflows, got: %v", err)
-	}
-}
-
-func TestEnableWorkflowsFailureScenarios(t *testing.T) {
-	tests := []struct {
-		name          string
-		pattern       string
-		expectError   bool
-		errorContains string
-		description   string
-	}{
-		{
-			name:          "empty pattern",
-			pattern:       "",
-			expectError:   true,
-			errorContains: "workflow",
-			description:   "Should error when no workflows found to enable",
-		},
-		{
-			name:          "nonexistent pattern",
-			pattern:       "nonexistent-workflow-pattern",
-			expectError:   true,
-			errorContains: "workflow",
-			description:   "Should error when pattern matches no workflows",
-		},
-		{
-			name:          "wildcard pattern",
-			pattern:       "xyz-*",
-			expectError:   true,
-			errorContains: "workflow",
-			description:   "Should error when wildcard pattern matches nothing",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := EnableWorkflows(tt.pattern)
-
-			if tt.expectError {
-				if err == nil {
-					t.Errorf("%s: expected error but got nil", tt.description)
-				} else if !strings.Contains(err.Error(), tt.errorContains) {
-					t.Errorf("%s: expected error containing '%s', got: %v", tt.description, tt.errorContains, err)
-				}
-			} else {
-				if err != nil {
-					t.Errorf("%s: unexpected error: %v", tt.description, err)
-				}
-			}
-		})
-	}
-}
-
-func TestDisableWorkflows(t *testing.T) {
-	err := DisableWorkflows("test-pattern")
-
-	// Disable should now also return an error when no workflows found
-	if err == nil {
-		t.Errorf("DisableWorkflows should return error when no workflows found to disable, got nil")
-	}
-
-	// The error should indicate workflows couldn't be found
-	if !strings.Contains(err.Error(), "workflow") {
-		t.Errorf("DisableWorkflows error should mention workflows, got: %v", err)
-	}
-}
-
-func TestDisableWorkflowsFailureScenarios(t *testing.T) {
-	// Test that disable now also errors on failure scenarios
-	tests := []struct {
-		name        string
-		pattern     string
-		description string
-	}{
-		{
-			name:        "empty pattern",
-			pattern:     "",
-			description: "Should error when no workflows found to disable",
-		},
-		{
-			name:        "nonexistent pattern",
-			pattern:     "nonexistent-workflow-pattern",
-			description: "Should error when pattern matches no workflows",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := DisableWorkflows(tt.pattern)
-			if err == nil {
-				t.Errorf("%s: DisableWorkflows should now error, got nil", tt.description)
-			}
-		})
-	}
-}
-
 func TestRunWorkflowOnGitHub(t *testing.T) {
 	// Test with empty workflow name
-	err := RunWorkflowOnGitHub(context.Background(), "", false, "", "", "", false, false, false, false, []string{}, false, false)
+	err := RunWorkflowOnGitHub(context.Background(), "", RunOptions{})
 	if err == nil {
 		t.Error("RunWorkflowOnGitHub should return error for empty workflow name")
 	}
 
 	// Test with nonexistent workflow (this will fail but gracefully)
-	err = RunWorkflowOnGitHub(context.Background(), "nonexistent-workflow", false, "", "", "", false, false, false, false, []string{}, false, false)
+	err = RunWorkflowOnGitHub(context.Background(), "nonexistent-workflow", RunOptions{})
 	if err == nil {
 		t.Error("RunWorkflowOnGitHub should return error for non-existent workflow")
 	}
@@ -353,25 +246,25 @@ func TestRunWorkflowOnGitHub(t *testing.T) {
 
 func TestRunWorkflowsOnGitHub(t *testing.T) {
 	// Test with empty workflow list
-	err := RunWorkflowsOnGitHub(context.Background(), []string{}, 0, false, "", "", "", false, false, false, []string{}, false, false)
+	err := RunWorkflowsOnGitHub(context.Background(), []string{}, RunOptions{})
 	if err == nil {
 		t.Error("RunWorkflowsOnGitHub should return error for empty workflow list")
 	}
 
 	// Test with workflow list containing empty name
-	err = RunWorkflowsOnGitHub(context.Background(), []string{"valid-workflow", ""}, 0, false, "", "", "", false, false, false, []string{}, false, false)
+	err = RunWorkflowsOnGitHub(context.Background(), []string{"valid-workflow", ""}, RunOptions{})
 	if err == nil {
 		t.Error("RunWorkflowsOnGitHub should return error for workflow list containing empty name")
 	}
 
 	// Test with nonexistent workflows (this will fail but gracefully)
-	err = RunWorkflowsOnGitHub(context.Background(), []string{"nonexistent-workflow1", "nonexistent-workflow2"}, 0, false, "", "", "", false, false, false, []string{}, false, false)
+	err = RunWorkflowsOnGitHub(context.Background(), []string{"nonexistent-workflow1", "nonexistent-workflow2"}, RunOptions{})
 	if err == nil {
 		t.Error("RunWorkflowsOnGitHub should return error for non-existent workflows")
 	}
 
 	// Test with negative repeat seconds (should work as 0)
-	err = RunWorkflowsOnGitHub(context.Background(), []string{"nonexistent-workflow"}, -1, false, "", "", "", false, false, false, []string{}, false, false)
+	err = RunWorkflowsOnGitHub(context.Background(), []string{"nonexistent-workflow"}, RunOptions{RepeatCount: -1})
 	if err == nil {
 		t.Error("RunWorkflowsOnGitHub should return error for non-existent workflow regardless of repeat value")
 	}
@@ -417,6 +310,21 @@ func TestNormalizeWorkflowID(t *testing.T) {
 			name:     "workflow without path but with .md",
 			input:    "test-workflow.md",
 			expected: "test-workflow",
+		},
+		{
+			name:     "workflow ID with .lock.yml extension",
+			input:    "my-workflow.lock.yml",
+			expected: "my-workflow",
+		},
+		{
+			name:     "full path with .lock.yml extension",
+			input:    ".github/workflows/my-workflow.lock.yml",
+			expected: "my-workflow",
+		},
+		{
+			name:     "absolute path with .lock.yml extension",
+			input:    "/home/user/project/.github/workflows/my-workflow.lock.yml",
+			expected: "my-workflow",
 		},
 	}
 
@@ -477,15 +385,13 @@ Test workflow for command existence.`
 			_, err := CompileWorkflows(context.Background(), config)
 			return err
 		}, false, "CompileWorkflows"},
-		{func() error { return RemoveWorkflows("nonexistent", false) }, false, "RemoveWorkflows"},                    // Should handle missing directory gracefully
+		{func() error { return RemoveWorkflows("nonexistent", false, "") }, false, "RemoveWorkflows"},                // Should handle missing directory gracefully
 		{func() error { return StatusWorkflows("nonexistent", false, false, "", "", "") }, false, "StatusWorkflows"}, // Should handle missing directory gracefully
-		{func() error { return EnableWorkflows("nonexistent") }, true, "EnableWorkflows"},                            // Should now error when no workflows found to enable
-		{func() error { return DisableWorkflows("nonexistent") }, true, "DisableWorkflows"},                          // Should now also error when no workflows found to disable
 		{func() error {
-			return RunWorkflowOnGitHub(context.Background(), "", false, "", "", "", false, false, false, false, []string{}, false, false)
+			return RunWorkflowOnGitHub(context.Background(), "", RunOptions{})
 		}, true, "RunWorkflowOnGitHub"}, // Should error with empty workflow name
 		{func() error {
-			return RunWorkflowsOnGitHub(context.Background(), []string{}, 0, false, "", "", "", false, false, false, []string{}, false, false)
+			return RunWorkflowsOnGitHub(context.Background(), []string{}, RunOptions{})
 		}, true, "RunWorkflowsOnGitHub"}, // Should error with empty workflow list
 	}
 
@@ -499,77 +405,7 @@ Test workflow for command existence.`
 	}
 }
 
-// TestInstallPackage tests the InstallPackage function
-func TestInstallPackage(t *testing.T) {
-
-	// Create a temporary directory for testing
-	tempDir, err := os.MkdirTemp("", "gh-aw-test-*")
-	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
-
-	// Mock the getPackagesDir function by temporarily changing directory
-	originalDir, _ := os.Getwd()
-	defer os.Chdir(originalDir)
-
-	tests := []struct {
-		name        string
-		repoSpec    string
-		verbose     bool
-		expectError bool
-		errorMsg    string
-	}{
-		{
-			name:        "invalid repo spec",
-			repoSpec:    "invalid",
-			verbose:     false,
-			expectError: true,
-			errorMsg:    "invalid repository specification",
-		},
-		{
-			name:        "empty repo spec",
-			repoSpec:    "",
-			verbose:     false,
-			expectError: true,
-			errorMsg:    "invalid repository specification",
-		},
-		{
-			name:        "valid repo spec but download will fail",
-			repoSpec:    "nonexistent/repo",
-			verbose:     true,
-			expectError: true,
-			errorMsg:    "failed to download workflows",
-		},
-		{
-			name:        "valid repo spec with version but download will fail",
-			repoSpec:    "nonexistent/repo@v1.0.0",
-			verbose:     false,
-			expectError: true,
-			errorMsg:    "failed to download workflows",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := InstallPackage(tt.repoSpec, tt.verbose)
-
-			if tt.expectError && err == nil {
-				t.Errorf("Expected error for test '%s', got nil", tt.name)
-			} else if !tt.expectError && err != nil {
-				t.Errorf("Unexpected error for test '%s': %v", tt.name, err)
-			}
-
-			if tt.expectError && err != nil {
-				if !strings.Contains(err.Error(), tt.errorMsg) {
-					t.Errorf("Expected error containing '%s', got: %v", tt.errorMsg, err)
-				}
-			}
-		})
-	}
-}
-
-func TestNewWorkflow(t *testing.T) {
+func TestCreateWorkflowMarkdownFile(t *testing.T) {
 	// Create a temporary directory for testing
 	tempDir, err := os.MkdirTemp("", "test-new-workflow-*")
 	if err != nil {
@@ -647,7 +483,7 @@ func TestNewWorkflow(t *testing.T) {
 			}
 
 			// Run the function
-			err := NewWorkflow(test.workflowName, false, test.force)
+			err := CreateWorkflowMarkdownFile(test.workflowName, false, test.force, "")
 
 			// Check error expectation
 			if test.expectedError && err == nil {
@@ -1134,13 +970,13 @@ func TestCalculateTimeRemaining(t *testing.T) {
 
 func TestRunWorkflowOnGitHubWithEnable(t *testing.T) {
 	// Test with enable flag enabled (should not error for basic validation)
-	err := RunWorkflowOnGitHub(context.Background(), "nonexistent-workflow", true, "", "", "", false, false, false, false, []string{}, false, false)
+	err := RunWorkflowOnGitHub(context.Background(), "nonexistent-workflow", RunOptions{Enable: true})
 	if err == nil {
 		t.Error("RunWorkflowOnGitHub should return error for non-existent workflow even with enable flag")
 	}
 
 	// Test with empty workflow name and enable flag
-	err = RunWorkflowOnGitHub(context.Background(), "", true, "", "", "", false, false, false, false, []string{}, false, false)
+	err = RunWorkflowOnGitHub(context.Background(), "", RunOptions{Enable: true})
 	if err == nil {
 		t.Error("RunWorkflowOnGitHub should return error for empty workflow name regardless of enable flag")
 	}

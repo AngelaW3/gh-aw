@@ -20,18 +20,17 @@
 // Configuration Array Parsing:
 //   - ParseStringArrayFromConfig() - Generic string array extraction
 //   - parseLabelsFromConfig() - Extract labels array
-//   - parseParticipantsFromConfig() - Extract participants array
-//   - parseAllowedLabelsFromConfig() - Extract allowed labels array
 //
 // Configuration String Parsing:
 //   - extractStringFromMap() - Generic string extraction
-//   - parseTitlePrefixFromConfig() - Extract title prefix
-//   - parseTargetRepoFromConfig() - Extract target repository
 //   - parseTargetRepoWithValidation() - Extract and validate target repo
 //
 // Configuration Integer Parsing:
 //   - parseExpiresFromConfig() - Extract expiration time
 //   - parseRelativeTimeSpec() - Parse relative time specifications
+//
+// Parser Scaffold:
+//   - parseConfigScaffold() - Generic safe-output config parser scaffold
 
 package workflow
 
@@ -39,6 +38,7 @@ import (
 	"fmt"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/typeutil"
 	"github.com/goccy/go-yaml"
 )
 
@@ -47,27 +47,18 @@ var configHelpersLog = logger.New("workflow:config_helpers")
 // ParseStringArrayFromConfig is a generic helper that extracts and validates a string array from a map
 // Returns a slice of strings, or nil if not present or invalid
 // If log is provided, it will log the extracted values for debugging
-func ParseStringArrayFromConfig(m map[string]any, key string, log *logger.Logger) []string {
+func ParseStringArrayFromConfig(m map[string]any, key string, debugLog *logger.Logger) []string {
 	if value, exists := m[key]; exists {
-		if log != nil {
-			log.Printf("Parsing %s from config", key)
+		if debugLog != nil {
+			debugLog.Printf("Parsing %s from config", key)
 		}
-		if arrayValue, ok := value.([]any); ok {
-			var strings []string
-			for _, item := range arrayValue {
-				if strVal, ok := item.(string); ok {
-					strings = append(strings, strVal)
-				}
-			}
+		if strings := parseStringSliceAny(value, debugLog); strings != nil {
 			// Return the slice even if empty (to distinguish from not provided)
-			if strings == nil {
-				if log != nil {
-					log.Printf("No valid %s strings found, returning empty array", key)
-				}
-				return []string{}
+			if len(strings) == 0 && debugLog != nil {
+				debugLog.Printf("No valid %s strings found, returning empty array", key)
 			}
-			if log != nil {
-				log.Printf("Parsed %d %s from config", len(strings), key)
+			if debugLog != nil {
+				debugLog.Printf("Parsed %d %s from config", len(strings), key)
 			}
 			return strings
 		}
@@ -75,20 +66,54 @@ func ParseStringArrayFromConfig(m map[string]any, key string, log *logger.Logger
 	return nil
 }
 
-// parseLabelsFromConfig extracts and validates labels from a config map
-// Returns a slice of label strings, or nil if labels is not present or invalid
-func parseLabelsFromConfig(configMap map[string]any) []string {
-	return ParseStringArrayFromConfig(configMap, "labels", configHelpersLog)
+// ParseStringArrayOrExprFromConfig is like ParseStringArrayFromConfig but also accepts a
+// GitHub Actions expression string as a valid value.  When the raw value is an expression
+// (starts with "${{" and ends with "}}") it is returned as []string{exprString} so that
+// the handler config builder can later detect and re-emit it as a JSON string rather than
+// a JSON array.
+//
+// Non-expression bare strings are treated as invalid and nil is returned.
+func ParseStringArrayOrExprFromConfig(m map[string]any, key string, debugLog *logger.Logger) []string {
+	if value, exists := m[key]; exists {
+		if debugLog != nil {
+			debugLog.Printf("Parsing %s from config", key)
+		}
+		// Accept a GitHub Actions expression string: wrap it in a single-element slice.
+		if s, ok := value.(string); ok {
+			if isExpression(s) {
+				if debugLog != nil {
+					debugLog.Printf("Field %s is a GitHub Actions expression, wrapping in single-element array", key)
+				}
+				return []string{s}
+			}
+			// Non-expression string is invalid for an array field.
+			if debugLog != nil {
+				debugLog.Printf("Field %q must be an array or a GitHub Actions expression, ignoring non-expression string: %q", key, s)
+			}
+			return nil
+		}
+		// Handle arrays (existing logic).
+		if strings := parseStringSliceAny(value, debugLog); strings != nil {
+			if len(strings) == 0 && debugLog != nil {
+				debugLog.Printf("No valid %s strings found, returning empty array", key)
+			}
+			if debugLog != nil {
+				debugLog.Printf("Parsed %d %s from config", len(strings), key)
+			}
+			return strings
+		}
+	}
+	return nil
 }
 
 // extractStringFromMap is a generic helper that extracts and validates a string value from a map
 // Returns the string value, or empty string if not present or invalid
 // If log is provided, it will log the extracted value for debugging
-func extractStringFromMap(m map[string]any, key string, log *logger.Logger) string {
+func extractStringFromMap(m map[string]any, key string, debugLog *logger.Logger) string {
 	if value, exists := m[key]; exists {
 		if valueStr, ok := value.(string); ok {
-			if log != nil {
-				log.Printf("Parsed %s from config: %s", key, valueStr)
+			if debugLog != nil {
+				debugLog.Printf("Parsed %s from config: %s", key, valueStr)
 			}
 			return valueStr
 		}
@@ -96,26 +121,12 @@ func extractStringFromMap(m map[string]any, key string, log *logger.Logger) stri
 	return ""
 }
 
-// parseTitlePrefixFromConfig extracts and validates title-prefix from a config map
-// Returns the title prefix string, or empty string if not present or invalid
-func parseTitlePrefixFromConfig(configMap map[string]any) string {
-	return extractStringFromMap(configMap, "title-prefix", configHelpersLog)
-}
-
-// parseTargetRepoFromConfig extracts the target-repo value from a config map.
-// Returns the target repository slug as a string, or empty string if not present or invalid.
-// This function does not perform any special handling or validation for wildcard values ("*");
-// callers are responsible for validating the returned value as needed.
-func parseTargetRepoFromConfig(configMap map[string]any) string {
-	return extractStringFromMap(configMap, "target-repo", configHelpersLog)
-}
-
 // parseTargetRepoWithValidation extracts the target-repo value from a config map and validates it.
 // Returns the target repository slug as a string, or empty string if not present or invalid.
 // Returns an error (indicated by the second return value being true) if the value is "*" (wildcard),
 // which is not allowed for safe output target repositories.
 func parseTargetRepoWithValidation(configMap map[string]any) (string, bool) {
-	targetRepoSlug := parseTargetRepoFromConfig(configMap)
+	targetRepoSlug := extractStringFromMap(configMap, "target-repo", configHelpersLog)
 	// Validate that target-repo is not "*" - only definite strings are allowed
 	if targetRepoSlug == "*" {
 		configHelpersLog.Print("Invalid target-repo: wildcard '*' is not allowed")
@@ -124,100 +135,22 @@ func parseTargetRepoWithValidation(configMap map[string]any) (string, bool) {
 	return targetRepoSlug, false
 }
 
-// validateTargetRepoSlug validates that a target-repo slug is not a wildcard.
-// Returns true if the value is invalid (i.e., equals "*").
-// This helper is used when the target-repo has already been parsed into a struct field.
-func validateTargetRepoSlug(targetRepoSlug string, log *logger.Logger) bool {
-	if targetRepoSlug == "*" {
-		if log != nil {
-			log.Print("Invalid target-repo: wildcard '*' is not allowed")
-		}
-		return true // Return true to indicate validation error
-	}
-	return false
-}
-
-// parseParticipantsFromConfig extracts and validates participants (assignees/reviewers) from a config map.
-// Supports both string (single participant) and array (multiple participants) formats.
-// Returns a slice of participant usernames, or nil if not present or invalid.
-// The participantKey parameter specifies which key to look for (e.g., "assignees" or "reviewers").
-func parseParticipantsFromConfig(configMap map[string]any, participantKey string) []string {
-	if participants, exists := configMap[participantKey]; exists {
-		configHelpersLog.Printf("Parsing %s from config", participantKey)
-
-		// Handle single string format
-		if participantStr, ok := participants.(string); ok {
-			configHelpersLog.Printf("Parsed single %s: %s", participantKey, participantStr)
-			return []string{participantStr}
-		}
-
-		// Handle array format
-		if participantsArray, ok := participants.([]any); ok {
-			var participantStrings []string
-			for _, participant := range participantsArray {
-				if participantStr, ok := participant.(string); ok {
-					participantStrings = append(participantStrings, participantStr)
-				}
-			}
-			// Return the slice even if empty (to distinguish from not provided)
-			if participantStrings == nil {
-				configHelpersLog.Printf("No valid %s strings found, returning empty array", participantKey)
-				return []string{}
-			}
-			configHelpersLog.Printf("Parsed %d %s from config", len(participantStrings), participantKey)
-			return participantStrings
-		}
-	}
-	return nil
-}
-
-// parseAllowedLabelsFromConfig extracts and validates allowed-labels from a config map.
-// Returns a slice of label strings, or nil if not present or invalid.
-func parseAllowedLabelsFromConfig(configMap map[string]any) []string {
-	return ParseStringArrayFromConfig(configMap, "allowed-labels", configHelpersLog)
-}
-
 // NOTE: parseExpiresFromConfig and parseRelativeTimeSpec have been moved to time_delta.go
 // to consolidate all time parsing logic in a single location. These functions are used
 // for parsing expiration configurations in safe output jobs.
 
-// ParseIntFromConfig is a generic helper that extracts and validates an integer value from a map.
-// Supports int, int64, float64, and uint64 types.
-// Returns the integer value, or 0 if not present or invalid.
-// If log is provided, it will log the extracted value for debugging.
-// Note: For uint64 values, returns 0 if the value would overflow int.
-func ParseIntFromConfig(m map[string]any, key string, log *logger.Logger) int {
-	if value, exists := m[key]; exists {
-		if log != nil {
-			log.Printf("Parsing %s from config", key)
-		}
-		// Use parseIntValue for the actual type conversion
-		if result, ok := parseIntValue(value); ok {
-			if log != nil {
-				log.Printf("Parsed %s from config: %d", key, result)
-			}
-			return result
-		}
-	}
-	return 0
-}
-
 // ParseBoolFromConfig is a generic helper that extracts and validates a boolean value from a map.
 // Returns the boolean value, or false if not present or invalid.
 // If log is provided, it will log the extracted value for debugging.
-func ParseBoolFromConfig(m map[string]any, key string, log *logger.Logger) bool {
-	if value, exists := m[key]; exists {
-		if log != nil {
-			log.Printf("Parsing %s from config", key)
-		}
-		if boolValue, ok := value.(bool); ok {
-			if log != nil {
-				log.Printf("Parsed %s from config: %t", key, boolValue)
-			}
-			return boolValue
-		}
+func ParseBoolFromConfig(m map[string]any, key string, debugLog *logger.Logger) bool {
+	if debugLog != nil {
+		debugLog.Printf("Parsing %s from config", key)
 	}
-	return false
+	result := typeutil.ParseBool(m, key)
+	if debugLog != nil {
+		debugLog.Printf("Parsed %s from config: %t", key, result)
+	}
+	return result
 }
 
 // unmarshalConfig unmarshals a config value from a map into a typed struct using YAML.
@@ -227,7 +160,7 @@ func ParseBoolFromConfig(m map[string]any, key string, log *logger.Logger) bool 
 // Example usage:
 //
 //	var config CreateIssuesConfig
-//	if err := unmarshalConfig(outputMap, "create-issue", &config, log); err != nil {
+//	if err := unmarshalConfig(outputMap, "create-issue", &config, debugLog); err != nil {
 //	    return nil, err
 //	}
 //
@@ -236,7 +169,7 @@ func ParseBoolFromConfig(m map[string]any, key string, log *logger.Logger) bool 
 // 2. Marshals it to YAML bytes (preserving structure)
 // 3. Unmarshals the YAML into the typed struct (using struct tags for field mapping)
 // 4. Validates that all fields are properly typed
-func unmarshalConfig(m map[string]any, key string, target any, log *logger.Logger) error {
+func unmarshalConfig(m map[string]any, key string, target any, debugLog *logger.Logger) error {
 	configData, exists := m[key]
 	if !exists {
 		return fmt.Errorf("config key %q not found", key)
@@ -247,8 +180,8 @@ func unmarshalConfig(m map[string]any, key string, target any, log *logger.Logge
 		configData = map[string]any{}
 	}
 
-	if log != nil {
-		log.Printf("Unmarshaling config for key %q into typed struct", key)
+	if debugLog != nil {
+		debugLog.Printf("Unmarshaling config for key %q into typed struct", key)
 	}
 
 	// Marshal the config data back to YAML bytes
@@ -262,9 +195,54 @@ func unmarshalConfig(m map[string]any, key string, target any, log *logger.Logge
 		return fmt.Errorf("failed to unmarshal config for %q: %w", key, err)
 	}
 
-	if log != nil {
-		log.Printf("Successfully unmarshaled config for key %q", key)
+	if debugLog != nil {
+		debugLog.Printf("Successfully unmarshaled config for key %q", key)
 	}
 
 	return nil
+}
+
+// parseConfigScaffold is the generic parser scaffold for safe-output handler config parsers.
+// It implements the common four-step pattern shared across safe-output handlers:
+//  1. Key existence check – returns nil immediately if the key is absent in outputMap
+//  2. Entry log: "Parsing <key> configuration"
+//  3. Typed unmarshal via unmarshalConfig into a zero-value T
+//  4. On unmarshal error: delegate to the onError callback, which handles
+//     additional logging and returns the appropriate fallback (or nil to disable)
+//
+// The caller is responsible for any preprocessing (e.g. preprocessIntFieldAsString)
+// that must happen before YAML unmarshaling, and for any postprocessing (e.g. setting
+// default max values or computing derived fields) after a successful parse.
+//
+// Example – empty-config fallback:
+//
+//	config := parseConfigScaffold(outputMap, "add-labels", addLabelsLog,
+//	    func(err error) *AddLabelsConfig {
+//	        addLabelsLog.Printf("Failed to unmarshal config: %v", err)
+//	        addLabelsLog.Print("Using empty configuration (allows any labels)")
+//	        return &AddLabelsConfig{}
+//	    })
+//
+// Example – disable-on-error:
+//
+//	config := parseConfigScaffold(outputMap, "set-issue-type", setIssueTypeLog,
+//	    func(err error) *SetIssueTypeConfig {
+//	        setIssueTypeLog.Printf("Failed to unmarshal config, disabling handler: %v", err)
+//	        return nil
+//	    })
+func parseConfigScaffold[T any](
+	outputMap map[string]any,
+	key string,
+	debugLog *logger.Logger,
+	onError func(err error) *T,
+) *T {
+	if _, exists := outputMap[key]; !exists {
+		return nil
+	}
+	debugLog.Printf("Parsing %s configuration", key)
+	var config T
+	if err := unmarshalConfig(outputMap, key, &config, debugLog); err != nil {
+		return onError(err)
+	}
+	return &config
 }

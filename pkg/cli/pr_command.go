@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,9 +11,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/github/gh-aw/pkg/constants"
+
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/repoutil"
 	"github.com/github/gh-aw/pkg/workflow"
 	"github.com/spf13/cobra"
 )
@@ -40,15 +44,13 @@ func NewPRCommand() *cobra.Command {
 		Short: "Pull request utilities",
 		Long: `Pull request management utilities for transferring PRs between repositories.
 
-This command provides tools for transferring pull requests from one repository
-to another, including the code changes, title, and description. Useful for
+This command provides a tool for transferring pull requests from one repository
+to another, including the code changes, title, and body. Useful for
 migrating work from trial repositories to production repositories.
 
 Available subcommands:
-  • transfer - Transfer a PR from one repository to another
-
-Examples:
-  gh aw pr transfer https://github.com/trial/repo/pull/234
+  - transfer - Transfer a pull request to another repository`,
+		Example: `  gh aw pr transfer https://github.com/trial/repo/pull/234
   gh aw pr transfer https://github.com/source/repo/pull/123 --repo owner/target
   gh aw pr transfer https://github.com/gh-aw-trial/repo/pull/5 --repo owner/prod-repo`,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -74,15 +76,13 @@ and creates a new pull request in the target repository with the same title and 
 
 The target repository defaults to the current repository unless --repo is specified.
 
-Examples:
-  gh aw pr transfer https://github.com/trial/repo/pull/234
-  gh aw pr transfer https://github.com/PR-OWNER/PR-REPO/pull/234 --repo owner/target-repo
-
 The command will:
 1. Fetch the PR details (title, body, changes)
 2. Apply changes as a single squashed commit
 3. Create a new PR in the target repository
-4. Copy the original title and description`,
+4. Copy the original title and body`,
+		Example: `  gh aw pr transfer https://github.com/owner/repo/pull/234
+  gh aw pr transfer https://github.com/owner/repo/pull/234 --repo owner/target-repo`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			prURL := args[0]
@@ -97,14 +97,8 @@ The command will:
 	}
 
 	addRepoFlag(cmd)
-	cmd.Flags().BoolP("verbose", "v", false, "Verbose output")
 
 	return cmd
-}
-
-// parsePRURL extracts owner, repo, and PR number from a GitHub PR URL
-func parsePRURL(prURL string) (owner, repo string, prNumber int, err error) {
-	return parser.ParsePRURL(prURL)
 }
 
 // checkRepositoryAccess checks if the current user has write access to the target repository
@@ -158,7 +152,7 @@ func createForkIfNeeded(targetOwner, targetRepo string, verbose bool) (forkOwner
 	checkCmd := workflow.ExecGH("repo", "view", forkRepoSpec, "--json", "name")
 	if checkCmd.Run() == nil {
 		if verbose {
-			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Fork already exists: %s", forkRepoSpec)))
+			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Fork already exists: "+forkRepoSpec))
 		}
 		return currentUser, targetRepo, nil
 	}
@@ -170,7 +164,7 @@ func createForkIfNeeded(targetOwner, targetRepo string, verbose bool) (forkOwner
 	}
 
 	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("Successfully created fork: %s", forkRepoSpec)))
+		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Successfully created fork: "+forkRepoSpec))
 	}
 
 	return currentUser, targetRepo, nil
@@ -219,13 +213,13 @@ func createPatchFromPR(sourceOwner, sourceRepo string, prInfo *PRInfo, verbose b
 	patchFile := filepath.Join(tempDir, "pr.patch")
 
 	// Use gh pr diff command directly - this is the most reliable method
-	diffContent, err := workflow.RunGH("Fetching pull request diff...", "pr", "diff", fmt.Sprintf("%d", prInfo.Number), "--repo", fmt.Sprintf("%s/%s", sourceOwner, sourceRepo))
+	diffContent, err := workflow.RunGH("Fetching pull request diff...", "pr", "diff", strconv.Itoa(prInfo.Number), "--repo", fmt.Sprintf("%s/%s", sourceOwner, sourceRepo))
 	if err != nil {
 		return "", fmt.Errorf("failed to get PR diff: %w", err)
 	}
 
 	if len(diffContent) == 0 {
-		return "", fmt.Errorf("PR diff is empty")
+		return "", errors.New("PR diff is empty")
 	}
 
 	// Create proper mailbox format patch that git am expects
@@ -250,7 +244,7 @@ func createPatchFromPR(sourceOwner, sourceRepo string, prInfo *PRInfo, verbose b
 	// Add the actual diff content
 	patchBuilder.Write(diffContent)
 
-	if err := os.WriteFile(patchFile, []byte(patchBuilder.String()), 0644); err != nil {
+	if err := os.WriteFile(patchFile, []byte(patchBuilder.String()), constants.FilePermPublic); err != nil {
 		return "", fmt.Errorf("failed to write patch file: %w", err)
 	}
 
@@ -294,7 +288,7 @@ func applyPatchToRepo(patchFile string, prInfo *PRInfo, targetOwner, targetRepo 
 	// Create a new branch for the transfer based on the updated default branch
 	branchName := fmt.Sprintf("transfer-pr-%d-%d", prInfo.Number, time.Now().Unix())
 	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Creating branch: %s", branchName)))
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Creating branch: "+branchName))
 	}
 
 	cmd = exec.Command("git", "checkout", "-b", branchName)
@@ -312,7 +306,7 @@ func applyPatchToRepo(patchFile string, prInfo *PRInfo, targetOwner, targetRepo 
 			lines := strings.Split(string(patchContent), "\n")
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Patch file has %d lines", len(lines))))
 			if len(lines) > 0 {
-				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("First line: %s", lines[0])))
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessage("First line: "+lines[0]))
 			}
 		}
 	}
@@ -396,7 +390,7 @@ func applyPatchToRepo(patchFile string, prInfo *PRInfo, targetOwner, targetRepo 
 			commitMsg += "\n\n" + prInfo.Body
 		}
 		commitMsg += fmt.Sprintf("\n\nOriginal-PR: %s#%d", prInfo.SourceRepo, prInfo.Number)
-		commitMsg += fmt.Sprintf("\nOriginal-Author: %s", prInfo.AuthorLogin)
+		commitMsg += "\nOriginal-Author: " + prInfo.AuthorLogin
 
 		cmd = exec.Command("git", "commit", "-m", commitMsg)
 		if err := cmd.Run(); err != nil {
@@ -433,14 +427,15 @@ func createTransferPR(targetOwner, targetRepo string, prInfo *PRInfo, branchName
 
 		// Add fork as remote if not already present
 		remoteName := "fork"
-		forkRepoURL := fmt.Sprintf("https://github.com/%s/%s.git", forkOwner, forkRepo)
+		githubHost := getGitHubHost()
+		forkRepoURL := fmt.Sprintf("%s/%s/%s.git", githubHost, forkOwner, forkRepo)
 
 		// Check if fork remote exists
 		checkRemoteCmd := exec.Command("git", "remote", "get-url", remoteName)
 		if checkRemoteCmd.Run() != nil {
 			// Remote doesn't exist, add it
 			if verbose {
-				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Adding fork remote: %s", forkRepoURL)))
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Adding fork remote: "+forkRepoURL))
 			}
 			addRemoteCmd := exec.Command("git", "remote", "add", remoteName, forkRepoURL)
 			if err := addRemoteCmd.Run(); err != nil {
@@ -460,7 +455,7 @@ func createTransferPR(targetOwner, targetRepo string, prInfo *PRInfo, branchName
 			if err != nil {
 				// Remote doesn't exist, add it
 				if verbose {
-					fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Adding upstream remote: %s", targetRepoURL)))
+					fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Adding upstream remote: "+targetRepoURL))
 				}
 				addUpstreamCmd := exec.Command("git", "remote", "add", upstreamRemote, targetRepoURL)
 				if err := addUpstreamCmd.Run(); err != nil {
@@ -469,7 +464,7 @@ func createTransferPR(targetOwner, targetRepo string, prInfo *PRInfo, branchName
 			} else {
 				// Remote exists but points to wrong repo, update it
 				if verbose {
-					fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Updating upstream remote: %s", targetRepoURL)))
+					fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Updating upstream remote: "+targetRepoURL))
 				}
 				setUpstreamCmd := exec.Command("git", "remote", "set-url", upstreamRemote, targetRepoURL)
 				if err := setUpstreamCmd.Run(); err != nil {
@@ -508,7 +503,7 @@ func createTransferPR(targetOwner, targetRepo string, prInfo *PRInfo, branchName
 		prBody += "\n\n---\n\n"
 	}
 	prBody += fmt.Sprintf("**Transferred from:** %s#%d\n", prInfo.SourceRepo, prInfo.Number)
-	prBody += fmt.Sprintf("**Original Author:** @%s", prInfo.AuthorLogin)
+	prBody += "**Original Author:** @" + prInfo.AuthorLogin
 
 	// Create the PR
 	repoFlag := fmt.Sprintf("%s/%s", targetOwner, targetRepo)
@@ -532,7 +527,7 @@ func createTransferPR(targetOwner, targetRepo string, prInfo *PRInfo, branchName
 	if needsFork {
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("PR created from fork %s/%s to %s/%s", forkOwner, forkRepo, targetOwner, targetRepo)))
 	}
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("URL: %s", strings.TrimSpace(string(output)))))
+	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("URL: "+strings.TrimSpace(string(output))))
 
 	return nil
 }
@@ -546,7 +541,7 @@ func transferPR(prURL, targetRepo string, verbose bool) error {
 	}
 
 	// Parse PR URL
-	sourceOwner, sourceRepoName, prNumber, err := parsePRURL(prURL)
+	sourceOwner, sourceRepoName, prNumber, err := parser.ParsePRURL(prURL)
 	if err != nil {
 		prLog.Printf("Failed to parse PR URL: %s", err)
 		return err
@@ -566,7 +561,7 @@ func transferPR(prURL, targetRepo string, verbose bool) error {
 		}
 		parts := strings.SplitN(repoSpec.RepoSlug, "/", 2)
 		if len(parts) != 2 {
-			return fmt.Errorf("invalid target repository format, expected: owner/repo")
+			return errors.New("invalid target repository format, expected: owner/repo")
 		}
 		targetOwner, targetRepoName = parts[0], parts[1]
 	} else {
@@ -575,7 +570,7 @@ func transferPR(prURL, targetRepo string, verbose bool) error {
 		if err != nil {
 			return fmt.Errorf("failed to determine target repository: %w", err)
 		}
-		targetOwner, targetRepoName, err = SplitRepoSlug(slug)
+		targetOwner, targetRepoName, err = repoutil.SplitRepoSlug(slug)
 		if err != nil {
 			return fmt.Errorf("failed to parse target repository: %w", err)
 		}
@@ -590,7 +585,7 @@ func transferPR(prURL, targetRepo string, verbose bool) error {
 	// Check if source and target are the same
 	if sourceOwner == targetOwner && sourceRepoName == targetRepoName {
 		prLog.Print("Source and target repositories are the same - aborting")
-		return fmt.Errorf("source and target repositories cannot be the same")
+		return errors.New("source and target repositories cannot be the same")
 	}
 
 	// Ensure we're in the correct git repository
@@ -602,7 +597,7 @@ func transferPR(prURL, targetRepo string, verbose bool) error {
 		if isGitRepo() {
 			slug, err := GetCurrentRepoSlug()
 			if err == nil {
-				currentOwner, currentRepoName, err := SplitRepoSlug(slug)
+				currentOwner, currentRepoName, err := repoutil.SplitRepoSlug(slug)
 				if err == nil && currentOwner == targetOwner && currentRepoName == targetRepoName {
 					// We're already in the target repo
 					workingDir = "."
@@ -702,7 +697,7 @@ func transferPR(prURL, targetRepo string, verbose bool) error {
 	} else {
 		// Using current repository as target
 		if !isGitRepo() {
-			return fmt.Errorf("not in a git repository")
+			return errors.New("not in a git repository")
 		}
 		workingDir = "."
 	}
@@ -767,11 +762,16 @@ func transferPR(prURL, targetRepo string, verbose bool) error {
 // createPR creates a pull request using GitHub CLI and returns the PR number
 func createPR(branchName, title, body string, verbose bool) (int, string, error) {
 	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatProgressMessage(fmt.Sprintf("Creating PR: %s", title)))
+		fmt.Fprintln(os.Stderr, console.FormatProgressMessage("Creating PR: "+title))
 	}
 
-	// Get the current repository info to ensure PR is created in the correct repo
-	repoOutput, err := workflow.RunGH("Fetching repository info...", "repo", "view", "--json", "owner,name")
+	// Detect the GitHub host from the git remote so that GitHub Enterprise Server
+	// repositories are targeted correctly instead of defaulting to github.com.
+	remoteHost := getHostFromOriginRemote()
+
+	// Get the current repository info to ensure PR is created in the correct repo.
+	// Use GH_HOST env var instead of --hostname (which is only valid for gh api, not gh repo view).
+	repoOutput, err := workflow.RunGHWithHost("Fetching repository info...", remoteHost, "repo", "view", "--json", "owner,name")
 	if err != nil {
 		return 0, "", fmt.Errorf("failed to get current repository info: %w", err)
 	}
@@ -789,11 +789,15 @@ func createPR(branchName, title, body string, verbose bool) (int, string, error)
 
 	repoSpec := fmt.Sprintf("%s/%s", repoInfo.Owner.Login, repoInfo.Name)
 
-	// Explicitly specify the repository to ensure PR is created in the current repo (not upstream)
-	output, err := workflow.RunGH("Creating pull request...", "pr", "create", "--repo", repoSpec, "--title", title, "--body", body, "--head", branchName)
+	// Build gh pr create args. Explicitly specifying --repo ensures the PR is created in the
+	// current repo (not an upstream fork). Use GH_HOST env var instead of --hostname
+	// (which is only valid for gh api, not gh pr create).
+	prCreateArgs := []string{"pr", "create", "--repo", repoSpec, "--title", title, "--body", body, "--head", branchName}
+	output, err := workflow.RunGHWithHost("Creating pull request...", remoteHost, prCreateArgs...)
 	if err != nil {
 		// Try to get stderr for better error reporting
-		if exitError, ok := err.(*exec.ExitError); ok {
+		var exitError *exec.ExitError
+		if errors.As(err, &exitError) {
 			return 0, "", fmt.Errorf("failed to create PR: %w\nOutput: %s\nError: %s", err, string(output), string(exitError.Stderr))
 		}
 		return 0, "", fmt.Errorf("failed to create PR: %w", err)

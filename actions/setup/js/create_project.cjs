@@ -3,41 +3,19 @@
 
 const { loadAgentOutput } = require("./load_agent_output.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
+const { normalizeTemporaryId, isTemporaryId, generateTemporaryId, getOrGenerateTemporaryId } = require("./temporary_id.cjs");
+const { logStagedPreviewInfo } = require("./staged_preview.cjs");
+const { isStagedMode } = require("./safe_output_helpers.cjs");
+const { ERR_CONFIG, ERR_NOT_FOUND, ERR_VALIDATION } = require("./error_codes.cjs");
+const { logGraphQLError } = require("./github_api_helpers.cjs");
 
-/**
- * Log detailed GraphQL error information
- * @param {Error & { errors?: Array<{ type?: string, message: string, path?: unknown, locations?: unknown }>, request?: unknown, data?: unknown }} error - GraphQL error
- * @param {string} operation - Operation description
- */
-function logGraphQLError(error, operation) {
-  core.info(`GraphQL Error during: ${operation}`);
-  core.info(`Message: ${getErrorMessage(error)}`);
-
-  const errorList = Array.isArray(error.errors) ? error.errors : [];
-  const hasInsufficientScopes = errorList.some(e => e?.type === "INSUFFICIENT_SCOPES");
-  const hasNotFound = errorList.some(e => e?.type === "NOT_FOUND");
-
-  if (hasInsufficientScopes) {
-    core.info(
-      "This looks like a token permission problem for Projects v2. The GraphQL fields used by create_project require a token with Projects access (classic PAT: scope 'project'; fine-grained PAT: Organization permission 'Projects' and access to the org). Fix: set safe-outputs.create-project.github-token to a secret PAT that can create projects in the target org."
-    );
-  } else if (hasNotFound && /projectV2\b/.test(getErrorMessage(error))) {
-    core.info("GitHub returned NOT_FOUND for ProjectV2. This can mean either: (1) the owner does not exist, or (2) the token does not have access to that org/user.");
-  }
-
-  if (error.errors) {
-    core.info(`Errors array (${error.errors.length} error(s)):`);
-    error.errors.forEach((err, idx) => {
-      core.info(`  [${idx + 1}] ${err.message}`);
-      if (err.type) core.info(`      Type: ${err.type}`);
-      if (err.path) core.info(`      Path: ${JSON.stringify(err.path)}`);
-      if (err.locations) core.info(`      Locations: ${JSON.stringify(err.locations)}`);
-    });
-  }
-
-  if (error.request) core.info(`Request: ${JSON.stringify(error.request, null, 2)}`);
-  if (error.data) core.info(`Response data: ${JSON.stringify(error.data, null, 2)}`);
-}
+/** @type {import('./github_api_helpers.cjs').GraphQLErrorHints} */
+const PROJECT_GRAPHQL_HINTS = {
+  insufficientScopesHint:
+    "This looks like a token permission problem for Projects v2. The GraphQL fields used by create_project require a token with Projects access (classic PAT: scope 'project'; fine-grained PAT: Organization permission 'Projects' and access to the org). Fix: set safe-outputs.create-project.github-token to a secret PAT that can create projects in the target org.",
+  notFoundHint: "GitHub returned NOT_FOUND for ProjectV2. This can mean either: (1) the owner does not exist, or (2) the token does not have access to that org/user.",
+  notFoundPredicate: msg => /projectV2\b/.test(msg),
+};
 
 /**
  * Get owner ID for an org or user
@@ -159,12 +137,12 @@ async function getIssueNodeId(owner, repo, issueNumber) {
  */
 function parseProjectUrl(projectUrl) {
   if (!projectUrl || typeof projectUrl !== "string") {
-    throw new Error(`Invalid project URL: expected string, got ${typeof projectUrl}`);
+    throw new Error(`${ERR_VALIDATION}: Invalid project URL: expected string, got ${typeof projectUrl}`);
   }
 
   const match = projectUrl.match(/github\.com\/(users|orgs)\/([^/]+)\/projects\/(\d+)/);
   if (!match) {
-    throw new Error(`Invalid project URL: "${projectUrl}". Expected format: https://github.com/orgs/myorg/projects/123`);
+    throw new Error(`${ERR_VALIDATION}: Invalid project URL: "${projectUrl}". Expected format: https://github.com/orgs/myorg/projects/123`);
   }
 
   return {
@@ -222,12 +200,12 @@ async function createProjectView(projectUrl, viewConfig) {
 
   const name = typeof viewConfig.name === "string" ? viewConfig.name.trim() : "";
   if (!name) {
-    throw new Error("View name is required and must be a non-empty string");
+    throw new Error(`${ERR_VALIDATION}: View name is required and must be a non-empty string`);
   }
 
   const layout = typeof viewConfig.layout === "string" ? viewConfig.layout.trim() : "";
   if (!layout || !["table", "board", "roadmap"].includes(layout)) {
-    throw new Error(`Invalid view layout "${layout}". Must be one of: table, board, roadmap`);
+    throw new Error(`${ERR_VALIDATION}: Invalid view layout "${layout}". Must be one of: table, board, roadmap`);
   }
 
   const filter = typeof viewConfig.filter === "string" ? viewConfig.filter : undefined;
@@ -236,7 +214,7 @@ async function createProjectView(projectUrl, viewConfig) {
   if (visibleFields) {
     const invalid = visibleFields.filter(v => typeof v !== "number" || !Number.isFinite(v));
     if (invalid.length > 0) {
-      throw new Error(`Invalid visible_fields. Must be an array of numbers (field IDs). Invalid values: ${invalid.map(v => JSON.stringify(v)).join(", ")}`);
+      throw new Error(`${ERR_VALIDATION}: Invalid visible_fields. Must be an array of numbers (field IDs). Invalid values: ${invalid.map(v => JSON.stringify(v)).join(", ")}`);
     }
   }
 
@@ -294,13 +272,16 @@ async function main(config = {}, githubClient = null) {
   const titlePrefix = config.title_prefix || "Project";
   const configuredViews = Array.isArray(config.views) ? config.views : [];
 
+  // Check if we're in staged mode
+  const isStaged = isStagedMode(config);
+
   // Use the provided github client, or fall back to the global github object
   // The global github object is available when running via github-script action
   // @ts-ignore - global.github is set by setupGlobals() from github-script context
   const github = githubClient || global.github;
 
   if (!github) {
-    throw new Error("GitHub client is required but not provided. Either pass a github client to main() or ensure global.github is set by github-script action.");
+    throw new Error(`${ERR_CONFIG}: GitHub client is required but not provided. Either pass a github client to main() or ensure global.github is set by github-script action.`);
   }
 
   if (defaultTargetOwner) {
@@ -320,11 +301,11 @@ async function main(config = {}, githubClient = null) {
   /**
    * Message handler function that processes a single create_project message
    * @param {Object} message - The create_project message to process
-   * @param {Map<string, {repo?: string, number?: number, projectUrl?: string}>} temporaryIdMap - Unified map of temporary IDs
    * @param {Object} resolvedTemporaryIds - Plain object version of temporaryIdMap for backward compatibility
+   * @param {Map<string, {repo?: string, number?: number, projectUrl?: string}>|null} temporaryIdMap - Unified map of temporary IDs
    * @returns {Promise<Object>} Result with success/error status
    */
-  return async function handleCreateProject(message, temporaryIdMap, resolvedTemporaryIds = {}) {
+  return async function handleCreateProject(message, resolvedTemporaryIds = {}, temporaryIdMap = null) {
     // Check max limit
     if (processedCount >= maxCount) {
       core.warning(`Skipping create_project: max count of ${maxCount} reached`);
@@ -338,6 +319,46 @@ async function main(config = {}, githubClient = null) {
 
     try {
       let { title, owner, owner_type, item_url } = message;
+
+      // Get or generate the temporary ID for this project
+      const tempIdResult = getOrGenerateTemporaryId(message, "project");
+      if (tempIdResult.error) {
+        core.warning(`Skipping project: ${tempIdResult.error}`);
+        return {
+          success: false,
+          error: tempIdResult.error,
+        };
+      }
+      // At this point, temporaryId is guaranteed to be a string (not null)
+      const temporaryId = /** @type {string} */ tempIdResult.temporaryId;
+
+      // Resolve temporary ID in item_url if present
+      if (item_url && typeof item_url === "string") {
+        // Check if item_url contains a temporary ID (either as URL or plain ID)
+        // Format: https://github.com/owner/repo/issues/#aw_XXX or #aw_XXX
+        const urlMatch = item_url.match(/issues\/(#?aw_[A-Za-z0-9_]{3,12})\s*$/i);
+        const plainMatch = item_url.match(/^(#?aw_[A-Za-z0-9_]{3,12})\s*$/i);
+
+        if (urlMatch || plainMatch) {
+          const tempIdStr = (urlMatch && urlMatch[1]) || (plainMatch && plainMatch[1]) || "";
+
+          // Check if it's a valid temporary ID
+          if (isTemporaryId(tempIdStr)) {
+            // Look up in the unified temporaryIdMap (Map) or resolvedTemporaryIds (plain object)
+            const normalizedKey = normalizeTemporaryId(tempIdStr);
+            const resolved = temporaryIdMap instanceof Map ? temporaryIdMap.get(normalizedKey) : resolvedTemporaryIds[normalizedKey];
+
+            if (resolved && resolved.repo && resolved.number) {
+              // Build the proper GitHub issue URL
+              const resolvedUrl = `${process.env.GITHUB_SERVER_URL || "https://github.com"}/${resolved.repo}/issues/${resolved.number}`;
+              core.info(`Resolved temporary ID ${tempIdStr} in item_url to ${resolvedUrl}`);
+              item_url = resolvedUrl;
+            } else {
+              throw new Error(`${ERR_NOT_FOUND}: Temporary ID '${tempIdStr}' in item_url not found. Ensure create_issue was called before create_project.`);
+            }
+          }
+        }
+      }
 
       // Generate a title if not provided by the agent
       if (!title) {
@@ -354,20 +375,35 @@ async function main(config = {}, githubClient = null) {
           title = `${titlePrefix} #${issueNumber}`;
           core.info(`Generated title from issue number: "${title}"`);
         } else {
-          throw new Error("Missing required field 'title' in create_project call and unable to generate from context");
+          throw new Error(`${ERR_VALIDATION}: Missing required field 'title' in create_project call and unable to generate from context`);
         }
       }
 
       // Determine owner - use explicit owner, default, or error
       const targetOwner = owner || defaultTargetOwner;
       if (!targetOwner) {
-        throw new Error("No owner specified and no default target-owner configured. Either provide 'owner' field or configure 'target-owner' in safe-outputs.create-project");
+        throw new Error(`${ERR_VALIDATION}: No owner specified and no default target-owner configured. Either provide 'owner' field or configure 'target-owner' in safe-outputs.create-project`);
       }
 
       // Determine owner type (org or user)
       const ownerType = owner_type || "org"; // Default to org if not specified
 
       core.info(`Creating project "${title}" for ${ownerType}/${targetOwner}`);
+
+      // If in staged mode, preview without executing
+      if (isStaged) {
+        logStagedPreviewInfo(`Would create project "${title}"`);
+        return {
+          success: true,
+          staged: true,
+          previewInfo: {
+            title,
+            ownerType,
+            targetOwner,
+            temporaryId,
+          },
+        };
+      }
 
       // Get owner ID
       const ownerId = await getOwnerId(ownerType, targetOwner);
@@ -398,6 +434,13 @@ async function main(config = {}, githubClient = null) {
 
       core.info(`✓ Successfully created project: ${projectInfo.projectUrl}`);
 
+      // Store temporary ID mapping so subsequent operations can reference this project
+      const normalizedTempId = normalizeTemporaryId(temporaryId ?? "");
+      if (temporaryIdMap instanceof Map) {
+        temporaryIdMap.set(normalizedTempId, { projectUrl: projectInfo.projectUrl });
+      }
+      core.info(`Stored temporary ID mapping: ${temporaryId} -> ${projectInfo.projectUrl}`);
+
       // Create configured views if any
       if (configuredViews.length > 0) {
         core.info(`Creating ${configuredViews.length} configured view(s) on project: ${projectInfo.projectUrl}`);
@@ -411,7 +454,7 @@ async function main(config = {}, githubClient = null) {
             // prettier-ignore
             const error = /** @type {Error & { errors?: Array<{ type?: string, message: string, path?: unknown, locations?: unknown }>, request?: unknown, data?: unknown }} */ (err);
             core.error(`Failed to create configured view ${i + 1}: ${viewConfig.name}`);
-            logGraphQLError(error, `Creating configured view: ${viewConfig.name}`);
+            logGraphQLError(error, `Creating configured view: ${viewConfig.name}`, PROJECT_GRAPHQL_HINTS);
           }
         }
 
@@ -427,11 +470,12 @@ async function main(config = {}, githubClient = null) {
         projectTitle: projectInfo.projectTitle,
         projectUrl: projectInfo.projectUrl,
         itemId: projectInfo.itemId,
+        temporaryId,
       };
     } catch (err) {
       // prettier-ignore
       const error = /** @type {Error & { errors?: Array<{ type?: string, message: string, path?: unknown, locations?: unknown }>, request?: unknown, data?: unknown }} */ (err);
-      logGraphQLError(error, "create_project");
+      logGraphQLError(error, "create_project", PROJECT_GRAPHQL_HINTS);
       return {
         success: false,
         error: getErrorMessage(error),

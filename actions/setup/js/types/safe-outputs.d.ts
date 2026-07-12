@@ -9,6 +9,18 @@
 interface BaseSafeOutputItem {
   /** The type of safe output action */
   type: string;
+  /**
+   * Secrecy level of the message content.
+   * Indicates the confidentiality of the data included in this message
+   * (e.g., "public", "internal", "private").
+   */
+  secrecy?: string;
+  /**
+   * Integrity level of the message content.
+   * Indicates the trustworthiness of the data source for this message
+   * (e.g., "low", "medium", "high").
+   */
+  integrity?: string;
 }
 
 /**
@@ -22,6 +34,13 @@ interface CreateIssueItem extends BaseSafeOutputItem {
   body: string;
   /** Optional labels to add to the issue */
   labels?: string[];
+  /** Optional issue fields to set after creating the issue */
+  fields?: Array<{
+    /** Issue field display name */
+    name: string;
+    /** Field value (string for text/single-select/iteration/date, number for numeric fields) */
+    value: string | number;
+  }>;
   /** Optional parent issue number or temporary_id to link as sub-issue */
   parent?: number | string;
   /** Optional temporary identifier for this issue that can be referenced by other issues */
@@ -50,6 +69,8 @@ interface UpdateDiscussionItem extends BaseSafeOutputItem {
   title?: string;
   /** Optional new discussion body */
   body?: string;
+  /** Optional labels to set on the discussion (replaces existing labels) */
+  labels?: string[];
   /** Optional discussion number for target "*" */
   discussion_number?: number | string;
 }
@@ -110,6 +131,21 @@ interface AddCommentItem extends BaseSafeOutputItem {
 }
 
 /**
+ * JSONL item for persisting memory in a managed issue/PR comment
+ */
+interface CommentMemoryItem extends BaseSafeOutputItem {
+  type: "comment_memory";
+  /** Markdown body content to persist */
+  body: string;
+  /** Optional memory identifier (defaults to "default") */
+  memory_id?: string;
+  /** Optional target issue/PR number */
+  item_number?: number | string;
+  /** Optional target repository */
+  repo?: string;
+}
+
+/**
  * JSONL item for creating a pull request
  */
 interface CreatePullRequestItem extends BaseSafeOutputItem {
@@ -122,6 +158,10 @@ interface CreatePullRequestItem extends BaseSafeOutputItem {
   branch?: string;
   /** Optional labels to add to the PR */
   labels?: string[];
+  /** Whether to create the PR as a draft (default: true) */
+  draft?: boolean;
+  /** Optional temporary identifier for this pull request for cross-reference replacement */
+  temporary_id?: string;
 }
 
 /**
@@ -165,10 +205,24 @@ interface CreateCodeScanningAlertItem extends BaseSafeOutputItem {
  */
 interface AddLabelsItem extends BaseSafeOutputItem {
   type: "add_labels";
-  /** Array of label names to add */
-  labels: string[];
+  /** Array of label names or label specs to add */
+  labels: Array<string | IssueIntentLabel>;
   /** Target issue; otherwize resolved from current context */
   issue_number?: number;
+}
+
+interface IssueIntentMetadata {
+  /** Optional rationale for the change */
+  rationale?: string;
+  /** Optional confidence level for the change */
+  confidence?: "LOW" | "MEDIUM" | "HIGH";
+  /** When true, route through pending suggestion review */
+  suggest?: boolean;
+}
+
+interface IssueIntentLabel extends IssueIntentMetadata {
+  /** Label name to apply */
+  name: string;
 }
 
 /**
@@ -176,8 +230,8 @@ interface AddLabelsItem extends BaseSafeOutputItem {
  */
 interface RemoveLabelsItem extends BaseSafeOutputItem {
   type: "remove_labels";
-  /** Array of label names to remove */
-  labels: string[];
+  /** Array of label names or label specs to remove */
+  labels: Array<string | IssueIntentLabel>;
   /** Target issue; otherwise resolved from current context */
   item_number?: number;
 }
@@ -188,7 +242,9 @@ interface RemoveLabelsItem extends BaseSafeOutputItem {
 interface AddReviewerItem extends BaseSafeOutputItem {
   type: "add_reviewer";
   /** Array of GitHub usernames to add as reviewers */
-  reviewers: string[];
+  reviewers?: string[];
+  /** Array of GitHub team slugs to add as team reviewers */
+  team_reviewers?: string[];
   /** Pull request number (optional - uses triggering PR if not provided) */
   pull_request_number?: number | string;
 }
@@ -206,6 +262,8 @@ interface UpdateIssueItem extends BaseSafeOutputItem {
   body?: string;
   /** Optional issue number for target "*" */
   issue_number?: number | string;
+  /** Optional labels to replace on the issue */
+  labels?: Array<string | IssueIntentLabel>;
 }
 
 /**
@@ -219,8 +277,12 @@ interface UpdatePullRequestItem extends BaseSafeOutputItem {
   body?: string;
   /** Update operation for body: 'replace' (default), 'append', or 'prepend' */
   operation?: "replace" | "append" | "prepend";
+  /** When true, updates the pull request branch with the latest base branch changes before other updates */
+  update_branch?: boolean;
   /** Optional pull request number for target "*" */
   pull_request_number?: number | string;
+  /** Whether the PR should be a draft (true) or ready for review (false) */
+  draft?: boolean;
 }
 
 /**
@@ -263,12 +325,40 @@ interface AssignMilestoneItem extends BaseSafeOutputItem {
   type: "assign_milestone";
   /** Issue number to assign milestone to */
   issue_number: number | string;
-  /** Milestone number to assign */
-  milestone_number: number | string;
+  /** Milestone number to assign. Either milestone_number or milestone_title must be provided. */
+  milestone_number?: number | string;
+  /** Milestone title to assign (e.g., "v1.0"). Resolved to a number internally. Either milestone_number or milestone_title must be provided. */
+  milestone_title?: string;
 }
 
 /**
- * JSONL item for assigning a GitHub Copilot agent to an issue or project item
+ * JSONL item for setting the type of a GitHub issue
+ */
+interface SetIssueTypeItem extends BaseSafeOutputItem, IssueIntentMetadata {
+  type: "set_issue_type";
+  /** Issue type name to set (e.g., "Bug", "Feature"). Use empty string "" to clear the type. */
+  issue_type: string;
+  /** Issue number (optional - uses triggering issue if not provided) */
+  issue_number?: number | string;
+}
+
+/**
+ * JSONL item for setting a custom issue field value
+ */
+interface SetIssueFieldItem extends BaseSafeOutputItem, IssueIntentMetadata {
+  type: "set_issue_field";
+  /** Issue field name to set (e.g., "Priority", "Severity"). */
+  field_name?: string;
+  /** Optional issue field GraphQL node ID to skip name-based discovery. */
+  field_node_id?: string;
+  /** Field value to set. For single-select fields, provide the option name. */
+  value: string;
+  /** Issue number (optional - uses triggering issue if not provided) */
+  issue_number?: number | string;
+}
+
+/**
+ * JSONL item for assigning a GitHub Copilot coding agent to an issue or project item
  */
 interface AssignToAgentItem extends BaseSafeOutputItem {
   type: "assign_to_agent";
@@ -319,7 +409,20 @@ interface HideCommentItem extends BaseSafeOutputItem {
   /** GraphQL node ID of the comment to hide (e.g., 'IC_kwDOABCD123456') */
   comment_id: string;
   /** Optional reason for hiding the comment (default: SPAM) */
-  reason?: "SPAM" | "ABUSE" | "OFF_TOPIC" | "OUTDATED" | "RESOLVED";
+  reason?: "SPAM" | "ABUSE" | "OFF_TOPIC" | "OUTDATED" | "RESOLVED" | "LOW_QUALITY";
+}
+
+/**
+ * JSONL item for replying to a pull request review comment
+ */
+interface ReplyToPullRequestReviewCommentItem extends BaseSafeOutputItem {
+  type: "reply_to_pull_request_review_comment";
+  /** The numeric ID of the review comment to reply to */
+  comment_id: number | string;
+  /** The reply body text in Markdown */
+  body: string;
+  /** Optional PR number (required when target is "*") */
+  pull_request_number?: number | string;
 }
 
 /**
@@ -351,6 +454,15 @@ interface AutofixCodeScanningAlertItem extends BaseSafeOutputItem {
 }
 
 /**
+ * JSONL item for resolving a review thread on a pull request
+ */
+interface ResolvePullRequestReviewThreadItem extends BaseSafeOutputItem {
+  type: "resolve_pull_request_review_thread";
+  /** The node ID of the review thread to resolve (e.g., 'PRRT_kwDOABCD...') */
+  thread_id: string;
+}
+
+/**
  * Union type of all possible safe output items
  */
 type SafeOutputItem =
@@ -362,6 +474,7 @@ type SafeOutputItem =
   | ClosePullRequestItem
   | MarkPullRequestAsReadyForReviewItem
   | AddCommentItem
+  | CommentMemoryItem
   | CreatePullRequestItem
   | CreatePullRequestReviewCommentItem
   | CreateCodeScanningAlertItem
@@ -374,13 +487,17 @@ type SafeOutputItem =
   | MissingToolItem
   | UploadAssetItem
   | AssignMilestoneItem
+  | SetIssueTypeItem
+  | SetIssueFieldItem
   | AssignToAgentItem
   | UpdateReleaseItem
   | NoOpItem
   | LinkSubIssueItem
   | HideCommentItem
+  | ReplyToPullRequestReviewCommentItem
   | CreateProjectItem
-  | AutofixCodeScanningAlertItem;
+  | AutofixCodeScanningAlertItem
+  | ResolvePullRequestReviewThreadItem;
 
 /**
  * Sanitized safe output items
@@ -401,6 +518,7 @@ export {
   ClosePullRequestItem,
   MarkPullRequestAsReadyForReviewItem,
   AddCommentItem,
+  CommentMemoryItem,
   CreatePullRequestItem,
   CreatePullRequestReviewCommentItem,
   CreateCodeScanningAlertItem,
@@ -413,12 +531,16 @@ export {
   MissingToolItem,
   UploadAssetItem,
   AssignMilestoneItem,
+  SetIssueTypeItem,
+  SetIssueFieldItem,
   AssignToAgentItem,
   UpdateReleaseItem,
   NoOpItem,
   LinkSubIssueItem,
   HideCommentItem,
+  ReplyToPullRequestReviewCommentItem,
   AutofixCodeScanningAlertItem,
+  ResolvePullRequestReviewThreadItem,
   SafeOutputItem,
   SafeOutputItems,
 };

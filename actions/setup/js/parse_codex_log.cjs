@@ -1,7 +1,7 @@
 // @ts-check
 /// <reference types="@actions/github-script" />
 
-const { createEngineLogParser, truncateString, estimateTokens, formatToolCallAsDetails } = require("./log_parser_shared.cjs");
+const { createEngineLogParser, truncateString, estimateTokens, formatToolCallAsDetails, convertLegacyLogEntriesToCopilotEvents } = require("./log_parser_shared.cjs");
 
 const main = createEngineLogParser({
   parserName: "Codex",
@@ -123,16 +123,171 @@ function extractMCPInitialization(lines) {
 }
 
 /**
+ * Extract error messages from Codex logs (e.g., model access blocked, cyber_policy_violation)
+ * @param {string[]} lines - Array of log lines
+ * @returns {{hasErrors: boolean, messages: string[], reconnectCount: number, maxReconnects: number}} Error info
+ */
+function extractCodexErrorMessages(lines) {
+  const messages = new Set();
+  let reconnectCount = 0;
+  let maxReconnects = 0;
+
+  for (const line of lines) {
+    // Match: ERROR: <message> (final error after all retries exhausted)
+    const errorMatch = line.match(/^ERROR:\s*(.+)$/);
+    if (errorMatch) {
+      messages.add(errorMatch[1].trim());
+    }
+
+    // Match: Reconnecting... N/M (error message) - reconnect attempts with error details
+    const reconnectMatch = line.match(/^Reconnecting\.\.\.\s+(\d+)\/(\d+)\s*\((.+)\)$/);
+    if (reconnectMatch) {
+      const attempt = parseInt(reconnectMatch[1]);
+      const total = parseInt(reconnectMatch[2]);
+      if (attempt > reconnectCount) reconnectCount = attempt;
+      if (total > maxReconnects) maxReconnects = total;
+      messages.add(reconnectMatch[3].trim());
+    }
+  }
+
+  return {
+    hasErrors: messages.size > 0,
+    messages: Array.from(messages),
+    reconnectCount,
+    maxReconnects,
+  };
+}
+
+/**
+ * Convert parsed Codex data to logEntries format for plain text rendering
+ * @param {Array<{type: string, content?: string, toolName?: string, params?: string, response?: string, statusIcon?: string}>} parsedData - Parsed Codex log data
+ * @returns {Array} logEntries array in the format expected by generatePlainTextSummary
+ */
+function convertToLogEntries(parsedData) {
+  const logEntries = [];
+
+  for (const item of parsedData) {
+    if (item.type === "thinking") {
+      // Add thinking as assistant reasoning content (distinct from regular text)
+      logEntries.push({
+        type: "assistant",
+        message: {
+          content: [
+            {
+              type: "thinking",
+              thinking: item.content,
+            },
+          ],
+        },
+      });
+    } else if (item.type === "tool") {
+      // Add tool use as assistant content
+      const toolUseId = `tool_${logEntries.length}`;
+
+      // Parse params - it might be a plain JSON string or need parsing
+      let inputObj = {};
+      if (item.params) {
+        try {
+          inputObj = JSON.parse(item.params);
+        } catch (e) {
+          // If parsing fails, wrap it as a string
+          inputObj = { params: item.params };
+        }
+      }
+
+      logEntries.push({
+        type: "assistant",
+        message: {
+          content: [
+            {
+              type: "tool_use",
+              id: toolUseId,
+              name: item.toolName, // Already in server__method format
+              input: inputObj,
+            },
+          ],
+        },
+      });
+
+      // Add tool result as user content
+      logEntries.push({
+        type: "user",
+        message: {
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: toolUseId,
+              content: item.response || "",
+              is_error: item.statusIcon === "❌",
+            },
+          ],
+        },
+      });
+    } else if (item.type === "bash") {
+      // Add bash command as tool use
+      const toolUseId = `bash_${logEntries.length}`;
+      logEntries.push({
+        type: "assistant",
+        message: {
+          content: [
+            {
+              type: "tool_use",
+              id: toolUseId,
+              name: "Bash",
+              input: { command: item.content },
+            },
+          ],
+        },
+      });
+
+      // Add bash result as user content
+      logEntries.push({
+        type: "user",
+        message: {
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: toolUseId,
+              content: item.response || "",
+              is_error: item.statusIcon === "❌",
+            },
+          ],
+        },
+      });
+    }
+  }
+
+  return logEntries;
+}
+
+/**
+ * Extract the model name from Codex log header lines.
+ * Codex logs include a line like "model: o4-mini" near the top.
+ * @param {string} logContent - The raw log content
+ * @returns {string|null} The model name, or null if not found
+ */
+function extractCodexModel(logContent) {
+  const match = logContent.match(/^model:\s*(.+)$/m);
+  return match ? match[1].trim() : null;
+}
+
+/**
  * Parse codex log content and format as markdown
  * @param {string} logContent - The raw log content to parse
- * @returns {string} Formatted markdown content
+ * @returns {{markdown: string, logEntries: Array, mcpFailures: Array<string>, maxTurnsHit: boolean}} Parsed log data
  */
 function parseCodexLog(logContent) {
   if (!logContent) {
-    return "## 🤖 Commands and Tools\n\nNo log content provided.\n\n## 🤖 Reasoning\n\nUnable to parse reasoning from log.\n\n";
+    return {
+      markdown: "## 🤖 Commands and Tools\n\nNo log content provided.\n\n## 🤖 Reasoning\n\nUnable to parse reasoning from log.\n\n",
+      logEntries: [],
+      mcpFailures: [],
+      maxTurnsHit: false,
+    };
   }
 
   const lines = logContent.split("\n");
+  const parsedData = []; // Array to collect structured data for logEntries conversion
 
   // Look-ahead window size for finding tool results
   // New format has verbose debug logs, so requires larger window
@@ -147,10 +302,23 @@ function parseCodexLog(logContent) {
     markdown += mcpInfo.markdown;
   }
 
+  // Extract error messages (e.g., model access blocked, cyber_policy_violation)
+  const errorInfo = extractCodexErrorMessages(lines);
+  if (errorInfo.hasErrors) {
+    markdown += "## ⚠️ Errors\n\n";
+    for (const message of errorInfo.messages) {
+      markdown += `> ${message}\n\n`;
+    }
+    if (errorInfo.reconnectCount > 0) {
+      markdown += `> Reconnect attempts: ${errorInfo.reconnectCount}/${errorInfo.maxReconnects}\n\n`;
+    }
+  }
+
   markdown += "## 🤖 Reasoning\n\n";
 
   // Second pass: process full conversation flow with interleaved reasoning and tools
   let inThinkingSection = false;
+  let thinkingContent = []; // Collect thinking content in chunks
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -176,29 +344,89 @@ function parseCodexLog(logContent) {
 
     // Thinking section starts with standalone "thinking" line
     if (line.trim() === "thinking") {
+      // Save previous thinking content if any
+      if (thinkingContent.length > 0) {
+        parsedData.push({
+          type: "thinking",
+          content: thinkingContent.join("\n"),
+        });
+        thinkingContent = [];
+      }
       inThinkingSection = true;
       continue;
     }
 
-    // Tool call line "tool github.list_pull_requests(...)"
-    const toolMatch = line.match(/^tool\s+(\w+)\.(\w+)\(/);
+    // Tool call line "tool github.list_pull_requests(...)" (new Codex format without timestamp prefix)
+    const toolMatch = line.match(/^tool\s+(\w+)\.(\w+)\((.*)\)$/);
     if (toolMatch) {
+      // Save previous thinking content if any
+      if (inThinkingSection && thinkingContent.length > 0) {
+        parsedData.push({
+          type: "thinking",
+          content: thinkingContent.join("\n"),
+        });
+        thinkingContent = [];
+      }
       inThinkingSection = false;
+
       const server = toolMatch[1];
       const toolName = toolMatch[2];
+      const params = toolMatch[3];
 
-      // Look ahead to find the result status
+      // Look ahead to find the result status and response
       let statusIcon = "❓"; // Unknown by default
+      let response = "";
       for (let j = i + 1; j < Math.min(i + LOOKAHEAD_WINDOW, lines.length); j++) {
         const nextLine = lines[j];
-        if (nextLine.includes(`${server}.${toolName}(`) && nextLine.includes("success in")) {
-          statusIcon = "✅";
-          break;
-        } else if (nextLine.includes(`${server}.${toolName}(`) && (nextLine.includes("failed in") || nextLine.includes("error"))) {
-          statusIcon = "❌";
+        if (nextLine.includes(`${server}.${toolName}(`) && (nextLine.includes("success in") || nextLine.includes("failed in"))) {
+          const isError = nextLine.includes("failed in");
+          statusIcon = isError ? "❌" : "✅";
+
+          // Extract response - it's the JSON object following this line
+          let jsonLines = [];
+          let braceCount = 0;
+          let inJson = false;
+
+          for (let k = j + 1; k < Math.min(j + LOOKAHEAD_WINDOW, lines.length); k++) {
+            const respLine = lines[k];
+
+            // Stop if we hit the next tool call or tokens used
+            if (respLine.match(/^tool\s+\w+\.\w+\(/) || respLine.includes("ToolCall:") || respLine.includes("tokens used")) {
+              break;
+            }
+
+            // Count braces to track JSON boundaries
+            for (const char of respLine) {
+              if (char === "{") {
+                braceCount++;
+                inJson = true;
+              } else if (char === "}") {
+                braceCount--;
+              }
+            }
+
+            if (inJson) {
+              jsonLines.push(respLine);
+            }
+
+            if (inJson && braceCount === 0) {
+              break;
+            }
+          }
+
+          response = jsonLines.join("\n");
           break;
         }
       }
+
+      // Add to parsedData so this tool call appears in logEntries for the common renderer
+      parsedData.push({
+        type: "tool",
+        toolName: `${server}__${toolName}`,
+        params,
+        response,
+        statusIcon,
+      });
 
       markdown += `${statusIcon} ${server}::${toolName}(...)\n\n`;
       continue;
@@ -207,9 +435,18 @@ function parseCodexLog(logContent) {
     // Process thinking content (filter out timestamp lines and very short lines)
     if (inThinkingSection && line.trim().length > 20 && !line.match(/^\d{4}-\d{2}-\d{2}T/)) {
       const trimmed = line.trim();
-      // Add thinking content directly
-      markdown += `${trimmed}\n\n`;
+      thinkingContent.push(trimmed);
+      // Add thinking content directly to markdown with open circle icon and italic styling
+      markdown += `<sub>◐ <em>${trimmed}</em></sub>\n\n`;
     }
+  }
+
+  // Save any remaining thinking content
+  if (thinkingContent.length > 0) {
+    parsedData.push({
+      type: "thinking",
+      content: thinkingContent.join("\n"),
+    });
   }
 
   markdown += "## 🤖 Commands and Tools\n\n";
@@ -279,6 +516,15 @@ function parseCodexLog(logContent) {
         }
       }
 
+      // Collect data for logEntries conversion
+      parsedData.push({
+        type: "tool",
+        toolName: `${server}__${toolName}`,
+        params,
+        response,
+        statusIcon,
+      });
+
       // Format the tool call with HTML details
       markdown += formatCodexToolCall(server, toolName, params, response, statusIcon);
     } else if (bashMatch) {
@@ -316,6 +562,14 @@ function parseCodexLog(logContent) {
         }
       }
 
+      // Collect data for logEntries conversion
+      parsedData.push({
+        type: "bash",
+        content: command,
+        response,
+        statusIcon,
+      });
+
       // Format the bash command with HTML details
       markdown += formatCodexBashCall(command, response, statusIcon);
     }
@@ -352,7 +606,51 @@ function parseCodexLog(logContent) {
     markdown += `**Tool Calls:** ${toolCalls}\n\n`;
   }
 
-  return markdown;
+  // Convert parsed data to logEntries format
+  const logEntries = convertToLogEntries(parsedData);
+
+  // Always prepend a system init entry so the session preview is shown even for
+  // failed or sparse runs (matches behaviour of Claude, Copilot, and Gemini parsers).
+  const model = extractCodexModel(logContent);
+  logEntries.unshift({
+    type: "system",
+    subtype: "init",
+    model: model || undefined,
+  });
+
+  // When there are no tool calls or thinking entries, surface error messages in the
+  // preview so users can see why the session failed.
+  const hasConversationEntries = logEntries.some(e => e.type !== "system");
+  if (!hasConversationEntries && errorInfo.hasErrors) {
+    for (const message of errorInfo.messages) {
+      logEntries.push({
+        type: "assistant",
+        message: {
+          content: [{ type: "text", text: message }],
+        },
+      });
+    }
+    if (errorInfo.reconnectCount > 0) {
+      logEntries.push({
+        type: "assistant",
+        message: {
+          content: [{ type: "text", text: `Reconnect attempts: ${errorInfo.reconnectCount}/${errorInfo.maxReconnects}` }],
+        },
+      });
+    }
+  }
+
+  // Check for MCP failures
+  const mcpFailures = mcpInfo.servers.filter(server => server.status === "failed").map(server => server.name);
+
+  const canonicalLogEntries = convertLegacyLogEntriesToCopilotEvents(logEntries, { sourceEngine: "codex" });
+
+  return {
+    markdown,
+    logEntries: canonicalLogEntries,
+    mcpFailures,
+    maxTurnsHit: false, // Codex doesn't have max-turns concept in logs
+  };
 }
 
 /**
@@ -456,5 +754,7 @@ if (typeof module !== "undefined" && module.exports) {
     formatCodexToolCall,
     formatCodexBashCall,
     extractMCPInitialization,
+    extractCodexErrorMessages,
+    extractCodexModel,
   };
 }

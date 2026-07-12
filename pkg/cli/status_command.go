@@ -1,34 +1,36 @@
 package cli
 
 import (
-	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
+	"charm.land/lipgloss/v2/tree"
 	"github.com/github/gh-aw/pkg/stringutil"
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/styles"
 	"github.com/github/gh-aw/pkg/workflow"
 )
 
 var statusLog = logger.New("cli:status_command")
 
-// WorkflowStatus represents the status of a single workflow for JSON output
+// WorkflowStatus represents the status of a single workflow for JSON output.
+// It embeds WorkflowListItem so that both list and status commands share the
+// same source of truth for the common workflow metadata fields.
 type WorkflowStatus struct {
-	Workflow      string   `json:"workflow" console:"header:Workflow"`
-	EngineID      string   `json:"engine_id" console:"header:Engine"`
-	Compiled      string   `json:"compiled" console:"header:Compiled"`
+	WorkflowListItem
 	Status        string   `json:"status" console:"header:Status"`
 	TimeRemaining string   `json:"time_remaining" console:"header:Time Remaining"`
-	Labels        []string `json:"labels,omitempty" console:"header:Labels,omitempty"`
-	On            any      `json:"on,omitempty" console:"-"`
+	Dependencies  []string `json:"dependencies,omitempty" console:"-"`
 	RunStatus     string   `json:"run_status,omitempty" console:"header:Run Status,omitempty"`
 	RunConclusion string   `json:"run_conclusion,omitempty" console:"header:Run Conclusion,omitempty"`
 }
@@ -38,17 +40,6 @@ type WorkflowStatus struct {
 // For CLI usage, use StatusWorkflows which handles output formatting.
 func GetWorkflowStatuses(pattern string, ref string, labelFilter string, repoOverride string) ([]WorkflowStatus, error) {
 	statusLog.Printf("Getting workflow statuses: pattern=%s, ref=%s, labelFilter=%s, repo=%s", pattern, ref, labelFilter, repoOverride)
-
-	mdFiles, err := getMarkdownWorkflowFiles("")
-	if err != nil {
-		statusLog.Printf("Failed to get markdown workflow files: %v", err)
-		return nil, fmt.Errorf("failed to get markdown workflow files: %w", err)
-	}
-
-	statusLog.Printf("Found %d markdown workflow files", len(mdFiles))
-	if len(mdFiles) == 0 {
-		return []WorkflowStatus{}, nil
-	}
 
 	// Get GitHub workflows data
 	statusLog.Print("Fetching GitHub workflow status")
@@ -72,6 +63,31 @@ func GetWorkflowStatuses(pattern string, ref string, labelFilter string, repoOve
 		}
 	}
 
+	// When --repo is specified, build statuses from GitHub API data only.
+	// Local markdown files are not available for a remote repository, so
+	// local-only fields (EngineID, Compiled, TimeRemaining, Labels, On) are
+	// omitted from the results.
+	if repoOverride != "" {
+		// Label metadata is not exposed by the GitHub Actions workflow API, so
+		// filtering by label is not supported when --repo is specified.
+		if labelFilter != "" {
+			return nil, errors.New("--label filter is not supported with --repo: label information is not available from the GitHub Actions API")
+		}
+		return buildRemoteWorkflowStatuses(pattern, githubWorkflows, latestRunsByWorkflow), nil
+	}
+
+	// Local path: discover markdown workflow files from the local filesystem.
+	mdFiles, err := getMarkdownWorkflowFiles("")
+	if err != nil {
+		statusLog.Printf("Failed to get markdown workflow files: %v", err)
+		return nil, fmt.Errorf("failed to get markdown workflow files: %w", err)
+	}
+
+	statusLog.Printf("Found %d markdown workflow files", len(mdFiles))
+	if len(mdFiles) == 0 {
+		return []WorkflowStatus{}, nil
+	}
+
 	// Build status list
 	var statuses []WorkflowStatus
 	for _, file := range mdFiles {
@@ -92,14 +108,8 @@ func GetWorkflowStatuses(pattern string, ref string, labelFilter string, repoOve
 		timeRemaining := "N/A"
 
 		if _, err := os.Stat(lockFile); err == nil {
-			// Check if up to date
-			mdStat, _ := os.Stat(file)
-			lockStat, _ := os.Stat(lockFile)
-			if mdStat.ModTime().After(lockStat.ModTime()) {
-				compiled = "No"
-			} else {
-				compiled = "Yes"
-			}
+			// Check if up to date using hash comparison
+			compiled = isCompiledUpToDate(file, lockFile)
 
 			// Extract stop-time from lock file
 			if stopTime := workflow.ExtractStopTimeFromLockFile(lockFile); stopTime != "" {
@@ -120,10 +130,13 @@ func GetWorkflowStatuses(pattern string, ref string, labelFilter string, repoOve
 		// Extract "on" field and labels from frontmatter
 		var onField any
 		var labels []string
+		var dependencies []string
 		if content, err := os.ReadFile(file); err == nil {
-			if result, err := parser.ExtractFrontmatterFromContent(string(content)); err == nil {
+			contentStr := string(content)
+			if result, err := parser.ExtractFrontmatterFromContent(contentStr); err == nil {
 				if result.Frontmatter != nil {
 					onField = result.Frontmatter["on"]
+					dependencies = extractWorkflowDependencies(contentStr, result.Frontmatter)
 					// Extract labels field if present
 					if labelsField, ok := result.Frontmatter["labels"]; ok {
 						if labelsArray, ok := labelsField.([]any); ok {
@@ -163,13 +176,16 @@ func GetWorkflowStatuses(pattern string, ref string, labelFilter string, repoOve
 
 		// Build status object
 		statuses = append(statuses, WorkflowStatus{
-			Workflow:      name,
-			EngineID:      agent,
-			Compiled:      compiled,
+			WorkflowListItem: WorkflowListItem{
+				Workflow: name,
+				EngineID: agent,
+				Compiled: compiled,
+				Labels:   labels,
+				On:       onField,
+			},
 			Status:        status,
 			TimeRemaining: timeRemaining,
-			Labels:        labels,
-			On:            onField,
+			Dependencies:  dependencies,
 			RunStatus:     runStatus,
 			RunConclusion: runConclusion,
 		})
@@ -178,12 +194,50 @@ func GetWorkflowStatuses(pattern string, ref string, labelFilter string, repoOve
 	return statuses, nil
 }
 
+// buildRemoteWorkflowStatuses constructs workflow statuses from GitHub API data when
+// --repo is specified. Local-only fields (EngineID, Compiled, TimeRemaining, Labels,
+// On) are not available for remote repositories and are omitted from results.
+func buildRemoteWorkflowStatuses(pattern string, githubWorkflows map[string]*GitHubWorkflow, latestRunsByWorkflow map[string]*WorkflowRun) []WorkflowStatus {
+	statuses := make([]WorkflowStatus, 0, len(githubWorkflows))
+	for name, wf := range githubWorkflows {
+		// Skip if pattern specified and doesn't match
+		if pattern != "" && !strings.Contains(strings.ToLower(name), strings.ToLower(pattern)) {
+			continue
+		}
+
+		status := wf.State
+		if wf.State == "disabled_manually" {
+			status = "disabled"
+		}
+
+		var runStatus, runConclusion string
+		if latestRunsByWorkflow != nil {
+			if run, exists := latestRunsByWorkflow[name]; exists {
+				runStatus = run.Status
+				runConclusion = run.Conclusion
+			}
+		}
+
+		statuses = append(statuses, WorkflowStatus{
+			// Remote workflow status only includes the workflow name here; the
+			// GitHub Actions API response does not provide list metadata fields.
+			WorkflowListItem: WorkflowListItem{
+				Workflow: name,
+			},
+			Status:        status,
+			RunStatus:     runStatus,
+			RunConclusion: runConclusion,
+		})
+	}
+	return statuses
+}
+
 func StatusWorkflows(pattern string, verbose bool, jsonOutput bool, ref string, labelFilter string, repoOverride string) error {
 	statusLog.Printf("Checking workflow status: pattern=%s, jsonOutput=%v, ref=%s, labelFilter=%s, repo=%s", pattern, jsonOutput, ref, labelFilter, repoOverride)
 	if verbose && !jsonOutput {
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Checking status of workflow files"))
 		if pattern != "" {
-			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Filtering by pattern: %s", pattern)))
+			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Filtering by pattern: "+pattern))
 		}
 	}
 
@@ -212,7 +266,7 @@ func StatusWorkflows(pattern string, verbose bool, jsonOutput bool, ref string, 
 		if err != nil {
 			return fmt.Errorf("failed to marshal JSON: %w", err)
 		}
-		fmt.Println(string(jsonBytes))
+		fmt.Fprintln(os.Stdout, string(jsonBytes))
 		return nil
 	}
 
@@ -224,6 +278,12 @@ func StatusWorkflows(pattern string, verbose bool, jsonOutput bool, ref string, 
 
 	// Render the table using struct-based rendering
 	fmt.Print(console.RenderStruct(statuses))
+	if verbose {
+		if dependenciesTree := renderWorkflowDependencyTree(statuses); dependenciesTree != "" {
+			fmt.Fprintln(os.Stderr)
+			fmt.Fprintln(os.Stderr, dependenciesTree)
+		}
+	}
 
 	return nil
 }
@@ -269,98 +329,148 @@ func calculateTimeRemaining(stopTimeStr string) string {
 	}
 }
 
-// StatusWorkflows shows status of workflows
-// getMarkdownWorkflowFiles finds all markdown files in .github/workflows directory
-func getMarkdownWorkflowFiles(workflowDir string) ([]string, error) {
-	// Use provided directory or default
-	workflowsDir := workflowDir
-	if workflowsDir == "" {
-		workflowsDir = getWorkflowsDir()
-	}
-
-	if _, err := os.Stat(workflowsDir); os.IsNotExist(err) {
-		return nil, fmt.Errorf("no %s directory found", workflowsDir)
-	}
-
-	// Find all markdown files in workflow directory
-	mdFiles, err := filepath.Glob(filepath.Join(workflowsDir, "*.md"))
-	if err != nil {
-		return nil, fmt.Errorf("failed to find workflow files: %w", err)
-	}
-
-	// Filter out README.md files
-	mdFiles = filterWorkflowFiles(mdFiles)
-
-	return mdFiles, nil
+// isCompiledUpToDate checks if a workflow's lock file is up to date with the current source
+// using hash-based comparison. Falls back to "Yes" when no hash is available (legacy lock files).
+func isCompiledUpToDate(workflowPath, lockFilePath string) string {
+	return isCompiledUpToDateWithCache(workflowPath, lockFilePath, parser.NewImportCache(""))
 }
 
-// Helper functions
-
-func extractWorkflowNameFromFile(filePath string) (string, error) {
-	content, err := os.ReadFile(filePath)
-	if err != nil {
-		return "", err
-	}
-
-	// Extract markdown content (excluding frontmatter)
-	result, err := parser.ExtractFrontmatterFromContent(string(content))
-	if err != nil {
-		return "", err
-	}
-
-	// Look for first H1 header
-	scanner := bufio.NewScanner(strings.NewReader(result.Markdown))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if strings.HasPrefix(line, "# ") {
-			return strings.TrimSpace(line[2:]), nil
+func extractWorkflowDependencies(content string, frontmatter map[string]any) []string {
+	unique := make(map[string]struct{})
+	addDependency := func(dependency string) {
+		normalized := normalizeWorkflowDependency(dependency)
+		if normalized != "" {
+			unique[normalized] = struct{}{}
 		}
 	}
 
-	// No H1 header found, generate default name from filename
-	baseName := filepath.Base(filePath)
-	baseName = strings.TrimSuffix(baseName, filepath.Ext(baseName))
-	baseName = strings.ReplaceAll(baseName, "-", " ")
+	if frontmatter != nil {
+		addDependenciesFromImports(frontmatter["imports"], addDependency)
+	}
 
-	// Capitalize first letter of each word
-	words := strings.Fields(baseName)
-	for i, word := range words {
-		if len(word) > 0 {
-			words[i] = strings.ToUpper(word[:1]) + word[1:]
+	includes, err := findIncludesInContent(content)
+	if err == nil {
+		for _, include := range includes {
+			addDependency(include)
 		}
 	}
 
-	return strings.Join(words, " "), nil
+	if len(unique) == 0 {
+		return nil
+	}
+
+	dependencies := make([]string, 0, len(unique))
+	for dependency := range unique {
+		dependencies = append(dependencies, dependency)
+	}
+	slices.Sort(dependencies)
+	return dependencies
 }
 
-// extractEngineIDFromFile extracts the engine ID from a workflow file's frontmatter
-func extractEngineIDFromFile(filePath string) string {
-	content, err := os.ReadFile(filePath)
+// addDependenciesFromImports collects dependency paths from supported imports formats:
+// string, []string, []any (string or object with "path"/"uses"), and object form
+// map[string]any with nested "aw" entries. The recursive call handles imports.aw
+// structures that mirror the parser's object-form import syntax.
+func addDependenciesFromImports(imports any, addDependency func(string)) {
+	switch value := imports.(type) {
+	case string:
+		addDependency(value)
+	case []string:
+		for _, item := range value {
+			addDependency(item)
+		}
+	case []any:
+		for _, item := range value {
+			switch importItem := item.(type) {
+			case string:
+				addDependency(importItem)
+			case map[string]any:
+				if uses, ok := importItem["uses"].(string); ok {
+					addDependency(uses)
+				} else if path, ok := importItem["path"].(string); ok {
+					addDependency(path)
+				}
+			}
+		}
+	case map[string]any:
+		// Object form: imports: { aw: [...] }
+		if aw, ok := value["aw"]; ok {
+			addDependenciesFromImports(aw, addDependency)
+			return
+		}
+		// Allow direct single-object form for resilience.
+		if uses, ok := value["uses"].(string); ok {
+			addDependency(uses)
+		} else if path, ok := value["path"].(string); ok {
+			addDependency(path)
+		}
+	}
+}
+
+func normalizeWorkflowDependency(dependency string) string {
+	dependency = strings.TrimSpace(dependency)
+	if dependency == "" {
+		return ""
+	}
+	if path, _, ok := strings.Cut(dependency, "#"); ok {
+		return strings.TrimSpace(path)
+	}
+	return dependency
+}
+
+func renderWorkflowDependencyTree(statuses []WorkflowStatus) string {
+	root := tree.Root("Workflow Dependencies")
+	hasDependencies := false
+
+	for _, status := range statuses {
+		if len(status.Dependencies) == 0 {
+			continue
+		}
+		hasDependencies = true
+
+		workflowNode := tree.Root(status.Workflow)
+		for _, dependency := range status.Dependencies {
+			workflowNode.Child(dependency)
+		}
+		root.Child(workflowNode)
+	}
+
+	if !hasDependencies {
+		return ""
+	}
+
+	return root.
+		Enumerator(tree.RoundedEnumerator).
+		EnumeratorStyle(styles.TreeEnumerator).
+		ItemStyle(styles.TreeNode).
+		String()
+}
+
+// isCompiledUpToDateWithCache is the same as isCompiledUpToDate but accepts a shared
+// ImportCache so callers that check multiple workflows can avoid creating a new cache
+// on every call.
+func isCompiledUpToDateWithCache(workflowPath, lockFilePath string, cache *parser.ImportCache) string {
+	lockContent, err := os.ReadFile(lockFilePath)
 	if err != nil {
-		return "" // Return empty string if file cannot be read
+		return "No"
 	}
 
-	// Parse frontmatter
-	result, err := parser.ExtractFrontmatterFromContent(string(content))
+	metadata, _, err := workflow.ExtractMetadataFromLockFile(string(lockContent))
+	if err != nil || metadata == nil || metadata.FrontmatterHash == "" {
+		// Legacy lock file without a hash — assume compiled to avoid false negatives
+		return "Yes"
+	}
+
+	currentHash, err := parser.ComputeFrontmatterHashFromFile(workflowPath, cache)
 	if err != nil {
-		return "" // Return empty string if frontmatter cannot be parsed
+		statusLog.Printf("Failed to compute frontmatter hash for %s: %v", workflowPath, err)
+		return "Yes"
 	}
 
-	// Use the workflow package's extractEngineConfig to handle both string and object formats
-	compiler := &workflow.Compiler{}
-	engineSetting, engineConfig := compiler.ExtractEngineConfig(result.Frontmatter)
-
-	// If engine is specified, return the ID from the config
-	if engineConfig != nil && engineConfig.ID != "" {
-		return engineConfig.ID
+	if currentHash == metadata.FrontmatterHash {
+		return "Yes"
 	}
-
-	// If we have an engine setting string, return it
-	if engineSetting != "" {
-		return engineSetting
-	}
-
-	return "copilot" // Default engine
+	return "No"
 }
 
 // fetchLatestRunsByRef fetches the latest workflow run for each workflow from a specific ref (branch or tag)
@@ -390,7 +500,8 @@ func fetchLatestRunsByRef(ref string, repoOverride string, verbose bool) (map[st
 		// Extract detailed error information including exit code and stderr
 		var exitCode int
 		var stderr string
-		if exitErr, ok := err.(*exec.ExitError); ok {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
 			exitCode = exitErr.ExitCode()
 			stderr = string(exitErr.Stderr)
 			statusLog.Printf("gh run list command failed with exit code %d. Command: gh %v", exitCode, args)
@@ -419,7 +530,7 @@ func fetchLatestRunsByRef(ref string, repoOverride string, verbose bool) (map[st
 		if !verbose {
 			spinner.Stop()
 		}
-		return nil, fmt.Errorf("gh run list returned empty output")
+		return nil, errors.New("gh run list returned empty output")
 	}
 
 	// Validate JSON before unmarshaling
@@ -427,7 +538,7 @@ func fetchLatestRunsByRef(ref string, repoOverride string, verbose bool) (map[st
 		if !verbose {
 			spinner.Stop()
 		}
-		return nil, fmt.Errorf("gh run list returned invalid JSON")
+		return nil, errors.New("gh run list returned invalid JSON")
 	}
 
 	var runs []WorkflowRun

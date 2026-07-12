@@ -6,6 +6,72 @@
  * Provides common repository parsing, validation, and resolution logic
  */
 
+const { globPatternToRegex } = require("./glob_pattern_helpers.cjs");
+const { ERR_VALIDATION } = require("./error_codes.cjs");
+
+// ============================================================================
+// Type Definitions
+// ============================================================================
+
+/**
+ * Parsed repository owner and name
+ * @typedef {Object} RepoParts
+ * @property {string} owner - Repository owner (organization or user)
+ * @property {string} repo - Repository name
+ */
+
+/**
+ * Result of repository validation
+ * @typedef {Object} RepoValidationResult
+ * @property {boolean} valid - Whether the repository is allowed
+ * @property {string|null} error - Error message if validation failed, null otherwise
+ * @property {string} qualifiedRepo - Fully qualified repository slug (owner/repo)
+ */
+
+/**
+ * Successful result from resolveAndValidateRepo
+ * @typedef {Object} RepoResolutionSuccess
+ * @property {true} success - Always true for success
+ * @property {string} repo - Fully qualified repository slug (owner/repo)
+ * @property {RepoParts} repoParts - Parsed owner and repo components
+ */
+
+/**
+ * Failed result from resolveAndValidateRepo
+ * @typedef {Object} RepoResolutionError
+ * @property {false} success - Always false for error
+ * @property {string} error - Error message describing why resolution failed
+ */
+
+/**
+ * Union type for resolveAndValidateRepo result
+ * @typedef {RepoResolutionSuccess | RepoResolutionError} RepoResolutionResult
+ */
+
+/**
+ * Result of resolveTargetRepoConfig
+ * @typedef {Object} TargetRepoConfig
+ * @property {string} defaultTargetRepo - Default target repository slug
+ * @property {Set<string>} allowedRepos - Set of allowed repository patterns
+ */
+
+/**
+ * Handler configuration object with repository settings
+ * @typedef {Object} HandlerRepoConfig
+ * @property {string} [target-repo] - Configured target repository
+ * @property {string[]|string} [allowed_repos] - Allowed repositories (array or comma-separated)
+ */
+
+/**
+ * Message item that may contain a repo field
+ * @typedef {Object} MessageItemWithRepo
+ * @property {string} [repo] - Optional repository slug override
+ */
+
+// ============================================================================
+// Functions
+// ============================================================================
+
 /**
  * Parse the allowed repos from config value (array or comma-separated string)
  * @param {string[]|string|undefined} allowedReposValue - Allowed repos from config (array or comma-separated string)
@@ -30,7 +96,7 @@ function parseAllowedRepos(allowedReposValue) {
 
 /**
  * Get the default target repository
- * @param {Object} [config] - Optional config object with target-repo field
+ * @param {HandlerRepoConfig | import('./types/handler-factory').HandlerConfig} [config] - Optional config object with target-repo field
  * @returns {string} Repository slug in "owner/repo" format
  */
 function getDefaultTargetRepo(config) {
@@ -43,8 +109,43 @@ function getDefaultTargetRepo(config) {
   if (targetRepoSlug) {
     return targetRepoSlug;
   }
-  // Fall back to context repo
-  return `${context.repo.owner}/${context.repo.repo}`;
+  // Fall back to context repo (only available in github-script or shim-provided context)
+  if (typeof context !== "undefined" && context.repo?.owner && context.repo?.repo) {
+    return `${context.repo.owner}/${context.repo.repo}`;
+  }
+  // Fall back to GITHUB_REPOSITORY env var (available in standalone daemon mode)
+  const githubRepo = process.env.GITHUB_REPOSITORY;
+  if (githubRepo) {
+    return githubRepo;
+  }
+  return "";
+}
+
+/**
+ * Check if a qualified repo matches any allowed repo pattern.
+ * Supports exact matches and wildcard patterns using glob syntax:
+ *   - "*" matches any repository
+ *   - "github/*" matches any repository in the "github" org
+ *   - "STAR/gh-aw" (where STAR is *) matches "gh-aw" in any org
+ * @param {string} qualifiedRepo - Fully qualified repo slug "owner/repo"
+ * @param {Set<string>} allowedRepos - Set of allowed repo patterns
+ * @returns {boolean}
+ */
+function isRepoAllowed(qualifiedRepo, allowedRepos) {
+  // Fast path: exact match
+  if (allowedRepos.has(qualifiedRepo)) {
+    return true;
+  }
+  // Check for wildcard patterns
+  for (const pattern of allowedRepos) {
+    if (pattern === "*") {
+      return true;
+    }
+    if (pattern.includes("*") && globPatternToRegex(pattern, { pathMode: true, caseSensitive: true }).test(qualifiedRepo)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -52,10 +153,11 @@ function getDefaultTargetRepo(config) {
  * If repo is a bare name (no slash), it is automatically qualified with the
  * default repo's organization (e.g., "gh-aw" becomes "github/gh-aw" if
  * the default repo is "github/something").
+ * Allowed repos support wildcard patterns (e.g., "github/*", "*").
  * @param {string} repo - Repository slug to validate (can be "owner/repo" or just "repo")
  * @param {string} defaultRepo - Default target repository
- * @param {Set<string>} allowedRepos - Set of explicitly allowed repos
- * @returns {{valid: boolean, error: string|null, qualifiedRepo: string}}
+ * @param {Set<string>} allowedRepos - Set of explicitly allowed repo patterns
+ * @returns {RepoValidationResult}
  */
 function validateRepo(repo, defaultRepo, allowedRepos) {
   // If repo is a bare name (no slash), qualify it with the default repo's org
@@ -67,12 +169,27 @@ function validateRepo(repo, defaultRepo, allowedRepos) {
     }
   }
 
+  // Wildcard default repo allows any target repo, but still require a valid owner/repo slug
+  if (defaultRepo === "*") {
+    const parsed = parseRepoSlug(qualifiedRepo);
+    if (!parsed) {
+      return {
+        valid: false,
+        error: `Repository '${repo}' is not a valid 'owner/repo' slug.`,
+        qualifiedRepo,
+      };
+    }
+    // Normalize to a fully-qualified slug to honor the contract of RepoValidationResult
+    qualifiedRepo = `${parsed.owner}/${parsed.repo}`;
+    return { valid: true, error: null, qualifiedRepo };
+  }
+
   // Default repo is always allowed
   if (qualifiedRepo === defaultRepo) {
     return { valid: true, error: null, qualifiedRepo };
   }
-  // Check if it's in the allowed repos list
-  if (allowedRepos.has(qualifiedRepo)) {
+  // Check if it's in the allowed repos list (supports wildcards)
+  if (isRepoAllowed(qualifiedRepo, allowedRepos)) {
     return { valid: true, error: null, qualifiedRepo };
   }
   return {
@@ -85,7 +202,7 @@ function validateRepo(repo, defaultRepo, allowedRepos) {
 /**
  * Parse owner and repo from a repository slug
  * @param {string} repoSlug - Repository slug in "owner/repo" format
- * @returns {{owner: string, repo: string}|null}
+ * @returns {RepoParts|null}
  */
 function parseRepoSlug(repoSlug) {
   const parts = repoSlug.split("/");
@@ -98,8 +215,8 @@ function parseRepoSlug(repoSlug) {
 /**
  * Resolve target repository configuration from handler config
  * Combines parsing of allowed-repos and resolution of default target repo
- * @param {Object} config - Handler configuration object
- * @returns {{defaultTargetRepo: string, allowedRepos: Set<string>}}
+ * @param {HandlerRepoConfig | import('./types/handler-factory').HandlerConfig} config - Handler configuration object
+ * @returns {TargetRepoConfig}
  */
 function resolveTargetRepoConfig(config) {
   const defaultTargetRepo = getDefaultTargetRepo(config);
@@ -113,23 +230,35 @@ function resolveTargetRepoConfig(config) {
 /**
  * Resolve and validate target repository from a message item
  * Combines repo resolution, validation, and parsing into a single function
- * @param {Object} item - Message item that may contain a repo field
+ * @param {MessageItemWithRepo} item - Message item that may contain a repo field
  * @param {string} defaultTargetRepo - Default target repository slug
  * @param {Set<string>} allowedRepos - Set of allowed repository slugs
  * @param {string} operationType - Type of operation (e.g., "comment", "pull request", "issue") for error messages
- * @returns {{success: true, repo: string, repoParts: {owner: string, repo: string}}|{success: false, error: string}}
+ * @returns {RepoResolutionResult}
  */
 function resolveAndValidateRepo(item, defaultTargetRepo, allowedRepos, operationType) {
-  // Determine target repository for this operation
-  const itemRepo = item.repo ? String(item.repo).trim() : defaultTargetRepo;
+  // Normalize the default target repo (may be empty if not configured)
+  const trimmedDefaultTargetRepo = defaultTargetRepo ? String(defaultTargetRepo).trim() : "";
+
+  // Determine target repository for this operation, allowing item.repo to override
+  const rawItemRepo = item && item.repo != null ? String(item.repo).trim() : "";
+  const itemRepo = rawItemRepo || trimmedDefaultTargetRepo;
+
+  // If we still don't have a repo after considering overrides, treat as configuration/environment issue
+  if (!itemRepo) {
+    return {
+      success: false,
+      error: `Unable to determine target repository for ${operationType}. Set GH_AW_TARGET_REPO_SLUG, ensure GITHUB_REPOSITORY is available, or configure target-repo in safe-outputs settings.`,
+    };
+  }
 
   // Validate the repository is allowed
-  const repoValidation = validateRepo(itemRepo, defaultTargetRepo, allowedRepos);
+  const repoValidation = validateRepo(itemRepo, trimmedDefaultTargetRepo, allowedRepos);
   if (!repoValidation.valid) {
     // When valid is false, error is guaranteed to be non-null
     const errorMessage = repoValidation.error;
     if (!errorMessage) {
-      throw new Error("Internal error: repoValidation.error should not be null when valid is false");
+      throw new Error(`${ERR_VALIDATION}: Internal error: repoValidation.error should not be null when valid is false`);
     }
     return {
       success: false,
@@ -156,11 +285,54 @@ function resolveAndValidateRepo(item, defaultTargetRepo, allowedRepos, operation
   };
 }
 
+/**
+ * Validate a target repository for cross-repository operations.
+ * Shared utility for handlers that accept user-supplied target repositories;
+ * must be called before any API interaction with the cross-repo target.
+ * This named function makes cross-repo validation intent explicit and
+ * allows conformance checks to verify SEC-005 compliance by file.
+ * @param {string} repo - Repository slug to validate (can be "owner/repo" or just "repo")
+ * @param {string} defaultRepo - Default (always-allowed) target repository
+ * @param {Set<string>} allowedRepos - Set of explicitly allowed repo patterns
+ * @returns {RepoValidationResult}
+ */
+function validateTargetRepo(repo, defaultRepo, allowedRepos) {
+  return validateRepo(repo, defaultRepo, allowedRepos);
+}
+
+/**
+ * Resolve the execution owner/repo pair for maintenance scripts.
+ *
+ * In the SideRepoOps pattern a hosting repo manages workflows that operate on a
+ * separate target repository.  When `GH_AW_TARGET_REPO_SLUG` is set to a valid
+ * "owner/repo" slug the maintenance scripts should operate against that repo
+ * instead of the workflow execution context (`context.repo`).
+ *
+ * Throws when `GH_AW_TARGET_REPO_SLUG` is present but not in exact "owner/repo" format
+ * to prevent silently operating against the wrong repository.
+ *
+ * @returns {{ owner: string, repo: string }}
+ */
+function resolveExecutionOwnerRepo() {
+  const targetRepoSlug = process.env.GH_AW_TARGET_REPO_SLUG;
+  if (targetRepoSlug) {
+    const parsed = parseRepoSlug(targetRepoSlug);
+    if (!parsed) {
+      throw new Error(`Invalid GH_AW_TARGET_REPO_SLUG: "${targetRepoSlug}". Expected exact "owner/repo" format (one slash, non-empty on both sides).`);
+    }
+    return parsed;
+  }
+  return { owner: context.repo.owner, repo: context.repo.repo };
+}
+
 module.exports = {
   parseAllowedRepos,
   getDefaultTargetRepo,
+  isRepoAllowed,
   validateRepo,
+  validateTargetRepo,
   parseRepoSlug,
   resolveTargetRepoConfig,
   resolveAndValidateRepo,
+  resolveExecutionOwnerRepo,
 };

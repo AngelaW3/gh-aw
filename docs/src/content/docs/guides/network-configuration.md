@@ -23,21 +23,7 @@ network:
 
 ## Available Ecosystems
 
-| Ecosystem | Includes | Use For |
-|-----------|----------|---------|
-| `defaults` | Certificates, JSON schema, Ubuntu mirrors | All workflows (required) |
-| `python` | PyPI, conda, pythonhosted.org | Python packages |
-| `node` | npm, yarn, pnpm, Node.js | JavaScript/TypeScript |
-| `go` | proxy.golang.org, sum.golang.org | Go modules |
-| `containers` | Docker Hub, GHCR, Quay, GCR, MCR | Container images |
-| `java` | Maven, Gradle | Java dependencies |
-| `dotnet` | NuGet | .NET packages |
-| `ruby` | RubyGems, Bundler | Ruby gems |
-| `rust` | crates.io | Rust crates |
-| `github` | githubusercontent.com | GitHub resources |
-| `terraform` | HashiCorp registry | Terraform modules |
-| `playwright` | Browser downloads | Web testing |
-| `linux-distros` | Debian, Ubuntu, Alpine | Linux packages |
+For the full list of ecosystem identifiers and the domains they include, see the [Ecosystem Identifiers reference](/gh-aw/reference/network/#ecosystem-identifiers).
 
 ## Common Configuration Patterns
 
@@ -80,12 +66,12 @@ network:
 ```
 
 **Wildcard pattern behavior:**
+
 - `*.example.com` matches `sub.example.com`, `deep.nested.example.com`, and `example.com`
 - Only single wildcards at the start are supported (e.g., `*.*.example.com` is invalid)
 
 > [!TIP]
 > Both `example.com` and `*.example.com` match subdomains. Use wildcards when you want to explicitly document that subdomain access is expected.
-
 
 ## Protocol-Specific Filtering
 
@@ -97,26 +83,74 @@ network:
   allowed:
     - defaults
     - "https://secure.api.example.com"   # HTTPS-only
-    - "http://legacy.internal.com"       # HTTP-only (legacy systems)
+    - "http://legacy.internal.com"       # HTTP-only
     - "example.org"                      # Both protocols (default)
 sandbox:
   agent: awf  # Firewall enabled
 ```
 
-**Use Cases:**
-- **HTTPS-only**: External APIs, production services
-- **HTTP-only**: Legacy internal systems, development endpoints
-- **Mixed**: Gradual HTTP → HTTPS migration
-
 **Validation:** Invalid protocols (e.g., `ftp://`) are rejected at compile time.
 
 See [Network Permissions - Protocol-Specific Filtering](/gh-aw/reference/network/#protocol-specific-domain-filtering) for complete details.
+
+## Strict Mode and Ecosystem Identifiers
+
+Workflows use [strict mode](/gh-aw/reference/frontmatter/#strict-mode-strict) by default, which enforces ecosystem identifiers instead of individual domains for security. This applies to all engines.
+
+````yaml
+# ❌ Rejected in strict mode
+network:
+  allowed:
+    - "pypi.org"       # Error: use 'python' ecosystem instead
+    - "npmjs.org"      # Error: use 'node' ecosystem instead
+
+# ✅ Accepted in strict mode
+network:
+  allowed:
+    - python           # Ecosystem identifier
+    - node             # Ecosystem identifier
+````
+
+### Error Messages
+
+When strict mode rejects a domain that belongs to a known ecosystem, the error message suggests the ecosystem identifier:
+
+````text
+error: strict mode: network domains must be from known ecosystems (e.g., 'defaults',
+'python', 'node') for all engines in strict mode. Custom domains are not allowed for
+security. Did you mean: 'pypi.org' belongs to ecosystem 'python'?
+````
+
+When strict mode rejects a custom domain:
+
+````text
+error: strict mode: network domains must be from known ecosystems (e.g., 'defaults',
+'python', 'node') for all engines in strict mode. Custom domains are not allowed for
+security. Set 'strict: false' to use custom domains.
+````
+
+### Using Custom Domains
+
+To use custom domains (domains not in known ecosystems), disable strict mode:
+
+````yaml
+---
+strict: false    # Required for custom domains
+network:
+  allowed:
+    - python           # Ecosystem identifier
+    - "api.example.com"  # Custom domain (only allowed with strict: false)
+---
+````
+
+**Security Note**: Custom domains bypass ecosystem validation. Only disable strict mode when necessary and ensure you trust the custom domains you allow.
 
 ## Security Best Practices
 
 1. **Start minimal** - Only add ecosystems you actually use
 2. **Use ecosystem identifiers** - Don't list individual domains (use `python` instead of `pypi.org`, `files.pythonhosted.org`, etc.)
-3. **Add incrementally** - Start with `defaults`, add ecosystems as needed based on firewall denials
+3. **Keep strict mode enabled** - Provides enhanced security validation (enabled by default)
+4. **Add incrementally** - Start with `defaults`, add ecosystems as needed based on firewall denials
 
 ## Troubleshooting Firewall Blocking
 
@@ -144,5 +178,6 @@ View complete ecosystem domain lists in the [ecosystem domains source](https://g
 ## Related Documentation
 
 - [Network Permissions Reference](/gh-aw/reference/network/) - Complete network configuration reference
+- [Playwright Reference](/gh-aw/reference/playwright/) - Browser automation and network requirements
 - [Security Guide](/gh-aw/introduction/architecture/) - Security best practices
 - [Troubleshooting](/gh-aw/troubleshooting/common-issues/) - Common issues and solutions

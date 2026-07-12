@@ -24,7 +24,7 @@ Labels help organize and triage issues for better project management. Use labels
 ### Priority Labels (optional)
 - **priority-high** - Critical issues requiring immediate attention
 - **priority-medium** - Important but not urgent
-- **priority-low** - Nice-to-have improvements
+- **priority-low** - Lower-priority improvements
 
 ### Component Labels (optional, choose multiple if needed)
 - **cli** - Command-line interface
@@ -38,6 +38,10 @@ Labels help organize and triage issues for better project management. Use labels
 - **plan** - Planning issue with sub-tasks
 - **ai-inspected** - Issue reviewed by AI workflow
 - **smoke-copilot** - Smoke test results
+
+### Domain Labels (used by scheduled workflows)
+- **constraint-solving** - Constraint solving problems and algorithms (used by Constraint Solving POTD workflow)
+- **problem-of-the-day** - Problem of the day (used by Constraint Solving POTD workflow)
 
 ### Status Labels
 - **good first issue** - Suitable for new contributors
@@ -108,8 +112,9 @@ Type: bug, enhancement, documentation, question, testing
 Priority: priority-high, priority-medium, priority-low
 Component: cli, workflow, mcp, actions, engine, automation
 Workflow: ai-generated, plan, ai-inspected, smoke-copilot
+Domain: constraint-solving, problem-of-the-day
 Status: good first issue, dependencies
-```text
+```
 
 This taxonomy provides clear filtering while avoiding label sprawl. Use GitHub's issue search to combine labels effectively:
 - `is:issue is:open label:bug label:priority-high` - Critical bugs
@@ -124,7 +129,7 @@ Analysis of the repository (as of December 2024) shows:
 - **Total open issues**: 35
 - **Issues with `plan`**: 16 (45.7%)
 - **Issues with `ai-generated`**: 16 (45.7%)
-- **Perfect overlap**: All `plan` issues also have `ai-generated`
+- **100% overlap**: All `plan` issues also have `ai-generated`
 - **Unlabeled issues**: 0 (100% labeled)
 
 ### Key Findings

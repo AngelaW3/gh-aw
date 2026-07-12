@@ -33,7 +33,7 @@ func TestEnsureDefaultMCPGatewayConfig(t *testing.T) {
 				assert.Equal(t, string(constants.DefaultMCPGatewayVersion), wd.SandboxConfig.MCP.Version, "Version should be default")
 				assert.Equal(t, int(DefaultMCPGatewayPort), wd.SandboxConfig.MCP.Port, "Port should be default")
 				assert.Equal(t, constants.DefaultMCPGatewayPayloadDir, wd.SandboxConfig.MCP.PayloadDir, "PayloadDir should be default")
-				assert.Len(t, wd.SandboxConfig.MCP.Mounts, 3, "Should have 3 default mounts")
+				assert.Len(t, wd.SandboxConfig.MCP.Mounts, 4, "Should have 4 default mounts")
 			},
 		},
 		{
@@ -111,10 +111,11 @@ func TestEnsureDefaultMCPGatewayConfig(t *testing.T) {
 				},
 			},
 			validate: func(t *testing.T, wd *WorkflowData) {
-				assert.Len(t, wd.SandboxConfig.MCP.Mounts, 3, "Should have 3 default mounts")
+				assert.Len(t, wd.SandboxConfig.MCP.Mounts, 4, "Should have 4 default mounts")
 				assert.Contains(t, wd.SandboxConfig.MCP.Mounts, "/opt:/opt:ro", "Should have /opt mount")
 				assert.Contains(t, wd.SandboxConfig.MCP.Mounts, "/tmp:/tmp:rw", "Should have /tmp mount")
 				assert.Contains(t, wd.SandboxConfig.MCP.Mounts, "${GITHUB_WORKSPACE}:${GITHUB_WORKSPACE}:rw", "Should have GITHUB_WORKSPACE mount")
+				assert.Contains(t, wd.SandboxConfig.MCP.Mounts, "${RUNNER_TEMP}/gh-aw/safeoutputs:${RUNNER_TEMP}/gh-aw/safeoutputs:rw", "Should have safeoutputs mount")
 			},
 		},
 		{
@@ -132,6 +133,27 @@ func TestEnsureDefaultMCPGatewayConfig(t *testing.T) {
 			validate: func(t *testing.T, wd *WorkflowData) {
 				assert.Len(t, wd.SandboxConfig.MCP.Mounts, 1, "Should preserve custom mounts")
 				assert.Equal(t, "/custom:/mount:ro", wd.SandboxConfig.MCP.Mounts[0], "Custom mount should be preserved")
+			},
+		},
+		{
+			name: "adds safeoutputs mount to custom mounts when upload assets enabled",
+			workflowData: &WorkflowData{
+				SandboxConfig: &SandboxConfig{
+					MCP: &MCPGatewayRuntimeConfig{
+						Container: "custom-container",
+						Version:   "v1.0.0",
+						Port:      8080,
+						Mounts:    []string{"/custom:/mount:ro"},
+					},
+				},
+				SafeOutputs: &SafeOutputsConfig{
+					UploadAssets: &UploadAssetsConfig{},
+				},
+			},
+			validate: func(t *testing.T, wd *WorkflowData) {
+				assert.Len(t, wd.SandboxConfig.MCP.Mounts, 2, "Should preserve custom mount and add safeoutputs mount")
+				assert.Contains(t, wd.SandboxConfig.MCP.Mounts, "/custom:/mount:ro", "Custom mount should be preserved")
+				assert.Contains(t, wd.SandboxConfig.MCP.Mounts, safeOutputsMount, "Safeoutputs mount should be present")
 			},
 		},
 		{
@@ -165,6 +187,38 @@ func TestEnsureDefaultMCPGatewayConfig(t *testing.T) {
 				assert.Equal(t, "/custom/payloads", wd.SandboxConfig.MCP.PayloadDir, "Custom payloadDir should be preserved")
 			},
 		},
+		{
+			name: "preserves payloadPathPrefix when specified",
+			workflowData: &WorkflowData{
+				SandboxConfig: &SandboxConfig{
+					MCP: &MCPGatewayRuntimeConfig{
+						Container:         "custom-container",
+						Version:           "v1.0.0",
+						Port:              8080,
+						PayloadPathPrefix: "/workspace/payloads",
+					},
+				},
+			},
+			validate: func(t *testing.T, wd *WorkflowData) {
+				assert.Equal(t, "/workspace/payloads", wd.SandboxConfig.MCP.PayloadPathPrefix, "PayloadPathPrefix should be preserved")
+			},
+		},
+		{
+			name: "preserves payloadSizeThreshold when specified",
+			workflowData: &WorkflowData{
+				SandboxConfig: &SandboxConfig{
+					MCP: &MCPGatewayRuntimeConfig{
+						Container:            "custom-container",
+						Version:              "v1.0.0",
+						Port:                 8080,
+						PayloadSizeThreshold: 1048576, // 1MB
+					},
+				},
+			},
+			validate: func(t *testing.T, wd *WorkflowData) {
+				assert.Equal(t, 1048576, wd.SandboxConfig.MCP.PayloadSizeThreshold, "PayloadSizeThreshold should be preserved")
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -187,7 +241,7 @@ func TestBuildMCPGatewayConfig(t *testing.T) {
 			expected:     nil,
 		},
 		{
-			name: "sandbox disabled",
+			name: "agent sandbox disabled - MCP gateway still enabled",
 			workflowData: &WorkflowData{
 				SandboxConfig: &SandboxConfig{
 					Agent: &AgentSandboxConfig{
@@ -195,16 +249,23 @@ func TestBuildMCPGatewayConfig(t *testing.T) {
 					},
 				},
 			},
-			expected: nil,
+			expected: &MCPGatewayRuntimeConfig{
+				Port:                 int(DefaultMCPGatewayPort),
+				Domain:               "${MCP_GATEWAY_DOMAIN}",
+				APIKey:               "${MCP_GATEWAY_API_KEY}",
+				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
+				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+			},
 		},
 		{
 			name:         "creates default gateway config",
 			workflowData: &WorkflowData{},
 			expected: &MCPGatewayRuntimeConfig{
-				Port:       int(DefaultMCPGatewayPort),
-				Domain:     "${MCP_GATEWAY_DOMAIN}",
-				APIKey:     "${MCP_GATEWAY_API_KEY}",
-				PayloadDir: "${MCP_GATEWAY_PAYLOAD_DIR}",
+				Port:                 int(DefaultMCPGatewayPort),
+				Domain:               "${MCP_GATEWAY_DOMAIN}",
+				APIKey:               "${MCP_GATEWAY_API_KEY}",
+				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
+				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
 			},
 		},
 		{
@@ -217,10 +278,187 @@ func TestBuildMCPGatewayConfig(t *testing.T) {
 				},
 			},
 			expected: &MCPGatewayRuntimeConfig{
-				Port:       int(DefaultMCPGatewayPort),
-				Domain:     "${MCP_GATEWAY_DOMAIN}",
-				APIKey:     "${MCP_GATEWAY_API_KEY}",
-				PayloadDir: "${MCP_GATEWAY_PAYLOAD_DIR}",
+				Port:                 int(DefaultMCPGatewayPort),
+				Domain:               "${MCP_GATEWAY_DOMAIN}",
+				APIKey:               "${MCP_GATEWAY_API_KEY}",
+				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
+				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+			},
+		},
+		{
+			name: "with custom payloadPathPrefix",
+			workflowData: &WorkflowData{
+				SandboxConfig: &SandboxConfig{
+					MCP: &MCPGatewayRuntimeConfig{
+						PayloadPathPrefix: "/workspace/payloads",
+					},
+				},
+			},
+			expected: &MCPGatewayRuntimeConfig{
+				Port:                 int(DefaultMCPGatewayPort),
+				Domain:               "${MCP_GATEWAY_DOMAIN}",
+				APIKey:               "${MCP_GATEWAY_API_KEY}",
+				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
+				PayloadPathPrefix:    "/workspace/payloads",
+				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+			},
+		},
+		{
+			name: "with custom payloadSizeThreshold",
+			workflowData: &WorkflowData{
+				SandboxConfig: &SandboxConfig{
+					MCP: &MCPGatewayRuntimeConfig{
+						PayloadSizeThreshold: 1048576, // 1MB
+					},
+				},
+			},
+			expected: &MCPGatewayRuntimeConfig{
+				Port:                 int(DefaultMCPGatewayPort),
+				Domain:               "${MCP_GATEWAY_DOMAIN}",
+				APIKey:               "${MCP_GATEWAY_API_KEY}",
+				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
+				PayloadSizeThreshold: 1048576,
+			},
+		},
+		{
+			name: "uses default payloadSizeThreshold when not specified",
+			workflowData: &WorkflowData{
+				SandboxConfig: &SandboxConfig{
+					MCP: &MCPGatewayRuntimeConfig{
+						// PayloadSizeThreshold not specified
+					},
+				},
+			},
+			expected: &MCPGatewayRuntimeConfig{
+				Port:                 int(DefaultMCPGatewayPort),
+				Domain:               "${MCP_GATEWAY_DOMAIN}",
+				APIKey:               "${MCP_GATEWAY_API_KEY}",
+				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
+				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+			},
+		},
+		{
+			name: "propagates trustedBots from frontmatter config",
+			workflowData: &WorkflowData{
+				SandboxConfig: &SandboxConfig{
+					MCP: &MCPGatewayRuntimeConfig{
+						TrustedBots: []string{"github-actions[bot]", "copilot-swe-agent[bot]"},
+					},
+				},
+			},
+			expected: &MCPGatewayRuntimeConfig{
+				Port:                 int(DefaultMCPGatewayPort),
+				Domain:               "${MCP_GATEWAY_DOMAIN}",
+				APIKey:               "${MCP_GATEWAY_API_KEY}",
+				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
+				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+				TrustedBots:          []string{"github-actions[bot]", "copilot-swe-agent[bot]"},
+			},
+		},
+		{
+			name: "propagates custom keepaliveInterval from frontmatter config",
+			workflowData: &WorkflowData{
+				SandboxConfig: &SandboxConfig{
+					MCP: &MCPGatewayRuntimeConfig{
+						KeepaliveInterval: 300,
+					},
+				},
+			},
+			expected: &MCPGatewayRuntimeConfig{
+				Port:                 int(DefaultMCPGatewayPort),
+				Domain:               "${MCP_GATEWAY_DOMAIN}",
+				APIKey:               "${MCP_GATEWAY_API_KEY}",
+				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
+				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+				KeepaliveInterval:    300,
+			},
+		},
+		{
+			name: "propagates disabled keepaliveInterval (-1) from frontmatter config",
+			workflowData: &WorkflowData{
+				SandboxConfig: &SandboxConfig{
+					MCP: &MCPGatewayRuntimeConfig{
+						KeepaliveInterval: -1,
+					},
+				},
+			},
+			expected: &MCPGatewayRuntimeConfig{
+				Port:                 int(DefaultMCPGatewayPort),
+				Domain:               "${MCP_GATEWAY_DOMAIN}",
+				APIKey:               "${MCP_GATEWAY_API_KEY}",
+				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
+				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+				KeepaliveInterval:    -1,
+			},
+		},
+		{
+			name: "propagates session-timeout from engine config",
+			workflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID:                "copilot",
+					MCPSessionTimeout: "4h",
+				},
+				SandboxConfig: &SandboxConfig{},
+			},
+			expected: &MCPGatewayRuntimeConfig{
+				Port:                 int(DefaultMCPGatewayPort),
+				Domain:               "${MCP_GATEWAY_DOMAIN}",
+				APIKey:               "${MCP_GATEWAY_API_KEY}",
+				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
+				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+				SessionTimeout:       "4h",
+			},
+		},
+		{
+			name: "empty session-timeout when engine config is nil",
+			workflowData: &WorkflowData{
+				SandboxConfig: &SandboxConfig{},
+			},
+			expected: &MCPGatewayRuntimeConfig{
+				Port:                 int(DefaultMCPGatewayPort),
+				Domain:               "${MCP_GATEWAY_DOMAIN}",
+				APIKey:               "${MCP_GATEWAY_API_KEY}",
+				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
+				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+				SessionTimeout:       "",
+			},
+		},
+		{
+			name: "propagates tool-timeout from engine config",
+			workflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID:             "copilot",
+					MCPToolTimeout: "2m",
+				},
+				SandboxConfig: &SandboxConfig{},
+			},
+			expected: &MCPGatewayRuntimeConfig{
+				Port:                 int(DefaultMCPGatewayPort),
+				Domain:               "${MCP_GATEWAY_DOMAIN}",
+				APIKey:               "${MCP_GATEWAY_API_KEY}",
+				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
+				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+				ToolTimeout:          "2m",
+			},
+		},
+		{
+			name: "propagates both session-timeout and tool-timeout from engine config",
+			workflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID:                "copilot",
+					MCPSessionTimeout: "4h",
+					MCPToolTimeout:    "5m",
+				},
+				SandboxConfig: &SandboxConfig{},
+			},
+			expected: &MCPGatewayRuntimeConfig{
+				Port:                 int(DefaultMCPGatewayPort),
+				Domain:               "${MCP_GATEWAY_DOMAIN}",
+				APIKey:               "${MCP_GATEWAY_API_KEY}",
+				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
+				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+				SessionTimeout:       "4h",
+				ToolTimeout:          "5m",
 			},
 		},
 	}
@@ -236,6 +474,12 @@ func TestBuildMCPGatewayConfig(t *testing.T) {
 				assert.Equal(t, tt.expected.Domain, result.Domain, "Domain should match")
 				assert.Equal(t, tt.expected.APIKey, result.APIKey, "APIKey should match")
 				assert.Equal(t, tt.expected.PayloadDir, result.PayloadDir, "PayloadDir should match")
+				assert.Equal(t, tt.expected.PayloadPathPrefix, result.PayloadPathPrefix, "PayloadPathPrefix should match")
+				assert.Equal(t, tt.expected.PayloadSizeThreshold, result.PayloadSizeThreshold, "PayloadSizeThreshold should match")
+				assert.Equal(t, tt.expected.TrustedBots, result.TrustedBots, "TrustedBots should match")
+				assert.Equal(t, tt.expected.KeepaliveInterval, result.KeepaliveInterval, "KeepaliveInterval should match")
+				assert.Equal(t, tt.expected.SessionTimeout, result.SessionTimeout, "SessionTimeout should match")
+				assert.Equal(t, tt.expected.ToolTimeout, result.ToolTimeout, "ToolTimeout should match")
 			}
 		})
 	}
@@ -258,7 +502,7 @@ func TestIsSandboxDisabled(t *testing.T) {
 			expected:     false,
 		},
 		{
-			name: "sandbox disabled",
+			name: "agent sandbox disabled - isSandboxDisabled always returns false (deprecated)",
 			workflowData: &WorkflowData{
 				SandboxConfig: &SandboxConfig{
 					Agent: &AgentSandboxConfig{
@@ -266,7 +510,7 @@ func TestIsSandboxDisabled(t *testing.T) {
 					},
 				},
 			},
-			expected: true,
+			expected: false, // isSandboxDisabled() always returns false now (deprecated)
 		},
 		{
 			name: "sandbox enabled",
@@ -292,6 +536,61 @@ func TestIsSandboxDisabled(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			result := isSandboxDisabled(tt.workflowData)
 			assert.Equal(t, tt.expected, result, "isSandboxDisabled result should match expected")
+		})
+	}
+}
+
+func TestIsAgentSandboxDisabled(t *testing.T) {
+	tests := []struct {
+		name         string
+		workflowData *WorkflowData
+		expected     bool
+	}{
+		{
+			name:         "nil workflow data",
+			workflowData: nil,
+			expected:     false,
+		},
+		{
+			name:         "nil sandbox config",
+			workflowData: &WorkflowData{},
+			expected:     false,
+		},
+		{
+			name: "agent sandbox disabled",
+			workflowData: &WorkflowData{
+				SandboxConfig: &SandboxConfig{
+					Agent: &AgentSandboxConfig{
+						Disabled: true,
+					},
+				},
+			},
+			expected: true,
+		},
+		{
+			name: "agent sandbox enabled",
+			workflowData: &WorkflowData{
+				SandboxConfig: &SandboxConfig{
+					Agent: &AgentSandboxConfig{
+						Disabled: false,
+					},
+				},
+			},
+			expected: false,
+		},
+		{
+			name: "nil agent config",
+			workflowData: &WorkflowData{
+				SandboxConfig: &SandboxConfig{},
+			},
+			expected: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := isAgentSandboxDisabled(tt.workflowData)
+			assert.Equal(t, tt.expected, result, "isAgentSandboxDisabled result should match expected")
 		})
 	}
 }

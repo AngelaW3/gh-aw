@@ -5,6 +5,11 @@ package parser
 import (
 	"strings"
 	"testing"
+
+	"github.com/cli/go-gh/v2/pkg/api"
+	"github.com/github/gh-aw/pkg/errorutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestDownloadFileFromGitHubRESTClient tests the REST client-based file download
@@ -142,6 +147,102 @@ func TestResolveIncludePathWithWorkflowSpec(t *testing.T) {
 	}
 }
 
+// skipOnAuthError skips the test if the error indicates missing authentication.
+func skipOnAuthError(t *testing.T, err error) {
+	t.Helper()
+	if err == nil {
+		return
+	}
+	errStr := err.Error()
+	if strings.Contains(errStr, "auth") || strings.Contains(errStr, "forbidden") || strings.Contains(errStr, "authentication token not found") {
+		t.Skip("Skipping test due to authentication requirements")
+	}
+}
+
+// TestCheckRemoteSymlink verifies that checkRemoteSymlink correctly classifies
+// directories, files, and nonexistent paths when called against the GitHub Contents API.
+func TestCheckRemoteSymlink(t *testing.T) {
+	client, err := api.DefaultRESTClient()
+	if err != nil {
+		skipOnAuthError(t, err)
+		t.Fatalf("Failed to create REST client: %v", err)
+	}
+
+	tests := []struct {
+		name        string
+		dirPath     string
+		wantSymlink bool
+		wantErr     bool
+	}{
+		{
+			name:        "directory is not a symlink",
+			dirPath:     "Global",
+			wantSymlink: false,
+			wantErr:     false,
+		},
+		{
+			name:        "regular file is not a symlink",
+			dirPath:     "Go.gitignore",
+			wantSymlink: false,
+			wantErr:     false,
+		},
+		{
+			name:        "nonexistent path returns error",
+			dirPath:     "nonexistent-path-xyz",
+			wantSymlink: false,
+			wantErr:     true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			target, isSymlink, err := checkRemoteSymlink(client, "github", "gitignore", tt.dirPath, "main")
+			if err != nil {
+				skipOnAuthError(t, err)
+				if !tt.wantErr {
+					t.Fatalf("Unexpected error for path %q: %v", tt.dirPath, err)
+				}
+				if tt.dirPath == "nonexistent-path-xyz" {
+					assert.True(t, errorutil.IsNotFoundError(err), "Expected a not-found error, got: %v", err)
+				}
+				return
+			}
+
+			assert.False(t, tt.wantErr, "Expected error for path %q but got none", tt.dirPath)
+			assert.Equal(t, tt.wantSymlink, isSymlink, "Symlink mismatch for path %q (target=%q)", tt.dirPath, target)
+		})
+	}
+}
+
+// TestResolveRemoteSymlinksNoSymlinks verifies that resolveRemoteSymlinks walks all
+// directory components of a real path and returns "no symlinks found" when none exist.
+func TestResolveRemoteSymlinksNoSymlinks(t *testing.T) {
+	// "Global/Perl.gitignore" is a real path in github/gitignore with no symlinks
+	client, err := api.DefaultRESTClient()
+	if err != nil {
+		skipOnAuthError(t, err)
+		return
+	}
+	_, err = resolveRemoteSymlinks(client, "github", "gitignore", "Global/Perl.gitignore", "main")
+	require.Error(t, err, "Expected error when no symlinks found")
+	skipOnAuthError(t, err)
+
+	assert.Contains(t, err.Error(), "no symlinks found", "Should indicate no symlinks were found in path")
+}
+
+// TestDownloadFileFromGitHubSymlinkRoute verifies that downloading a nonexistent file
+// through a real directory triggers the symlink resolution fallback and ultimately
+// returns the original fetch error (not a panic or hang).
+func TestDownloadFileFromGitHubSymlinkRoute(t *testing.T) {
+	// Use a path through a real directory but with a nonexistent file.
+	// This triggers: 404 -> symlink resolution -> "no symlinks found" -> original error.
+	_, err := downloadFileFromGitHub("github", "gitignore", "Global/nonexistent-file-xyz123.gitignore", "main")
+	require.Error(t, err, "Expected error for nonexistent file")
+	skipOnAuthError(t, err)
+
+	assert.Contains(t, err.Error(), "failed to fetch file content", "Should return the original fetch failure")
+}
+
 // TestDownloadIncludeFromWorkflowSpecWithCache tests caching behavior
 func TestDownloadIncludeFromWorkflowSpecWithCache(t *testing.T) {
 	cache := NewImportCache(t.TempDir())
@@ -174,4 +275,47 @@ func TestDownloadIncludeFromWorkflowSpecWithCache(t *testing.T) {
 	// Note: This might not be the same if SHA resolution failed
 	t.Logf("First download path: %s", path1)
 	t.Logf("Second download path: %s", path2)
+}
+
+// TestDownloadFileFromGitHubUnauthenticated verifies that downloadFileFromGitHub
+// falls back to raw URL / git-based download when api.DefaultRESTClient() fails because
+// no auth token is available. This reproduces the scenario that occurs when running
+// gh aw add inside an agentic workflow without gh CLI credentials configured.
+func TestDownloadFileFromGitHubUnauthenticated(t *testing.T) {
+	// Clear all GitHub auth tokens to simulate the agentic-workflow environment
+	// where gh auth is not configured.
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("GITHUB_ENTERPRISE_TOKEN", "")
+	t.Setenv("GH_ENTERPRISE_TOKEN", "")
+
+	owner := "github"
+	repo := "gitignore"
+	path := "Go.gitignore"
+	ref := "main"
+
+	content, err := downloadFileFromGitHub(owner, repo, path, ref)
+	// If the REST client unexpectedly succeeds (e.g., gh config file has a token),
+	// that is also fine – the point is that the file is returned without error.
+	if err != nil {
+		// Skip only when the network or git executable is genuinely unavailable.
+		// Avoid matching on "git" alone because it would also match "gitignore".
+		errStr := err.Error()
+		if strings.Contains(errStr, `executable file not found`) ||
+			strings.Contains(errStr, "failed to clone repository") ||
+			strings.Contains(errStr, "connection refused") ||
+			strings.Contains(errStr, "no route to host") ||
+			strings.Contains(errStr, "dial tcp") {
+			t.Skipf("Skipping test: download fallback unavailable (%v)", err)
+		}
+		t.Fatalf("Expected successful download via raw URL / git fallback for public repo, got: %v", err)
+	}
+
+	require.NotEmpty(t, content, "downloaded content should not be empty")
+
+	// Sanity-check: Go.gitignore should contain typical Go patterns
+	contentStr := string(content)
+	assert.True(t,
+		strings.Contains(contentStr, "*.exe") || strings.Contains(contentStr, "# Binaries"),
+		"Go.gitignore content looks unexpected: %s", contentStr[:min(len(contentStr), 200)])
 }

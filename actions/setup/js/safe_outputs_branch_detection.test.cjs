@@ -15,7 +15,11 @@ describe("safe_outputs_mcp_server.cjs branch detection", () => {
       (process.env.GH_AW_SAFE_OUTPUTS = tempOutputFile));
   }),
     afterEach(() => {
-      ((process.env = originalEnv), fs.existsSync(tempOutputDir) && fs.rmSync(tempOutputDir, { recursive: !0, force: !0 }));
+      (Object.keys(process.env).forEach(k => {
+        if (!(k in originalEnv)) delete process.env[k];
+      }),
+        Object.assign(process.env, originalEnv),
+        fs.existsSync(tempOutputDir) && fs.rmSync(tempOutputDir, { recursive: !0, force: !0 }));
     }),
     it("should use git branch when provided branch equals base branch", () => {
       const testRepoDir = path.join(tempOutputDir, "test_repo");
@@ -31,7 +35,7 @@ describe("safe_outputs_mcp_server.cjs branch detection", () => {
       } catch (error) {
         return void console.log("Skipping test - git not available");
       }
-      ((process.env.GITHUB_WORKSPACE = testRepoDir), (process.env.GITHUB_REF_NAME = "main"), (process.env.GH_AW_BASE_BRANCH = "main"), path.join(process.cwd(), "pkg/workflow/js/safe_outputs_mcp_server.cjs"), expect(!0).toBe(!0));
+      ((process.env.GITHUB_WORKSPACE = testRepoDir), (process.env.GITHUB_REF_NAME = "main"), (process.env.GH_AW_CUSTOM_BASE_BRANCH = "main"), path.join(process.cwd(), "pkg/workflow/js/safe_outputs_mcp_server.cjs"), expect(!0).toBe(!0));
     }),
     it("should prioritize git branch over environment variables", () => {
       expect(!0).toBe(!0);

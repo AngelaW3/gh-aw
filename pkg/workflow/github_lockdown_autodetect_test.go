@@ -13,15 +13,14 @@ import (
 
 func TestGitHubLockdownAutodetection(t *testing.T) {
 	tests := []struct {
-		name               string
-		workflow           string
-		expectedDetectStep bool
-		expectedLockdown   string // "auto" means use step output expression, "true" means hardcoded true, "false" means not present
-		expectIfCondition  bool   // true if step should have if: condition
-		description        string
+		name                    string
+		workflow                string
+		expectedGuardPolicy     string // "auto" means from step outputs, "static" means hardcoded, "none" means no guard-policy
+		expectAutoDetectionStep bool   // true if automatic detection step should be present
+		description             string
 	}{
 		{
-			name: "Auto-determination enabled when lockdown not specified",
+			name: "Automatic detection when guard policy not specified",
 			workflow: `---
 on: issues
 engine: copilot
@@ -33,15 +32,14 @@ tools:
 
 # Test Workflow
 
-Test automatic lockdown determination.
+Test that automatic guard policy detection is enabled when guard policy is not specified.
 `,
-			expectedDetectStep: true,
-			expectedLockdown:   "auto",
-			expectIfCondition:  true,
-			description:        "When lockdown is not specified, determination step should be added with if condition",
+			expectedGuardPolicy:     "auto",
+			expectAutoDetectionStep: true,
+			description:             "When guard policy is not specified, automatic detection step should be present with env var refs",
 		},
 		{
-			name: "No auto-determination when lockdown explicitly set to true",
+			name: "Lockdown enabled when explicitly set to true",
 			workflow: `---
 on: issues
 engine: copilot
@@ -56,34 +54,33 @@ tools:
 
 Test with explicit lockdown enabled.
 `,
-			expectedDetectStep: false,
-			expectedLockdown:   "true",
-			expectIfCondition:  false,
-			description:        "When lockdown is explicitly true, no determination step and lockdown should be hardcoded",
+			expectedGuardPolicy:     "auto",
+			expectAutoDetectionStep: true,
+			description:             "When lockdown is explicitly true but no guard policy, auto detection step should still run",
 		},
 		{
-			name: "No auto-determination when lockdown explicitly set to false",
+			name: "No auto detection when guard policy explicitly configured",
 			workflow: `---
 on: issues
 engine: copilot
 tools:
   github:
     mode: local
-    lockdown: false
+    repos: "all"
+    min-integrity: approved
     toolsets: [default]
 ---
 
 # Test Workflow
 
-Test with explicit lockdown disabled.
+Test with explicit guard policy configured.
 `,
-			expectedDetectStep: false,
-			expectedLockdown:   "false",
-			expectIfCondition:  false,
-			description:        "When lockdown is explicitly false, no determination step and no lockdown setting",
+			expectedGuardPolicy:     "static",
+			expectAutoDetectionStep: false,
+			description:             "When guard policy is explicitly configured, no auto detection step",
 		},
 		{
-			name: "Auto-determination with remote mode",
+			name: "Automatic detection with remote mode when not specified",
 			workflow: `---
 on: issues
 engine: copilot
@@ -95,12 +92,11 @@ tools:
 
 # Test Workflow
 
-Test auto-determination with remote GitHub MCP.
+Test that remote mode uses automatic detection when guard policy not specified.
 `,
-			expectedDetectStep: true,
-			expectedLockdown:   "auto",
-			expectIfCondition:  true,
-			description:        "Auto-determination should work with remote mode",
+			expectedGuardPolicy:     "auto",
+			expectAutoDetectionStep: true,
+			description:             "Remote mode without explicit guard policy should use automatic detection",
 		},
 	}
 
@@ -133,50 +129,55 @@ Test auto-determination with remote GitHub MCP.
 			}
 			yaml := string(lockContent)
 
-			// Check if detection step is present
-			detectStepPresent := strings.Contains(yaml, "Determine automatic lockdown mode for GitHub MCP server") &&
-				strings.Contains(yaml, "determine-automatic-lockdown") &&
-				strings.Contains(yaml, "determine_automatic_lockdown.cjs")
+			// Check for automatic detection step based on expectation
+			hasDetectionStep := strings.Contains(yaml, "Determine automatic lockdown") &&
+				strings.Contains(yaml, "determine-automatic-lockdown")
 
-			if detectStepPresent != tt.expectedDetectStep {
-				t.Errorf("%s: Detection step presence = %v, want %v", tt.description, detectStepPresent, tt.expectedDetectStep)
+			if tt.expectAutoDetectionStep && !hasDetectionStep {
+				t.Errorf("%s: Expected automatic detection step but it was not found", tt.description)
+			}
+			if !tt.expectAutoDetectionStep && hasDetectionStep {
+				t.Errorf("%s: Did not expect automatic detection step but it was found", tt.description)
 			}
 
-			// Check if the step has the if condition when expected
-			if tt.expectIfCondition && detectStepPresent {
-				if !strings.Contains(yaml, "TOKEN_CHECK: ${{ secrets.GH_AW_GITHUB_MCP_SERVER_TOKEN }}") {
-					t.Errorf("%s: Expected env var for GH_AW_GITHUB_MCP_SERVER_TOKEN", tt.description)
+			// Check guard policy configuration based on expected value
+			switch tt.expectedGuardPolicy {
+			case "static":
+				// Should have hardcoded guard policy values (not env var refs)
+				hasStaticGuardPolicy := strings.Contains(yaml, `"guard-policies"`) &&
+					!strings.Contains(yaml, `$GITHUB_MCP_GUARD_MIN_INTEGRITY`)
+				if !hasStaticGuardPolicy {
+					t.Errorf("%s: Expected static guard policy but not found", tt.description)
 				}
-				if !strings.Contains(yaml, "if: env.TOKEN_CHECK != ''") {
-					t.Errorf("%s: Expected if condition checking TOKEN_CHECK env var", tt.description)
-				}
-			}
-
-			// Check lockdown configuration based on expected value
-			switch tt.expectedLockdown {
 			case "auto":
-				// Should use step output expression
-				if !strings.Contains(yaml, "steps.determine-automatic-lockdown.outputs.lockdown") {
-					t.Errorf("%s: Expected lockdown to use step output expression", tt.description)
+				// Should use step output env vars for guard policies
+				hasGuardEnvVars := strings.Contains(yaml, "GITHUB_MCP_GUARD_MIN_INTEGRITY") &&
+					strings.Contains(yaml, "GITHUB_MCP_GUARD_REPOS")
+				if !hasGuardEnvVars {
+					t.Errorf("%s: Expected guard policy env vars from step output", tt.description)
 				}
-			case "true":
-				// Should have hardcoded GITHUB_LOCKDOWN_MODE=1 or X-MCP-Lockdown: true
-				hasDockerLockdown := strings.Contains(yaml, `"GITHUB_LOCKDOWN_MODE": "1"`)
-				hasRemoteLockdown := strings.Contains(yaml, "X-MCP-Lockdown") && strings.Contains(yaml, "\"true\"")
-				if !hasDockerLockdown && !hasRemoteLockdown {
-					t.Errorf("%s: Expected hardcoded lockdown setting", tt.description)
+				// Should reference step outputs in Start MCP Gateway env
+				hasStepOutputRef := strings.Contains(yaml, "steps.determine-automatic-lockdown.outputs.min_integrity") &&
+					strings.Contains(yaml, "steps.determine-automatic-lockdown.outputs.repos")
+				if !hasStepOutputRef {
+					t.Errorf("%s: Expected step output references in Start MCP Gateway env", tt.description)
 				}
-			case "false":
-				// Should not have GITHUB_LOCKDOWN_MODE or X-MCP-Lockdown
-				if strings.Contains(yaml, "GITHUB_LOCKDOWN_MODE") || strings.Contains(yaml, "X-MCP-Lockdown") {
-					t.Errorf("%s: Expected no lockdown setting", tt.description)
+			case "none":
+				// Should not have guard policy at all
+				if strings.Contains(yaml, `"guard-policies"`) {
+					t.Errorf("%s: Expected no guard policy but found one", tt.description)
 				}
+			}
+
+			// Verify lockdown is no longer automatically set from step output
+			if strings.Contains(yaml, "steps.determine-automatic-lockdown.outputs.lockdown") {
+				t.Errorf("%s: lockdown output should no longer be automatically emitted from step", tt.description)
 			}
 		})
 	}
 }
 
-func TestGitHubLockdownAutodetectionClaudeEngine(t *testing.T) {
+func TestGitHubLockdownExplicitOnlyClaudeEngine(t *testing.T) {
 	workflow := `---
 on: issues
 engine: claude
@@ -188,11 +189,11 @@ tools:
 
 # Test Workflow
 
-Test automatic lockdown determination with Claude.
+Test that Claude engine has no automatic lockdown determination.
 `
 
 	// Create temporary directory for test
-	tmpDir, err := os.MkdirTemp("", "lockdown-autodetect-claude-test-*")
+	tmpDir, err := os.MkdirTemp("", "lockdown-explicit-claude-test-*")
 	if err != nil {
 		t.Fatalf("Failed to create temp dir: %v", err)
 	}
@@ -218,24 +219,24 @@ Test automatic lockdown determination with Claude.
 	}
 	yaml := string(lockContent)
 
-	// Check if detection step is present
-	detectStepPresent := strings.Contains(yaml, "Determine automatic lockdown mode for GitHub MCP server") &&
+	// Verify automatic detection step is present (guard policy not explicitly set)
+	detectStepPresent := strings.Contains(yaml, "Determine automatic lockdown mode for GitHub MCP Server") &&
 		strings.Contains(yaml, "determine-automatic-lockdown")
 
 	if !detectStepPresent {
-		t.Error("Determination step should be present for Claude engine")
+		t.Error("Determination step should be present for Claude engine when guard policy not explicitly set")
 	}
 
-	// Check if the step has the if condition
-	if !strings.Contains(yaml, "TOKEN_CHECK: ${{ secrets.GH_AW_GITHUB_MCP_SERVER_TOKEN }}") {
-		t.Error("Expected env var for GH_AW_GITHUB_MCP_SERVER_TOKEN in determination step")
+	// Check that guard policy env vars are referenced (not lockdown)
+	if !strings.Contains(yaml, "GITHUB_MCP_GUARD_MIN_INTEGRITY") {
+		t.Error("Expected GITHUB_MCP_GUARD_MIN_INTEGRITY env var for Claude engine")
 	}
-	if !strings.Contains(yaml, "if: env.TOKEN_CHECK != ''") {
-		t.Error("Expected if condition checking TOKEN_CHECK env var in determination step")
+	if !strings.Contains(yaml, "GITHUB_MCP_GUARD_REPOS") {
+		t.Error("Expected GITHUB_MCP_GUARD_REPOS env var for Claude engine")
 	}
 
-	// Check if lockdown uses step output expression
-	if !strings.Contains(yaml, "steps.determine-automatic-lockdown.outputs.lockdown") {
-		t.Error("Expected lockdown to use step output expression for Claude engine")
+	// Verify lockdown is no longer automatically set from step output
+	if strings.Contains(yaml, "steps.determine-automatic-lockdown.outputs.lockdown") {
+		t.Error("lockdown output should no longer be automatically emitted from step")
 	}
 }

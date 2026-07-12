@@ -3,201 +3,55 @@
 package parser
 
 import (
-	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/goccy/go-yaml"
+	"github.com/stretchr/testify/assert"
 )
 
-func TestExtractYAMLError(t *testing.T) {
-	tests := []struct {
-		name                  string
-		err                   error
-		frontmatterLineOffset int
-		expectedLine          int
-		expectedColumn        int
-		expectedMessage       string
-	}{
-		{
-			name:                  "yaml line error",
-			err:                   errors.New("yaml: line 7: mapping values are not allowed in this context"),
-			frontmatterLineOffset: 1,
-			expectedLine:          7, // 7 + 1 - 1 = 7
-			expectedColumn:        0, // No column info provided in string format
-			expectedMessage:       "mapping values are not allowed in this context",
-		},
-		{
-			name:                  "yaml line error with frontmatter offset",
-			err:                   errors.New("yaml: line 3: found character that cannot start any token"),
-			frontmatterLineOffset: 5,
-			expectedLine:          7, // 3 + 5 - 1 = 7
-			expectedColumn:        0, // No column info provided in string format
-			expectedMessage:       "found character that cannot start any token",
-		},
-		{
-			name:                  "non-yaml error",
-			err:                   errors.New("some other error"),
-			frontmatterLineOffset: 1,
-			expectedLine:          0,
-			expectedColumn:        0,
-			expectedMessage:       "some other error",
-		},
-		{
-			name:                  "yaml error with different message format",
-			err:                   errors.New("yaml: line 15: found unexpected end of stream"),
-			frontmatterLineOffset: 2,
-			expectedLine:          16, // 15 + 2 - 1 = 16
-			expectedColumn:        0,  // No column info provided in string format
-			expectedMessage:       "found unexpected end of stream",
-		},
-		{
-			name:                  "yaml error with indentation issue",
-			err:                   errors.New("yaml: line 4: bad indentation of a mapping entry"),
-			frontmatterLineOffset: 1,
-			expectedLine:          4, // 4 + 1 - 1 = 4
-			expectedColumn:        0, // No column info provided in string format
-			expectedMessage:       "bad indentation of a mapping entry",
-		},
-		{
-			name:                  "yaml error with duplicate key",
-			err:                   errors.New("yaml: line 6: found duplicate key"),
-			frontmatterLineOffset: 3,
-			expectedLine:          8, // 6 + 3 - 1 = 8
-			expectedColumn:        0, // No column info provided in string format
-			expectedMessage:       "found duplicate key",
-		},
-		{
-			name:                  "yaml error with complex format",
-			err:                   errors.New("yaml: line 12: did not find expected ',' or ']'"),
-			frontmatterLineOffset: 0,
-			expectedLine:          11, // 12 + 0 - 1 = 11
-			expectedColumn:        0,  // No column info provided in string format
-			expectedMessage:       "did not find expected ',' or ']'",
-		},
-		{
-			name:                  "yaml unmarshal error multiline",
-			err:                   errors.New("yaml: unmarshal errors:\n  line 4: mapping key \"permissions\" already defined at line 2"),
-			frontmatterLineOffset: 1,
-			expectedLine:          4, // 4 + 1 - 1 = 4
-			expectedColumn:        0, // No column info provided in string format
-			expectedMessage:       "mapping key \"permissions\" already defined at line 2",
-		},
-		{
-			name:                  "yaml error with flow mapping",
-			err:                   errors.New("yaml: line 8: did not find expected ',' or '}'"),
-			frontmatterLineOffset: 1,
-			expectedLine:          8, // 8 + 1 - 1 = 8
-			expectedColumn:        0, // No column info provided in string format
-			expectedMessage:       "did not find expected ',' or '}'",
-		},
-		{
-			name:                  "yaml error with invalid character",
-			err:                   errors.New("yaml: line 5: found character that cannot start any token"),
-			frontmatterLineOffset: 0,
-			expectedLine:          4, // 5 + 0 - 1 = 4
-			expectedColumn:        0, // No column info provided in string format
-			expectedMessage:       "found character that cannot start any token",
-		},
-		{
-			name:                  "yaml error with unmarshal type issue",
-			err:                   errors.New("yaml: line 3: cannot unmarshal !!str `yes_please` into bool"),
-			frontmatterLineOffset: 2,
-			expectedLine:          4, // 3 + 2 - 1 = 4
-			expectedColumn:        0, // No column info provided in string format
-			expectedMessage:       "cannot unmarshal !!str `yes_please` into bool",
-		},
-		{
-			name:                  "yaml complex unmarshal error with nested line info",
-			err:                   errors.New("yaml: unmarshal errors:\n  line 7: found unexpected end of stream\n  line 9: mapping values are not allowed in this context"),
-			frontmatterLineOffset: 1,
-			expectedLine:          7, // First line 7 + 1 - 1 = 7
-			expectedColumn:        0, // No column info provided in string format
-			expectedMessage:       "found unexpected end of stream",
-		},
-		{
-			name:                  "yaml error with column information greater than 1",
-			err:                   errors.New("yaml: line 5: column 12: invalid character at position"),
-			frontmatterLineOffset: 1,
-			expectedLine:          5, // 5 + 1 - 1 = 5
-			expectedColumn:        12,
-			expectedMessage:       "invalid character at position",
-		},
-		{
-			name:                  "yaml error with high column number",
-			err:                   errors.New("yaml: line 3: column 45: unexpected token found"),
-			frontmatterLineOffset: 2,
-			expectedLine:          4, // 3 + 2 - 1 = 4
-			expectedColumn:        45,
-			expectedMessage:       "unexpected token found",
-		},
-		{
-			name:                  "yaml error with column 1 explicitly specified",
-			err:                   errors.New("yaml: line 8: column 1: mapping values not allowed in this context"),
-			frontmatterLineOffset: 0,
-			expectedLine:          7, // 8 + 0 - 1 = 7
-			expectedColumn:        1,
-			expectedMessage:       "mapping values not allowed in this context",
-		},
-		{
-			name:                  "yaml error with medium column position",
-			err:                   errors.New("yaml: line 2: column 23: found character that cannot start any token"),
-			frontmatterLineOffset: 3,
-			expectedLine:          4, // 2 + 3 - 1 = 4
-			expectedColumn:        23,
-			expectedMessage:       "found character that cannot start any token",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			line, column, message := ExtractYAMLError(tt.err, tt.frontmatterLineOffset)
-
-			if line != tt.expectedLine {
-				t.Errorf("Expected line %d, got %d", tt.expectedLine, line)
-			}
-			if column != tt.expectedColumn {
-				t.Errorf("Expected column %d, got %d", tt.expectedColumn, column)
-			}
-			if message != tt.expectedMessage {
-				t.Errorf("Expected message '%s', got '%s'", tt.expectedMessage, message)
-			}
-		})
-	}
-}
-
-// TestExtractYAMLErrorWithGoccyErrors tests extraction from actual goccy/go-yaml errors
-func TestExtractYAMLErrorWithGoccyErrors(t *testing.T) {
+// TestFormatYAMLError tests the new FormatYAMLError function that uses yaml.FormatError()
+func TestFormatYAMLError(t *testing.T) {
 	tests := []struct {
 		name                  string
 		yamlContent           string
 		frontmatterLineOffset int
-		expectedMinLine       int // Use min line since exact line may vary
-		expectedMinColumn     int // Use min column since exact column may vary
-		expectValidLocation   bool
+		expectedLineCol       string // Expected [line:col] format in output
+		expectSourceContext   bool   // Should contain source code lines with | markers
+		expectVisualPointer   bool   // Should contain visual ^ pointer
 	}{
 		{
-			name:                  "goccy invalid syntax",
-			yamlContent:           "invalid: yaml: content",
+			name:                  "invalid mapping with offset 1",
+			yamlContent:           "invalid: yaml: syntax",
 			frontmatterLineOffset: 1,
-			expectedMinLine:       1, // Should be >= frontmatterLineOffset
-			expectedMinColumn:     5, // Should have a valid column
-			expectValidLocation:   true,
+			expectedLineCol:       "[1:10]",
+			expectSourceContext:   true,
+			expectVisualPointer:   true,
 		},
 		{
-			name:                  "goccy indentation error",
+			name:                  "invalid mapping with offset 5",
+			yamlContent:           "invalid: yaml: syntax",
+			frontmatterLineOffset: 5,
+			expectedLineCol:       "[5:10]",
+			expectSourceContext:   true,
+			expectVisualPointer:   true,
+		},
+		{
+			name:                  "indentation error",
 			yamlContent:           "name: test\n  invalid_indentation: here",
-			frontmatterLineOffset: 2,
-			expectedMinLine:       2, // Should be >= frontmatterLineOffset
-			expectedMinColumn:     1, // Should have a valid column
-			expectValidLocation:   true,
+			frontmatterLineOffset: 3,
+			expectedLineCol:       "[3:",
+			expectSourceContext:   true,
+			expectVisualPointer:   true,
 		},
 		{
-			name:                  "goccy duplicate key",
+			name:                  "duplicate key",
 			yamlContent:           "name: test\nname: duplicate",
-			frontmatterLineOffset: 0,
-			expectedMinLine:       0, // Should be >= frontmatterLineOffset (could be 0 for some cases)
-			expectedMinColumn:     1, // Should have a valid column
-			expectValidLocation:   true,
+			frontmatterLineOffset: 2,
+			expectedLineCol:       "[3:1]",
+			expectSourceContext:   true,
+			expectVisualPointer:   true,
 		},
 	}
 
@@ -212,69 +66,283 @@ func TestExtractYAMLErrorWithGoccyErrors(t *testing.T) {
 				return
 			}
 
-			line, column, message := ExtractYAMLError(err, tt.frontmatterLineOffset)
+			// Format the error with the new function
+			formatted := FormatYAMLError(err, tt.frontmatterLineOffset, tt.yamlContent)
 
-			if tt.expectValidLocation {
-				if line < tt.expectedMinLine {
-					t.Errorf("Expected line >= %d, got %d", tt.expectedMinLine, line)
-				}
-				if column < tt.expectedMinColumn {
-					t.Errorf("Expected column >= %d, got %d", tt.expectedMinColumn, column)
-				}
-				if message == "" {
-					t.Errorf("Expected non-empty message")
-				}
-			} else {
-				if line != 0 || column != 0 {
-					t.Errorf("Expected no location (0,0) when location unknown, got (%d,%d)", line, column)
+			// Check for expected [line:col] format
+			if !strings.Contains(formatted, tt.expectedLineCol) {
+				t.Errorf("Expected output to contain '%s', got:\n%s", tt.expectedLineCol, formatted)
+			}
+
+			// Check for source context (lines with | markers)
+			if tt.expectSourceContext && !strings.Contains(formatted, "|") {
+				t.Errorf("Expected output to contain source context with '|' markers, got:\n%s", formatted)
+			}
+
+			// Check for visual pointer
+			if tt.expectVisualPointer && !strings.Contains(formatted, "^") {
+				t.Errorf("Expected output to contain visual pointer '^', got:\n%s", formatted)
+			}
+
+			// Verify "already defined at" references also have adjusted line numbers
+			if strings.Contains(formatted, "already defined at") {
+				if tt.frontmatterLineOffset > 1 && strings.Contains(formatted, "already defined at [1:") {
+					t.Errorf("Expected 'already defined at' line numbers to be adjusted, got:\n%s", formatted)
 				}
 			}
 
-			t.Logf("YAML: %q -> Line: %d, Column: %d, Message: %s", tt.yamlContent, line, column, message)
+			t.Logf("Formatted error:\n%s", formatted)
 		})
 	}
 }
 
-// TestExtractYAMLErrorUnknownLocation tests that 0,0 is returned when location is unknown
-func TestExtractYAMLErrorUnknownLocation(t *testing.T) {
+// TestFormatYAMLErrorAdjustment specifically tests line number adjustment
+func TestFormatYAMLErrorAdjustment(t *testing.T) {
+	yamlContent := "name: test\nname: duplicate"
+
 	tests := []struct {
-		name                  string
-		err                   error
-		frontmatterLineOffset int
-		expectedLine          int
-		expectedColumn        int
-		expectedMessage       string
+		offset             int
+		expectedFirstLine  string
+		expectedSecondLine string
+		expectedDefinedAt  string
 	}{
 		{
-			name:                  "non-yaml error without location",
-			err:                   errors.New("generic error without location info"),
-			frontmatterLineOffset: 1,
-			expectedLine:          0,
-			expectedColumn:        0,
-			expectedMessage:       "generic error without location info",
+			offset:             1,
+			expectedFirstLine:  "   1 |",
+			expectedSecondLine: ">  2 |",
+			expectedDefinedAt:  "already defined at [1:1]",
 		},
 		{
-			name:                  "malformed yaml error string",
-			err:                   errors.New("yaml: some error without line info"),
-			frontmatterLineOffset: 1,
-			expectedLine:          0,
-			expectedColumn:        0,
-			expectedMessage:       "yaml: some error without line info",
+			offset:             5,
+			expectedFirstLine:  "   5 |",
+			expectedSecondLine: ">  6 |",
+			expectedDefinedAt:  "already defined at [5:1]",
+		},
+		{
+			offset:             10,
+			expectedFirstLine:  "  10 |",
+			expectedSecondLine: "> 11 |",
+			expectedDefinedAt:  "already defined at [10:1]",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("offset_%d", tt.offset), func(t *testing.T) {
+			var result map[string]any
+			err := yaml.Unmarshal([]byte(yamlContent), &result)
+
+			if err == nil {
+				t.Errorf("Expected YAML parsing to fail")
+				return
+			}
+
+			formatted := FormatYAMLError(err, tt.offset, yamlContent)
+
+			// Check first line number
+			if !strings.Contains(formatted, tt.expectedFirstLine) {
+				t.Errorf("Expected first line number format '%s', got:\n%s", tt.expectedFirstLine, formatted)
+			}
+
+			// Check second line number
+			if !strings.Contains(formatted, tt.expectedSecondLine) {
+				t.Errorf("Expected second line number format '%s', got:\n%s", tt.expectedSecondLine, formatted)
+			}
+
+			// Check "already defined at" reference
+			if !strings.Contains(formatted, tt.expectedDefinedAt) {
+				t.Errorf("Expected 'already defined at' reference '%s', got:\n%s", tt.expectedDefinedAt, formatted)
+			}
+
+			t.Logf("Formatted error (offset %d):\n%s", tt.offset, formatted)
+		})
+	}
+}
+
+// TestTranslateYAMLError tests that cryptic goccy/go-yaml parser messages are translated
+// to user-friendly descriptions, and that source context lines are left untouched.
+func TestTranslateYAMLError(t *testing.T) {
+	tests := []struct {
+		name               string
+		input              string
+		contains           string // expected substring in translated output
+		excludes           string // must NOT appear in the first (header) line
+		sourceContextCheck string // if non-empty, must appear in the source context (after first line)
+	}{
+		{
+			name:     "unexpected key name translated",
+			input:    "[1:1] unexpected key name\n>  1 | engine claude\n       ^",
+			contains: "missing ':' after key",
+			excludes: "unexpected key name",
+		},
+		{
+			name:     "mapping value not allowed translated",
+			input:    "[1:6] mapping value is not allowed in this context\n>  1 | key: value: extra\n            ^",
+			contains: "unexpected ':'",
+			excludes: "mapping value is not allowed in this context",
+		},
+		{
+			name:     "mapping value not found translated",
+			input:    "[3:1] yaml: mapping value not found\n>  3 | engine copiilot\n       ^",
+			contains: "missing ':' after key",
+			excludes: "mapping value not found",
+		},
+		{
+			name:     "string used where mapping expected translated",
+			input:    "[1:1] string was used where mapping is expected\n>  1 | name value\n       ^",
+			contains: "expected a YAML mapping",
+			excludes: "string was used where mapping is expected",
+		},
+		{
+			name:     "tab character error translated",
+			input:    "[1:7] tab character cannot use as a map key directly\n>  1 | \tengine: claude\n             ^",
+			contains: "tab character in key",
+			excludes: "tab character cannot use as a map key directly",
+		},
+		{
+			name:     "unrecognized messages are returned unchanged",
+			input:    "[2:1] mapping key \"name\" already defined at [1:1]\n>  2 | name: dup\n       ^",
+			contains: "already defined",
+		},
+		{
+			name:     "empty string is returned unchanged",
+			input:    "",
+			contains: "",
+		},
+		{
+			name:  "pattern in source context line is not replaced",
+			input: "[1:1] unexpected key name\n>  1 | unexpected key name: here\n       ^",
+			// The header should be translated, but source context must remain untouched.
+			contains:           "missing ':' after key",
+			sourceContextCheck: "unexpected key name: here",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			line, column, message := ExtractYAMLError(tt.err, tt.frontmatterLineOffset)
+			result := translateYAMLError(tt.input)
+			if tt.contains != "" {
+				assert.Contains(t, result, tt.contains,
+					"translateYAMLError should contain %q\nResult: %s", tt.contains, result)
+			}
+			// Verify source context lines are preserved untouched when applicable.
+			if tt.sourceContextCheck != "" {
+				_, rest, _ := strings.Cut(result, "\n")
+				assert.Contains(t, rest, tt.sourceContextCheck,
+					"source context should be preserved unchanged\nContext: %s", rest)
+			}
+			// For cases with excludes, the pattern should not appear in the header line.
+			if tt.excludes != "" {
+				firstLine, _, _ := strings.Cut(result, "\n")
+				assert.NotContains(t, firstLine, tt.excludes,
+					"translateYAMLError header should not contain %q\nHeader: %s", tt.excludes, firstLine)
+			}
+		})
+	}
+}
 
-			if line != tt.expectedLine {
-				t.Errorf("Expected line %d, got %d", tt.expectedLine, line)
+// TestTranslateYAMLMessage tests the exported TranslateYAMLMessage function used
+// by both the parser and workflow packages.
+func TestTranslateYAMLMessage(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		contains string
+		excludes string
+	}{
+		{
+			name:     "unexpected key name",
+			input:    "unexpected key name",
+			contains: "missing ':' after key",
+			excludes: "unexpected key name",
+		},
+		{
+			name:     "non-map value is specified",
+			input:    "non-map value is specified",
+			contains: "expected a YAML mapping",
+			excludes: "non-map value is specified",
+		},
+		{
+			name:     "mapping value not found",
+			input:    "yaml: mapping value not found",
+			contains: "missing ':' after key",
+			excludes: "mapping value not found",
+		},
+		{
+			name:     "found character that cannot start any token",
+			input:    "found character that cannot start any token",
+			contains: "invalid character",
+			excludes: "found character that cannot start any token",
+		},
+		{
+			name:     "unrecognized message is unchanged",
+			input:    "some other error",
+			contains: "some other error",
+		},
+		{
+			name:     "empty string is unchanged",
+			input:    "",
+			contains: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := TranslateYAMLMessage(tt.input)
+			if tt.contains != "" {
+				assert.Contains(t, result, tt.contains,
+					"TranslateYAMLMessage should contain %q\nResult: %s", tt.contains, result)
 			}
-			if column != tt.expectedColumn {
-				t.Errorf("Expected column %d, got %d", tt.expectedColumn, column)
+			if tt.excludes != "" {
+				assert.NotContains(t, result, tt.excludes,
+					"TranslateYAMLMessage should not contain %q\nResult: %s", tt.excludes, result)
 			}
-			if message != tt.expectedMessage {
-				t.Errorf("Expected message '%s', got '%s'", tt.expectedMessage, message)
+		})
+	}
+}
+
+// TestFormatYAMLErrorTranslation verifies that FormatYAMLError applies translations
+// to the underlying goccy/go-yaml error messages.
+func TestFormatYAMLErrorTranslation(t *testing.T) {
+	tests := []struct {
+		name          string
+		yamlContent   string
+		shouldContain string
+		shouldExclude string
+	}{
+		{
+			name:          "missing colon translated",
+			yamlContent:   "engine claude\nmodel: gpt-4",
+			shouldContain: "missing ':' after key",
+			shouldExclude: "unexpected key name",
+		},
+		{
+			name:          "extra colon translated",
+			yamlContent:   "key: value: extra",
+			shouldContain: "unexpected ':'",
+			shouldExclude: "mapping value is not allowed in this context",
+		},
+		{
+			name:          "plain string translated",
+			yamlContent:   "not a mapping",
+			shouldContain: "expected a YAML mapping",
+			shouldExclude: "string was used where mapping is expected",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var result map[string]any
+			err := yaml.Unmarshal([]byte(tt.yamlContent), &result)
+			if err == nil {
+				t.Skipf("Expected YAML parsing to fail for content: %q", tt.yamlContent)
+				return
+			}
+			formatted := FormatYAMLError(err, 1, tt.yamlContent)
+			assert.Contains(t, formatted, tt.shouldContain,
+				"FormatYAMLError should contain %q\nResult: %s", tt.shouldContain, formatted)
+			if tt.shouldExclude != "" {
+				assert.NotContains(t, formatted, tt.shouldExclude,
+					"FormatYAMLError should not contain %q\nResult: %s", tt.shouldExclude, formatted)
 			}
 		})
 	}

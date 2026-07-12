@@ -10,6 +10,7 @@ import (
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/setutil"
 	"github.com/github/gh-aw/pkg/stringutil"
 )
 
@@ -57,15 +58,12 @@ func parseSquidAccessLog(logPath string, verbose bool) (*DomainAnalysis, error) 
 	}
 	defer file.Close()
 
-	analysis := &DomainAnalysis{
-		DomainBuckets: DomainBuckets{
-			AllowedDomains: []string{},
-			BlockedDomains: []string{},
-		},
-	}
+	analysis := &DomainAnalysis{}
 
-	allowedDomainsSet := make(map[string]bool)
-	blockedDomainsSet := make(map[string]bool)
+	allowedDomainsSet := make(map[string]struct {
+	})
+	blockedDomainsSet := make(map[string]struct {
+	})
 
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
@@ -104,14 +102,16 @@ func parseSquidAccessLog(logPath string, verbose bool) (*DomainAnalysis, error) 
 
 		if isAllowed {
 			analysis.AllowedCount++
-			if !allowedDomainsSet[domain] {
-				allowedDomainsSet[domain] = true
+			if !setutil.Contains(allowedDomainsSet, domain) {
+				allowedDomainsSet[domain] = struct {
+				}{}
 				analysis.AllowedDomains = append(analysis.AllowedDomains, domain)
 			}
 		} else {
 			analysis.BlockedCount++
-			if !blockedDomainsSet[domain] {
-				blockedDomainsSet[domain] = true
+			if !setutil.Contains(blockedDomainsSet, domain) {
+				blockedDomainsSet[domain] = struct {
+				}{}
 				analysis.BlockedDomains = append(analysis.BlockedDomains, domain)
 			}
 		}
@@ -176,7 +176,7 @@ func analyzeAccessLogs(runDir string, verbose bool) (*DomainAnalysis, error) {
 	// No access logs found
 	accessLogLog.Printf("No access logs directory found in: %s", runDir)
 	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("No access logs found in %s", runDir)))
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("No access logs found in "+runDir))
 	}
 	return nil, nil
 }
@@ -189,12 +189,7 @@ func analyzeMultipleAccessLogs(accessLogsDir string, verbose bool) (*DomainAnaly
 		verbose,
 		parseSquidAccessLog,
 		func() *DomainAnalysis {
-			return &DomainAnalysis{
-				DomainBuckets: DomainBuckets{
-					AllowedDomains: []string{},
-					BlockedDomains: []string{},
-				},
-			}
+			return &DomainAnalysis{}
 		},
 	)
 }

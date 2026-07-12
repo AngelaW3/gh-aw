@@ -4,29 +4,16 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
-	"sync"
 
 	"github.com/github/gh-aw/pkg/logger"
-	"github.com/github/gh-aw/pkg/repoutil"
+	"github.com/github/gh-aw/pkg/syncutil"
 	"github.com/github/gh-aw/pkg/workflow"
 )
 
 var repoLog = logger.New("cli:repo")
 
 // Global cache for current repository info
-var (
-	getCurrentRepoSlugOnce sync.Once
-	currentRepoSlugResult  string
-	currentRepoSlugError   error
-)
-
-// ClearCurrentRepoSlugCache clears the current repository slug cache
-// This is useful for testing or when repository context might have changed
-func ClearCurrentRepoSlugCache() {
-	getCurrentRepoSlugOnce = sync.Once{}
-	currentRepoSlugResult = ""
-	currentRepoSlugError = nil
-}
+var currentRepoSlugCache syncutil.OnceLoader[string]
 
 // getCurrentRepoSlugUncached gets the current repository slug (owner/repo) using gh CLI (uncached)
 // Falls back to git remote parsing if gh CLI is not available
@@ -60,25 +47,12 @@ func getCurrentRepoSlugUncached() (string, error) {
 	remoteURL := strings.TrimSpace(string(gitOutput))
 	repoLog.Printf("Parsing git remote URL: %s", remoteURL)
 
-	// Parse GitHub repository from remote URL
-	// Handle both SSH and HTTPS formats
-	var repoPath string
-
-	// SSH format: git@github.com:owner/repo.git
-	if strings.HasPrefix(remoteURL, "git@github.com:") {
-		repoPath = strings.TrimPrefix(remoteURL, "git@github.com:")
-	} else if strings.Contains(remoteURL, "github.com/") {
-		// HTTPS format: https://github.com/owner/repo.git
-		parts := strings.Split(remoteURL, "github.com/")
-		if len(parts) >= 2 {
-			repoPath = parts[1]
-		}
-	} else {
+	// Delegate to the shared helper which supports both HTTPS and SSH formats,
+	// including GitHub Enterprise hosts configured via getGitHubHost().
+	repoPath := parseGitHubRepoSlugFromURL(remoteURL)
+	if repoPath == "" {
 		return "", fmt.Errorf("remote URL does not appear to be a GitHub repository: %s", remoteURL)
 	}
-
-	// Remove .git suffix if present
-	repoPath = strings.TrimSuffix(repoPath, ".git")
 
 	// Validate format (should be owner/repo)
 	parts := strings.Split(repoPath, "/")
@@ -91,24 +65,15 @@ func getCurrentRepoSlugUncached() (string, error) {
 	return repoPath, nil
 }
 
-// GetCurrentRepoSlug gets the current repository slug with caching using sync.Once
-// This is the recommended function to use for repository access across the codebase
+// GetCurrentRepoSlug gets the current repository slug with caching.
+// This is the recommended function to use for repository access across the codebase.
 func GetCurrentRepoSlug() (string, error) {
-	getCurrentRepoSlugOnce.Do(func() {
-		currentRepoSlugResult, currentRepoSlugError = getCurrentRepoSlugUncached()
-	})
+	result, err := currentRepoSlugCache.Get(getCurrentRepoSlugUncached)
 
-	if currentRepoSlugError != nil {
-		return "", currentRepoSlugError
+	if err != nil {
+		return "", err
 	}
 
-	repoLog.Printf("Using cached repository slug: %s", currentRepoSlugResult)
-	return currentRepoSlugResult, nil
-}
-
-// SplitRepoSlug wraps repoutil.SplitRepoSlug for backward compatibility.
-// It splits a repository slug (owner/repo) into owner and repo parts.
-// New code should use repoutil.SplitRepoSlug directly.
-func SplitRepoSlug(slug string) (owner, repo string, err error) {
-	return repoutil.SplitRepoSlug(slug)
+	repoLog.Printf("Using cached repository slug: %s", result)
+	return result, nil
 }

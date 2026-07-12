@@ -6,9 +6,23 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// validateNoTemplateInjection is a test helper that parses YAML and validates
+// it for template injection vulnerabilities using validateNoTemplateInjectionFromParsed.
+func validateNoTemplateInjection(yamlContent string) error {
+	if !UnsafeContextPattern.MatchString(yamlContent) {
+		return nil
+	}
+	var workflow map[string]any
+	if err := yaml.Unmarshal([]byte(yamlContent), &workflow); err != nil {
+		return nil
+	}
+	return validateNoTemplateInjectionFromParsed(workflow)
+}
 
 func TestValidateNoTemplateInjection(t *testing.T) {
 	tests := []struct {
@@ -75,7 +89,7 @@ func TestValidateNoTemplateInjection(t *testing.T) {
     steps:
       - name: Unsafe usage
         run: |
-          bash /opt/gh-aw/actions/stop_mcp_gateway.sh ${{ steps.start-mcp-gateway.outputs.gateway-pid }}`,
+          bash ${RUNNER_TEMP}/gh-aw/actions/stop_mcp_gateway.sh ${{ steps.start-mcp-gateway.outputs.gateway-pid }}`,
 			shouldError: true,
 			errorString: "steps.*.outputs",
 		},
@@ -361,14 +375,14 @@ func TestTemplateInjectionRealWorldPatterns(t *testing.T) {
 		yaml := `jobs:
   agent:
     steps:
-      - name: Stop MCP gateway
+      - name: Stop MCP Gateway
         if: always()
         continue-on-error: true
         env:
           MCP_GATEWAY_PORT: ${{ steps.start-mcp-gateway.outputs.gateway-port }}
           MCP_GATEWAY_API_KEY: ${{ steps.start-mcp-gateway.outputs.gateway-api-key }}
         run: |
-          bash /opt/gh-aw/actions/stop_mcp_gateway.sh ${{ steps.start-mcp-gateway.outputs.gateway-pid }}`
+          bash ${RUNNER_TEMP}/gh-aw/actions/stop_mcp_gateway.sh ${{ steps.start-mcp-gateway.outputs.gateway-pid }}`
 
 		err := validateNoTemplateInjection(yaml)
 		require.Error(t, err, "Should detect unsafe gateway-pid usage in run command")
@@ -382,7 +396,7 @@ func TestTemplateInjectionRealWorldPatterns(t *testing.T) {
 		yaml := `jobs:
   agent:
     steps:
-      - name: Stop MCP gateway
+      - name: Stop MCP Gateway
         if: always()
         continue-on-error: true
         env:
@@ -390,7 +404,7 @@ func TestTemplateInjectionRealWorldPatterns(t *testing.T) {
           MCP_GATEWAY_API_KEY: ${{ steps.start-mcp-gateway.outputs.gateway-api-key }}
           GATEWAY_PID: ${{ steps.start-mcp-gateway.outputs.gateway-pid }}
         run: |
-          bash /opt/gh-aw/actions/stop_mcp_gateway.sh "$GATEWAY_PID"`
+          bash ${RUNNER_TEMP}/gh-aw/actions/stop_mcp_gateway.sh "$GATEWAY_PID"`
 
 		err := validateNoTemplateInjection(yaml)
 		assert.NoError(t, err, "Should pass with gateway-pid in env variable")
@@ -729,6 +743,56 @@ EOF`,
 			hasExpr:  false,
 			describe: "Indented heredoc should be handled",
 		},
+		{
+			name: "prefixed EOF delimiter - safe outputs config",
+			content: `cat > /tmp/config.json << 'GH_AW_SAFE_OUTPUTS_CONFIG_EOF'
+{"target": "${{ github.event.issue.number }}"}
+GH_AW_SAFE_OUTPUTS_CONFIG_EOF
+echo "done"`,
+			want:     "cat > /tmp/config.json # heredoc removed\necho \"done\"",
+			hasExpr:  false,
+			describe: "Prefixed EOF delimiter (GH_AW_SAFE_OUTPUTS_CONFIG_EOF) should be removed",
+		},
+		{
+			name: "prefixed JSON delimiter",
+			content: `cat > /tmp/config.json << 'GH_AW_CONFIG_JSON'
+{"handlers": {"update_issue": {"target": "${{ github.event.issue.number }}"}}}
+GH_AW_CONFIG_JSON`,
+			want:     "cat > /tmp/config.json # heredoc removed",
+			hasExpr:  false,
+			describe: "Prefixed JSON delimiter should be removed",
+		},
+		{
+			name: "prefixed YAML delimiter",
+			content: `cat > /tmp/workflow.yml << 'GH_AW_WORKFLOW_YAML'
+env:
+  TARGET: ${{ github.event.issue.number }}
+GH_AW_WORKFLOW_YAML`,
+			want:     "cat > /tmp/workflow.yml # heredoc removed",
+			hasExpr:  false,
+			describe: "Prefixed YAML delimiter should be removed",
+		},
+		{
+			name: "unquoted prefixed delimiter",
+			content: `cat > file << GH_AW_TOOLS_EOF
+{"value": "${{ github.event.issue.number }}"}
+GH_AW_TOOLS_EOF`,
+			want:     "cat > file # heredoc removed",
+			hasExpr:  false,
+			describe: "Unquoted prefixed delimiter should be removed",
+		},
+		{
+			name: "multiple prefixed delimiters",
+			content: `cat > file1 << 'GH_AW_SAFE_OUTPUTS_CONFIG_EOF'
+{"a": "${{ github.event.issue.number }}"}
+GH_AW_SAFE_OUTPUTS_CONFIG_EOF
+cat > file2 << 'GH_AW_MCP_CONFIG_EOF'
+{"b": "${{ github.event.issue.title }}"}
+GH_AW_MCP_CONFIG_EOF`,
+			want:     "cat > file1 # heredoc removed\ncat > file2 # heredoc removed",
+			hasExpr:  false,
+			describe: "Multiple prefixed delimiters should all be removed",
+		},
 	}
 
 	for _, tt := range tests {
@@ -745,6 +809,47 @@ EOF`,
 				assert.NotContains(t, got, "${{",
 					"Should not contain expressions after heredoc removal: %s", tt.describe)
 			}
+		})
+	}
+}
+
+func TestStripShellLineComments(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		expected string
+	}{
+		{
+			name: "full line comment stripped",
+			input: strings.Join([]string{
+				`# docs: ${{ secrets.* }}`,
+				`echo "ok"`,
+			}, "\n"),
+			expected: strings.Join([]string{
+				``,
+				`echo "ok"`,
+			}, "\n"),
+		},
+		{
+			name:     "trailing comment stripped",
+			input:    `echo "ok" # docs: ${{ github.token }}`,
+			expected: `echo "ok" `,
+		},
+		{
+			name:     "hash in double quotes is preserved",
+			input:    `echo "# docs: ${{ github.token }}"`,
+			expected: `echo "# docs: ${{ github.token }}"`,
+		},
+		{
+			name:     "escaped hash is preserved",
+			input:    `echo \# ${{ github.token }}`,
+			expected: `echo \# ${{ github.token }}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, stripShellLineComments(tt.input))
 		})
 	}
 }
@@ -1231,6 +1336,174 @@ func TestTemplateInjectionYAMLParsingEdgeCases(t *testing.T) {
 			} else {
 				assert.NoError(t, err, tt.description)
 			}
+		})
+	}
+}
+
+func TestHasNonAllowedExpressionInRunContent(t *testing.T) {
+	tests := []struct {
+		name     string
+		yaml     string
+		expected bool
+	}{
+		{
+			name: "no expressions anywhere",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo hello`,
+			expected: false,
+		},
+		{
+			name: "allowed runner.temp expression in run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: node ${{ runner.temp }}/actions/foo.cjs`,
+			expected: false,
+		},
+		{
+			name: "allowed env expression in run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo ${{ env.MY_VAR }}`,
+			expected: false,
+		},
+		{
+			name: "allowed vars expression in run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo ${{ vars.MY_VAR }}`,
+			expected: false,
+		},
+		{
+			name: "allowed github.repository in run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo ${{ github.repository }}`,
+			expected: false,
+		},
+		{
+			name: "allowed github.run_id in run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo ${{ github.run_id }}`,
+			expected: false,
+		},
+		{
+			name: "allowed github.workspace in run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo ${{ github.workspace }}`,
+			expected: false,
+		},
+		{
+			name: "allowed parse guard output in run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo ${{ steps.parse-guard-vars.outputs.approval_labels }}`,
+			expected: false,
+		},
+		{
+			name: "allowed service port expression in run block",
+			yaml: `jobs:
+  test:
+    services:
+      redis:
+        image: redis
+    steps:
+      - run: echo ${{ job.services['redis'].ports['6379'] }}`,
+			expected: false,
+		},
+		{
+			name: "disallowed user-controlled expression in run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo ${{ github.event.issue.title }}`,
+			expected: true,
+		},
+		{
+			name: "disallowed steps output expression in run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo ${{ steps.foo.outputs.bar }}`,
+			expected: true,
+		},
+		{
+			name: "disallowed output from non-allow-listed step",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo ${{ steps.other-step.outputs.value }}`,
+			expected: true,
+		},
+		{
+			name: "mixed allowed and disallowed expressions on same line",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo ${{ env.FOO }} ${{ github.event.issue.title }}`,
+			expected: true,
+		},
+		{
+			name: "expression in env field (not in run block)",
+			yaml: `jobs:
+  test:
+    steps:
+      - env:
+          MY_VAR: ${{ github.event.issue.title }}
+        run: echo hello`,
+			expected: false,
+		},
+		{
+			name: "allowed expression in multiline run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: |
+          node ${{ runner.temp }}/actions/foo.cjs
+          echo done`,
+			expected: false,
+		},
+		{
+			name: "disallowed expression in multiline run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: |
+          echo "${{ github.event.issue.title }}"`,
+			expected: true,
+		},
+		{
+			name: "flow-style run step with disallowed expression",
+			yaml: `jobs:
+  test:
+    steps:
+      - { run: "echo ${{ github.actor }}" }`,
+			expected: true,
+		},
+		{
+			name: "quoted run key with disallowed expression",
+			yaml: `jobs:
+  test:
+    steps:
+      - "run": echo ${{ github.actor }}`,
+			expected: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := hasNonAllowedExpressionInRunContent(tt.yaml)
+			assert.Equal(t, tt.expected, result, "hasNonAllowedExpressionInRunContent() mismatch")
 		})
 	}
 }

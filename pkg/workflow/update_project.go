@@ -25,7 +25,9 @@ type ProjectFieldDefinition struct {
 type UpdateProjectConfig struct {
 	BaseSafeOutputConfig `yaml:",inline"`
 	GitHubToken          string                   `yaml:"github-token,omitempty"`
-	Project              string                   `yaml:"project,omitempty"` // Default project URL for operations
+	Project              string                   `yaml:"project,omitempty"`       // Default project URL for operations
+	TargetRepoSlug       string                   `yaml:"target-repo,omitempty"`   // Default repository for cross-repo content resolution in "owner/repo" format
+	AllowedRepos         []string                 `yaml:"allowed-repos,omitempty"` // List of additional repositories allowed for target_repo resolution
 	Views                []ProjectView            `yaml:"views,omitempty"`
 	FieldDefinitions     []ProjectFieldDefinition `yaml:"field-definitions,omitempty" json:"field_definitions,omitempty"`
 }
@@ -35,7 +37,7 @@ func (c *Compiler) parseUpdateProjectConfig(outputMap map[string]any) *UpdatePro
 	if configData, exists := outputMap["update-project"]; exists {
 		updateProjectLog.Print("Parsing update-project configuration")
 		updateProjectConfig := &UpdateProjectConfig{}
-		updateProjectConfig.Max = 10 // Default max is 10
+		updateProjectConfig.Max = defaultIntStr(10) // Default max is 10
 
 		if configMap, ok := configData.(map[string]any); ok {
 			// Parse base config (max, github-token)
@@ -57,115 +59,25 @@ func (c *Compiler) parseUpdateProjectConfig(outputMap map[string]any) *UpdatePro
 				}
 			}
 
-			// Parse views if specified
-			if viewsData, exists := configMap["views"]; exists {
-				if viewsList, ok := viewsData.([]any); ok {
-					for i, viewItem := range viewsList {
-						if viewMap, ok := viewItem.(map[string]any); ok {
-							view := ProjectView{}
-
-							// Parse name (required)
-							if name, exists := viewMap["name"]; exists {
-								if nameStr, ok := name.(string); ok {
-									view.Name = nameStr
-								}
-							}
-
-							// Parse layout (required)
-							if layout, exists := viewMap["layout"]; exists {
-								if layoutStr, ok := layout.(string); ok {
-									view.Layout = layoutStr
-								}
-							}
-
-							// Parse filter (optional)
-							if filter, exists := viewMap["filter"]; exists {
-								if filterStr, ok := filter.(string); ok {
-									view.Filter = filterStr
-								}
-							}
-
-							// Parse visible-fields (optional)
-							if visibleFields, exists := viewMap["visible-fields"]; exists {
-								if fieldsList, ok := visibleFields.([]any); ok {
-									for _, field := range fieldsList {
-										if fieldInt, ok := field.(int); ok {
-											view.VisibleFields = append(view.VisibleFields, fieldInt)
-										}
-									}
-								}
-							}
-
-							// Parse description (optional)
-							if description, exists := viewMap["description"]; exists {
-								if descStr, ok := description.(string); ok {
-									view.Description = descStr
-								}
-							}
-
-							// Only add view if it has required fields
-							if view.Name != "" && view.Layout != "" {
-								updateProjectConfig.Views = append(updateProjectConfig.Views, view)
-								updateProjectLog.Printf("Parsed view %d: %s (%s)", i+1, view.Name, view.Layout)
-							} else {
-								updateProjectLog.Printf("Skipping invalid view %d: missing required fields", i+1)
-							}
-						}
-					}
-				}
+			// Parse target-repo for cross-repo content resolution (no wildcard allowed)
+			targetRepoSlug, isInvalid := parseTargetRepoWithValidation(configMap)
+			if isInvalid {
+				return nil
 			}
+			updateProjectConfig.TargetRepoSlug = targetRepoSlug
+
+			// Parse allowed-repos for cross-repo content resolution
+			updateProjectConfig.AllowedRepos = ParseStringArrayFromConfig(configMap, "allowed-repos", updateProjectLog)
+
+			// Parse views if specified
+			updateProjectConfig.Views = parseProjectViews(configMap, updateProjectLog)
 
 			// Parse field-definitions if specified
-			fieldsData, hasFields := configMap["field-definitions"]
-			if !hasFields {
-				// Allow underscore variant as well
-				fieldsData, hasFields = configMap["field_definitions"]
-			}
-			if hasFields {
-				if fieldsList, ok := fieldsData.([]any); ok {
-					for i, fieldItem := range fieldsList {
-						fieldMap, ok := fieldItem.(map[string]any)
-						if !ok {
-							continue
-						}
-
-						field := ProjectFieldDefinition{}
-
-						if name, exists := fieldMap["name"]; exists {
-							if nameStr, ok := name.(string); ok {
-								field.Name = nameStr
-							}
-						}
-
-						dataType, hasDataType := fieldMap["data-type"]
-						if !hasDataType {
-							dataType = fieldMap["data_type"]
-						}
-						if dataTypeStr, ok := dataType.(string); ok {
-							field.DataType = dataTypeStr
-						}
-
-						if options, exists := fieldMap["options"]; exists {
-							if optionsList, ok := options.([]any); ok {
-								for _, opt := range optionsList {
-									if optStr, ok := opt.(string); ok {
-										field.Options = append(field.Options, optStr)
-									}
-								}
-							}
-						}
-
-						if field.Name != "" && field.DataType != "" {
-							updateProjectConfig.FieldDefinitions = append(updateProjectConfig.FieldDefinitions, field)
-							updateProjectLog.Printf("Parsed field definition %d: %s (%s)", i+1, field.Name, field.DataType)
-						}
-					}
-				}
-			}
+			updateProjectConfig.FieldDefinitions = parseProjectFieldDefinitions(configMap, updateProjectLog)
 		}
 
-		updateProjectLog.Printf("Parsed update-project config: max=%d, hasCustomToken=%v, hasCustomProject=%v, viewCount=%d, fieldDefinitionCount=%d",
-			updateProjectConfig.Max, updateProjectConfig.GitHubToken != "", updateProjectConfig.Project != "", len(updateProjectConfig.Views), len(updateProjectConfig.FieldDefinitions))
+		updateProjectLog.Printf("Parsed update-project config: max=%d, hasCustomToken=%v, hasCustomProject=%v, targetRepo=%q, allowedReposCount=%d, viewCount=%d, fieldDefinitionCount=%d",
+			updateProjectConfig.Max, updateProjectConfig.GitHubToken != "", updateProjectConfig.Project != "", updateProjectConfig.TargetRepoSlug, len(updateProjectConfig.AllowedRepos), len(updateProjectConfig.Views), len(updateProjectConfig.FieldDefinitions))
 		return updateProjectConfig
 	}
 	updateProjectLog.Print("No update-project configuration found")

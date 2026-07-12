@@ -7,7 +7,10 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/constants"
+
 	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/gitutil"
 	"github.com/github/gh-aw/pkg/logger"
 )
 
@@ -23,18 +26,27 @@ type FileTracker struct {
 }
 
 // NewFileTracker creates a new file tracker
-func NewFileTracker() (*FileTracker, error) {
+func NewFileTracker() *FileTracker {
 	fileTrackerLog.Print("Creating new file tracker")
-	gitRoot, err := findGitRoot()
-	if err != nil {
-		fileTrackerLog.Printf("Failed to find git root: %v", err)
-		return nil, fmt.Errorf("file tracker requires being in a git repository: %w", err)
-	}
-	fileTrackerLog.Printf("File tracker initialized with git root: %s", gitRoot)
 	return &FileTracker{
 		OriginalContent: make(map[string][]byte),
-		gitRoot:         gitRoot,
-	}, nil
+	}
+}
+
+func (ft *FileTracker) ensureGitRoot() error {
+	if ft.gitRoot != "" {
+		return nil
+	}
+
+	gitRoot, err := gitutil.FindGitRoot()
+	if err != nil {
+		fileTrackerLog.Printf("Failed to find git root: %v", err)
+		return fmt.Errorf("file tracker requires being in a git repository: %w", err)
+	}
+
+	ft.gitRoot = gitRoot
+	fileTrackerLog.Printf("File tracker initialized with git root: %s", gitRoot)
+	return nil
 }
 
 // TrackCreated adds a file to the created files list
@@ -89,11 +101,14 @@ func (ft *FileTracker) StageAllFiles(verbose bool) error {
 	console.LogVerbose(verbose, fmt.Sprintf("Staging %d files...", len(allFiles)))
 	if verbose {
 		for _, file := range allFiles {
-			fmt.Fprintln(os.Stderr, console.FormatVerboseMessage(fmt.Sprintf("  - %s", file)))
+			fmt.Fprintln(os.Stderr, console.FormatVerboseMessage("  - "+file))
 		}
 	}
 
 	// Stage all files in a single git add command
+	if err := ft.ensureGitRoot(); err != nil {
+		return err
+	}
 	args := append([]string{"add"}, allFiles...)
 	cmd := exec.Command("git", args...)
 	cmd.Dir = ft.gitRoot
@@ -117,7 +132,7 @@ func (ft *FileTracker) RollbackCreatedFiles(verbose bool) error {
 
 	var errors []string
 	for _, file := range ft.CreatedFiles {
-		console.LogVerbose(verbose, fmt.Sprintf("  - Deleting %s", file))
+		console.LogVerbose(verbose, "  - Deleting "+file)
 		if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
 			fileTrackerLog.Printf("Failed to delete %s: %v", file, err)
 			errors = append(errors, fmt.Sprintf("failed to delete %s: %v", file, err))
@@ -142,17 +157,17 @@ func (ft *FileTracker) RollbackModifiedFiles(verbose bool) error {
 
 	var errors []string
 	for _, file := range ft.ModifiedFiles {
-		console.LogVerbose(verbose, fmt.Sprintf("  - Restoring %s", file))
+		console.LogVerbose(verbose, "  - Restoring "+file)
 
 		// Restore original content if we have it
 		if originalContent, exists := ft.OriginalContent[file]; exists {
 			// Use owner-only read/write permissions (0600) for security best practices
-			if err := os.WriteFile(file, originalContent, 0600); err != nil {
+			if err := os.WriteFile(file, originalContent, constants.FilePermSensitive); err != nil {
 				errors = append(errors, fmt.Sprintf("failed to restore %s: %v", file, err))
 			}
 		} else {
 			if verbose {
-				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("No original content stored for %s", file)))
+				fmt.Fprintln(os.Stderr, console.FormatWarningMessage("No original content stored for "+file))
 			}
 		}
 	}

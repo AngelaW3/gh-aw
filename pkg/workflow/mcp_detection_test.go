@@ -89,11 +89,11 @@ func TestHasMCPServers(t *testing.T) {
 			expected: true,
 		},
 		{
-			name: "workflow with safe-inputs enabled",
+			name: "workflow with mcp-scripts enabled",
 			workflowData: &WorkflowData{
 				Tools: map[string]any{},
-				SafeInputs: &SafeInputsConfig{
-					Tools: map[string]*SafeInputToolConfig{
+				MCPScripts: &MCPScriptsConfig{
+					Tools: map[string]*MCPScriptToolConfig{
 						"test-tool": {
 							Name: "test-tool",
 							Run:  "echo test",
@@ -101,7 +101,7 @@ func TestHasMCPServers(t *testing.T) {
 					},
 				},
 				Features: map[string]any{
-					"safe-inputs": true,
+					"mcp-scripts": true,
 				},
 			},
 			expected: true,
@@ -129,6 +129,40 @@ func TestHasMCPServers(t *testing.T) {
 				Tools: map[string]any{
 					"github":     false,
 					"playwright": true,
+				},
+			},
+			expected: true,
+		},
+		{
+			name: "workflow with playwright in CLI mode is not an MCP server",
+			workflowData: &WorkflowData{
+				Tools: map[string]any{
+					"playwright": map[string]any{
+						"mode": "cli",
+					},
+				},
+			},
+			expected: false,
+		},
+		{
+			name: "workflow with playwright in MCP mode (explicit) is an MCP server",
+			workflowData: &WorkflowData{
+				Tools: map[string]any{
+					"playwright": map[string]any{
+						"mode": "mcp",
+					},
+				},
+			},
+			expected: true,
+		},
+		{
+			name: "workflow with playwright CLI mode plus other MCP tool still has MCP servers",
+			workflowData: &WorkflowData{
+				Tools: map[string]any{
+					"github": true,
+					"playwright": map[string]any{
+						"mode": "cli",
+					},
 				},
 			},
 			expected: true,
@@ -172,11 +206,11 @@ func TestHasMCPServers_EdgeCases(t *testing.T) {
 		assert.False(t, result, "Safe-outputs with no fields should return false")
 	})
 
-	t.Run("safe-inputs without feature flag", func(t *testing.T) {
+	t.Run("mcp-scripts without feature flag", func(t *testing.T) {
 		workflowData := &WorkflowData{
 			Tools: map[string]any{},
-			SafeInputs: &SafeInputsConfig{
-				Tools: map[string]*SafeInputToolConfig{
+			MCPScripts: &MCPScriptsConfig{
+				Tools: map[string]*MCPScriptToolConfig{
 					"test-tool": {
 						Name: "test-tool",
 						Run:  "echo test",
@@ -186,7 +220,7 @@ func TestHasMCPServers_EdgeCases(t *testing.T) {
 			Features: map[string]any{},
 		}
 		result := HasMCPServers(workflowData)
-		// Safe-inputs feature flag is optional now, so this should return true
-		assert.True(t, result, "Safe-inputs without feature flag should still return true")
+		// MCP Scripts feature flag is optional now, so this should return true
+		assert.True(t, result, "MCP Scripts without feature flag should still return true")
 	})
 }

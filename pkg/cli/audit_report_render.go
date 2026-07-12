@@ -5,9 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 
 	"github.com/github/gh-aw/pkg/console"
-	"github.com/github/gh-aw/pkg/stringutil"
 )
 
 // renderJSON outputs the audit data as JSON
@@ -18,557 +19,386 @@ func renderJSON(data AuditData) error {
 	return encoder.Encode(data)
 }
 
-// renderConsole outputs the audit data as formatted console tables
+// renderConsole outputs the audit data in a compact, high-density format optimized
+// for agentic readability. Each line carries maximum information with minimal decoration.
 func renderConsole(data AuditData, logsPath string) {
-	auditReportLog.Print("Rendering audit report to console")
-	fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Workflow Run Audit Report"))
-	fmt.Fprintln(os.Stderr)
+	auditReportLog.Print("Rendering compact audit report to console")
 
-	// Overview Section - use new rendering system
-	fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Overview"))
-	fmt.Fprintln(os.Stderr)
-	renderOverview(data.Overview)
+	// Line 1: Identity + outcome
+	statusIcon := "✅"
+	switch data.Overview.Conclusion {
+	case "failure":
+		statusIcon = "❌"
+	case "cancelled":
+		statusIcon = "⚠️"
+	}
+	fmt.Fprintf(os.Stderr, "%s %s | %s | %s | %s\n",
+		statusIcon, data.Overview.WorkflowName, data.Overview.Conclusion,
+		data.Overview.Duration, data.Overview.URL)
 
-	// Key Findings Section - NEW
-	if len(data.KeyFindings) > 0 {
-		auditReportLog.Printf("Rendering %d key findings", len(data.KeyFindings))
-		fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Key Findings"))
-		fmt.Fprintln(os.Stderr)
-		renderKeyFindings(data.KeyFindings)
+	// Line 2: Context
+	engineInfo := ""
+	if data.EngineConfig != nil {
+		parts := []string{data.EngineConfig.EngineID}
+		if data.EngineConfig.Model != "" {
+			parts = append(parts, data.EngineConfig.Model)
+		}
+		if data.EngineConfig.Version != "" {
+			parts = append(parts, "v"+data.EngineConfig.Version)
+		}
+		engineInfo = strings.Join(parts, "/")
+	}
+	fmt.Fprintf(os.Stderr, "  run=%d branch=%s event=%s engine=%s\n",
+		data.Overview.RunID, data.Overview.Branch, data.Overview.Event, engineInfo)
+
+	// Line 3: Comparison (if available)
+	if data.Comparison != nil && data.Comparison.BaselineFound {
+		compLine := "  comparison:"
+		if data.Comparison.Classification != nil {
+			compLine += " " + data.Comparison.Classification.Label
+		}
+		if data.Comparison.Baseline != nil {
+			compLine += fmt.Sprintf(" vs baseline %d", data.Comparison.Baseline.RunID)
+		}
+		if data.Comparison.Recommendation != nil && data.Comparison.Recommendation.Action != "" {
+			compLine += " | " + data.Comparison.Recommendation.Action
+		}
+		fmt.Fprintln(os.Stderr, compLine)
 	}
 
-	// Recommendations Section - NEW
-	if len(data.Recommendations) > 0 {
-		auditReportLog.Printf("Rendering %d recommendations", len(data.Recommendations))
-		fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Recommendations"))
-		fmt.Fprintln(os.Stderr)
-		renderRecommendations(data.Recommendations)
+	// Line 4: Fingerprint (if available)
+	if data.BehaviorFingerprint != nil {
+		fmt.Fprintf(os.Stderr, "  fingerprint: %s/%s/%s/%s/%s\n",
+			data.BehaviorFingerprint.ExecutionStyle,
+			data.BehaviorFingerprint.ToolBreadth,
+			data.BehaviorFingerprint.ActuationStyle,
+			data.BehaviorFingerprint.ResourceProfile,
+			data.BehaviorFingerprint.DispatchMode)
 	}
 
-	// Failure Analysis Section - NEW
-	if data.FailureAnalysis != nil {
-		auditReportLog.Print("Rendering failure analysis")
-		fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Failure Analysis"))
-		fmt.Fprintln(os.Stderr)
-		renderFailureAnalysis(data.FailureAnalysis)
+	// Line 5: Metrics (always present)
+	metricsLine := fmt.Sprintf("  metrics: errors=%d warnings=%d",
+		data.Metrics.ErrorCount, data.Metrics.WarningCount)
+	if data.Metrics.Turns > 0 {
+		metricsLine += fmt.Sprintf(" turns=%d", data.Metrics.Turns)
+	}
+	if data.Metrics.TokenUsage > 0 {
+		metricsLine += " tokens=" + console.FormatNumber(data.Metrics.TokenUsage)
+	}
+	if data.Metrics.AIC > 0 {
+		metricsLine += fmt.Sprintf(" aic=%.2f", data.Metrics.AIC)
+	}
+	if data.Metrics.ActionMinutes > 0 {
+		metricsLine += fmt.Sprintf(" action_min=%.0f", data.Metrics.ActionMinutes)
+	}
+	fmt.Fprintln(os.Stderr, metricsLine)
+
+	// Line 6: Session performance (if present)
+	if data.SessionAnalysis != nil {
+		sessionLine := "  session:"
+		if data.SessionAnalysis.WallTime != "" {
+			sessionLine += " wall=" + data.SessionAnalysis.WallTime
+		}
+		if data.SessionAnalysis.TurnCount > 0 {
+			sessionLine += fmt.Sprintf(" turns=%d", data.SessionAnalysis.TurnCount)
+		}
+		if data.SessionAnalysis.TokensPerMinute > 0 {
+			sessionLine += fmt.Sprintf(" tok/min=%.0f", data.SessionAnalysis.TokensPerMinute)
+		}
+		if data.SessionAnalysis.TimeoutDetected {
+			sessionLine += " TIMEOUT"
+		}
+		if data.SessionAnalysis.NoopCount > 0 {
+			sessionLine += fmt.Sprintf(" noops=%d", data.SessionAnalysis.NoopCount)
+		}
+		fmt.Fprintln(os.Stderr, sessionLine)
 	}
 
-	// Performance Metrics Section - NEW
-	if data.PerformanceMetrics != nil {
-		fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Performance Metrics"))
-		fmt.Fprintln(os.Stderr)
-		renderPerformanceMetrics(data.PerformanceMetrics)
+	// Token usage (if firewall data present)
+	if data.FirewallTokenUsage != nil && data.FirewallTokenUsage.TotalRequests > 0 {
+		fmt.Fprintf(os.Stderr, "  tokens: in=%s out=%s cache_read=%s reqs=%d steering=%s\n",
+			console.FormatNumber(data.FirewallTokenUsage.TotalInputTokens),
+			console.FormatNumber(data.FirewallTokenUsage.TotalOutputTokens),
+			console.FormatNumber(data.FirewallTokenUsage.TotalCacheReadTokens),
+			data.FirewallTokenUsage.TotalRequests,
+			console.FormatNumber(data.FirewallTokenUsage.TotalSteeringEvents))
 	}
 
-	// Metrics Section - use new rendering system
-	fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Metrics"))
-	fmt.Fprintln(os.Stderr)
-	renderMetrics(data.Metrics)
+	// GitHub API usage (one line)
+	if data.GitHubRateLimitUsage != nil {
+		fmt.Fprintf(os.Stderr, "  github_api: calls=%s quota=%s/%s\n",
+			console.FormatNumber(data.GitHubRateLimitUsage.TotalRequestsMade),
+			console.FormatNumber(data.GitHubRateLimitUsage.CoreConsumed),
+			console.FormatNumber(data.GitHubRateLimitUsage.CoreLimit))
+	}
 
-	// Jobs Section - use new table rendering
+	// Jobs (compact: one line if all pass, table if failures)
 	if len(data.Jobs) > 0 {
-		auditReportLog.Printf("Rendering jobs table with %d jobs", len(data.Jobs))
-		fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Jobs"))
-		fmt.Fprintln(os.Stderr)
-		renderJobsTable(data.Jobs)
-	}
-
-	// Downloaded Files Section
-	if len(data.DownloadedFiles) > 0 {
-		fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Downloaded Files"))
-		fmt.Fprintln(os.Stderr)
-		for _, file := range data.DownloadedFiles {
-			formattedSize := console.FormatFileSize(file.Size)
-			fmt.Fprintf(os.Stderr, "  • %s (%s)", file.Path, formattedSize)
-			if file.Description != "" {
-				fmt.Fprintf(os.Stderr, " - %s", file.Description)
+		allPassed := true
+		jobParts := make([]string, 0, len(data.Jobs))
+		for _, job := range data.Jobs {
+			if job.Conclusion != "success" && job.Conclusion != "skipped" {
+				allPassed = false
 			}
-			fmt.Fprintln(os.Stderr)
+			jobParts = append(jobParts, fmt.Sprintf("%s:%s", job.Name, job.Duration))
 		}
-		fmt.Fprintln(os.Stderr)
+		if allPassed {
+			fmt.Fprintf(os.Stderr, "  jobs: %d/%d passed [%s]\n", len(data.Jobs), len(data.Jobs), strings.Join(jobParts, " "))
+		} else {
+			fmt.Fprintf(os.Stderr, "  jobs:\n")
+			for _, job := range data.Jobs {
+				icon := "✓"
+				switch job.Conclusion {
+				case "failure":
+					icon = "✗"
+				case "skipped":
+					icon = "○"
+				case "cancelled":
+					icon = "⊘"
+				}
+				fmt.Fprintf(os.Stderr, "    %s %s (%s) %s\n", icon, job.Name, job.Duration, job.Conclusion)
+			}
+		}
 	}
 
-	// Missing Tools Section
+	// Prompt info (one line)
+	if data.PromptAnalysis != nil {
+		promptLine := fmt.Sprintf("  prompt: %s chars", console.FormatNumber(data.PromptAnalysis.PromptSize))
+		if data.PromptAnalysis.PromptFile != "" {
+			promptLine += " file=" + data.PromptAnalysis.PromptFile
+		}
+		fmt.Fprintln(os.Stderr, promptLine)
+	}
+
+	// --- Actionable sections below (only rendered when non-trivial) ---
+
+	// Key Findings: only show non-success findings in compact form
+	actionableFindings := filterActionableFindings(data.KeyFindings)
+	if len(actionableFindings) > 0 {
+		fmt.Fprintln(os.Stderr, "  findings:")
+		for _, f := range actionableFindings {
+			fmt.Fprintf(os.Stderr, "    [%s] %s: %s\n", strings.ToUpper(f.Severity), f.Title, f.Description)
+		}
+	}
+
+	// Agentic Assessments (compact)
+	if len(data.AgenticAssessments) > 0 {
+		fmt.Fprintln(os.Stderr, "  assessments:")
+		for _, a := range data.AgenticAssessments {
+			line := fmt.Sprintf("    [%s] %s", strings.ToUpper(a.Severity), a.Summary)
+			if a.Evidence != "" {
+				line += " | " + a.Evidence
+			}
+			fmt.Fprintln(os.Stderr, line)
+		}
+	}
+
+	// Recommendations: only high/medium
+	actionableRecs := filterActionableRecommendations(data.Recommendations)
+	if len(actionableRecs) > 0 {
+		fmt.Fprintln(os.Stderr, "  recommendations:")
+		for _, r := range actionableRecs {
+			fmt.Fprintf(os.Stderr, "    [%s] %s — %s\n", strings.ToUpper(r.Priority), r.Action, r.Reason)
+		}
+	}
+
+	// Observability Insights: only non-info severity
+	actionableInsights := filterActionableInsights(data.ObservabilityInsights)
+	if len(actionableInsights) > 0 {
+		fmt.Fprintln(os.Stderr, "  insights:")
+		for _, ins := range actionableInsights {
+			line := fmt.Sprintf("    [%s] %s", strings.ToUpper(ins.Severity), ins.Title)
+			if ins.Evidence != "" {
+				line += " | " + ins.Evidence
+			}
+			fmt.Fprintln(os.Stderr, line)
+		}
+	}
+
+	// Errors and Warnings (always show if present)
+	if len(data.Errors) > 0 {
+		fmt.Fprintln(os.Stderr, "  errors:")
+		for _, err := range data.Errors {
+			if err.File != "" && err.Line > 0 {
+				fmt.Fprintf(os.Stderr, "    %s:%d: %s\n", filepath.Base(err.File), err.Line, err.Message)
+			} else {
+				fmt.Fprintf(os.Stderr, "    %s\n", err.Message)
+			}
+		}
+	}
+	if len(data.Warnings) > 0 {
+		fmt.Fprintln(os.Stderr, "  warnings:")
+		for _, w := range data.Warnings {
+			fmt.Fprintf(os.Stderr, "    %s\n", w.Message)
+		}
+	}
+
+	// Missing Tools (actionable)
 	if len(data.MissingTools) > 0 {
-		fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Missing Tools"))
-		fmt.Fprintln(os.Stderr)
+		fmt.Fprintln(os.Stderr, "  missing_tools:")
 		for _, tool := range data.MissingTools {
-			fmt.Fprintf(os.Stderr, "  • %s\n", tool.Tool)
-			fmt.Fprintf(os.Stderr, "    Reason: %s\n", tool.Reason)
+			line := "    " + tool.Tool + ": " + tool.Reason
 			if tool.Alternatives != "" {
-				fmt.Fprintf(os.Stderr, "    Alternatives: %s\n", tool.Alternatives)
+				line += " (alt: " + tool.Alternatives + ")"
 			}
+			fmt.Fprintln(os.Stderr, line)
 		}
-		fmt.Fprintln(os.Stderr)
 	}
 
-	// MCP Failures Section
+	// MCP Failures (actionable)
 	if len(data.MCPFailures) > 0 {
-		fmt.Fprintln(os.Stderr, console.FormatSectionHeader("MCP Server Failures"))
-		fmt.Fprintln(os.Stderr)
-		for _, failure := range data.MCPFailures {
-			fmt.Fprintf(os.Stderr, "  • %s: %s\n", failure.ServerName, failure.Status)
+		fmt.Fprintln(os.Stderr, "  mcp_failures:")
+		for _, f := range data.MCPFailures {
+			fmt.Fprintf(os.Stderr, "    %s: %s\n", f.ServerName, f.Status)
 		}
-		fmt.Fprintln(os.Stderr)
 	}
 
-	// Firewall Analysis Section
-	if data.FirewallAnalysis != nil && data.FirewallAnalysis.TotalRequests > 0 {
-		fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Firewall Analysis"))
-		fmt.Fprintln(os.Stderr)
-		renderFirewallAnalysis(data.FirewallAnalysis)
+	// MCP Server Health (only if issues)
+	if data.MCPServerHealth != nil {
+		renderCompactMCPHealth(data.MCPServerHealth)
 	}
 
-	// Redacted Domains Section
-	if data.RedactedDomainsAnalysis != nil && data.RedactedDomainsAnalysis.TotalDomains > 0 {
-		fmt.Fprintln(os.Stderr, console.FormatSectionHeader("🔒 Redacted URL Domains"))
-		fmt.Fprintln(os.Stderr)
-		renderRedactedDomainsAnalysis(data.RedactedDomainsAnalysis)
+	// Safe Output Summary (compact)
+	if data.SafeOutputSummary != nil && data.SafeOutputSummary.TotalItems > 0 {
+		fmt.Fprintf(os.Stderr, "  safe_outputs: %d items — %s\n",
+			data.SafeOutputSummary.TotalItems, data.SafeOutputSummary.Summary)
 	}
 
-	// Tool Usage Section - use new table rendering
+	// Created Items (compact)
+	if len(data.CreatedItems) > 0 {
+		fmt.Fprintln(os.Stderr, "  created:")
+		for _, item := range data.CreatedItems {
+			line := "    " + item.Type
+			if item.URL != "" {
+				line += " " + item.URL
+			} else if item.Repo != "" && item.Number > 0 {
+				line += fmt.Sprintf(" %s#%d", item.Repo, item.Number)
+			}
+			fmt.Fprintln(os.Stderr, line)
+		}
+	}
+
+	// Tool Usage (compact table only when tools were used)
 	if len(data.ToolUsage) > 0 {
-		fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Tool Usage"))
-		fmt.Fprintln(os.Stderr)
-		renderToolUsageTable(data.ToolUsage)
+		fmt.Fprintln(os.Stderr, "  tools:")
+		for _, tool := range data.ToolUsage {
+			line := fmt.Sprintf("    %s ×%d", tool.Name, tool.CallCount)
+			if tool.MaxDuration != "" {
+				line += " max=" + tool.MaxDuration
+			}
+			fmt.Fprintln(os.Stderr, line)
+		}
 	}
 
-	// MCP Tool Usage Section - detailed MCP statistics
+	// MCP Tool Usage (compact)
 	if data.MCPToolUsage != nil && len(data.MCPToolUsage.Summary) > 0 {
-		fmt.Fprintln(os.Stderr, console.FormatSectionHeader("MCP Tool Usage"))
-		fmt.Fprintln(os.Stderr)
-		renderMCPToolUsageTable(data.MCPToolUsage)
-	}
-
-	// Errors and Warnings Section
-	if len(data.Errors) > 0 || len(data.Warnings) > 0 {
-		fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Errors and Warnings"))
-		fmt.Fprintln(os.Stderr)
-
-		if len(data.Errors) > 0 {
-			fmt.Fprintln(os.Stderr, console.FormatErrorMessage(fmt.Sprintf("Errors (%d):", len(data.Errors))))
-			for _, err := range data.Errors {
-				if err.File != "" && err.Line > 0 {
-					fmt.Fprintf(os.Stderr, "    %s:%d: %s\n", filepath.Base(err.File), err.Line, err.Message)
-				} else {
-					fmt.Fprintf(os.Stderr, "    %s\n", err.Message)
-				}
+		fmt.Fprintln(os.Stderr, "  mcp_tools:")
+		for _, s := range data.MCPToolUsage.Summary {
+			line := fmt.Sprintf("    %s/%s ×%d", s.ServerName, s.ToolName, s.CallCount)
+			if s.ErrorCount > 0 {
+				line += fmt.Sprintf(" errors=%d", s.ErrorCount)
 			}
-			fmt.Fprintln(os.Stderr)
+			if s.MaxDuration != "" {
+				line += " max=" + s.MaxDuration
+			}
+			fmt.Fprintln(os.Stderr, line)
 		}
-
-		if len(data.Warnings) > 0 {
-			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Warnings (%d):", len(data.Warnings))))
-			for _, warn := range data.Warnings {
-				if warn.File != "" && warn.Line > 0 {
-					fmt.Fprintf(os.Stderr, "    %s:%d: %s\n", filepath.Base(warn.File), warn.Line, warn.Message)
-				} else {
-					fmt.Fprintf(os.Stderr, "    %s\n", warn.Message)
-				}
-			}
-			fmt.Fprintln(os.Stderr)
+		// Guard policy (if present)
+		if data.MCPToolUsage.GuardPolicySummary != nil && data.MCPToolUsage.GuardPolicySummary.TotalBlocked > 0 {
+			fmt.Fprintf(os.Stderr, "    guard_blocked: %d\n", data.MCPToolUsage.GuardPolicySummary.TotalBlocked)
 		}
 	}
 
-	// Location
-	fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Logs Location"))
-	fmt.Fprintln(os.Stderr)
+	// Firewall Analysis (compact)
+	if data.FirewallAnalysis != nil && data.FirewallAnalysis.TotalRequests > 0 {
+		renderCompactFirewall(data.FirewallAnalysis)
+	}
+
+	// Policy Analysis (compact)
+	if data.PolicyAnalysis != nil && len(data.PolicyAnalysis.RuleHits) > 0 {
+		fmt.Fprintf(os.Stderr, "  firewall_policy: %s\n", data.PolicyAnalysis.PolicySummary)
+	}
+
+	// Experiments
+	if data.Experiments != nil && len(data.Experiments.Assignments) > 0 {
+		parts := make([]string, 0, len(data.Experiments.Assignments))
+		for name, variant := range data.Experiments.Assignments {
+			parts = append(parts, name+"="+variant)
+		}
+		sort.Strings(parts)
+		fmt.Fprintf(os.Stderr, "  experiments: %s\n", strings.Join(parts, " "))
+	}
+
+	// Logs path (final line)
 	absPath, _ := filepath.Abs(logsPath)
-	fmt.Fprintf(os.Stderr, "  %s\n", absPath)
-	fmt.Fprintln(os.Stderr)
+	fmt.Fprintf(os.Stderr, "  logs: %s\n", absPath)
 }
 
-// renderOverview renders the overview section using the new rendering system
-func renderOverview(overview OverviewData) {
-	// Format Status with optional Conclusion
-	statusLine := overview.Status
-	if overview.Conclusion != "" && overview.Status == "completed" {
-		statusLine = fmt.Sprintf("%s (%s)", overview.Status, overview.Conclusion)
+// filterActionableFindings returns findings with severity > info/success
+func filterActionableFindings(findings []Finding) []Finding {
+	var result []Finding
+	for _, f := range findings {
+		if f.Severity == "critical" || f.Severity == "high" || f.Severity == "medium" || f.Severity == "low" {
+			result = append(result, f)
+		}
 	}
-
-	display := OverviewDisplay{
-		RunID:    overview.RunID,
-		Workflow: overview.WorkflowName,
-		Status:   statusLine,
-		Duration: overview.Duration,
-		Event:    overview.Event,
-		Branch:   overview.Branch,
-		URL:      overview.URL,
-		Files:    overview.LogsPath,
-	}
-
-	fmt.Fprint(os.Stderr, console.RenderStruct(display))
+	return result
 }
 
-// renderMetrics renders the metrics section using the new rendering system
-func renderMetrics(metrics MetricsData) {
-	fmt.Fprint(os.Stderr, console.RenderStruct(metrics))
+// filterActionableRecommendations returns high/medium priority recommendations
+func filterActionableRecommendations(recs []Recommendation) []Recommendation {
+	var result []Recommendation
+	for _, r := range recs {
+		if r.Priority == "high" || r.Priority == "medium" {
+			result = append(result, r)
+		}
+	}
+	return result
 }
 
-// renderJobsTable renders the jobs as a table using console.RenderTable
-func renderJobsTable(jobs []JobData) {
-	auditReportLog.Printf("Rendering jobs table with %d jobs", len(jobs))
-	config := console.TableConfig{
-		Headers: []string{"Name", "Status", "Conclusion", "Duration"},
-		Rows:    make([][]string, 0, len(jobs)),
+// filterActionableInsights returns insights with severity > info
+func filterActionableInsights(insights []ObservabilityInsight) []ObservabilityInsight {
+	var result []ObservabilityInsight
+	for _, ins := range insights {
+		if ins.Severity == "critical" || ins.Severity == "high" || ins.Severity == "medium" || ins.Severity == "low" {
+			result = append(result, ins)
+		}
 	}
-
-	for _, job := range jobs {
-		conclusion := job.Conclusion
-		if conclusion == "" {
-			conclusion = "-"
-		}
-		duration := job.Duration
-		if duration == "" {
-			duration = "-"
-		}
-
-		row := []string{
-			stringutil.Truncate(job.Name, 40),
-			job.Status,
-			conclusion,
-			duration,
-		}
-		config.Rows = append(config.Rows, row)
-	}
-
-	fmt.Fprint(os.Stderr, console.RenderTable(config))
+	return result
 }
 
-// renderToolUsageTable renders tool usage as a table with custom formatting
-func renderToolUsageTable(toolUsage []ToolUsageInfo) {
-	auditReportLog.Printf("Rendering tool usage table with %d tools", len(toolUsage))
-	config := console.TableConfig{
-		Headers: []string{"Tool", "Calls", "Max Input", "Max Output", "Max Duration"},
-		Rows:    make([][]string, 0, len(toolUsage)),
+// renderCompactMCPHealth renders MCP health issues in compact form (only problems)
+func renderCompactMCPHealth(health *MCPServerHealth) {
+	if health == nil {
+		return
 	}
-
-	for _, tool := range toolUsage {
-		inputStr := "N/A"
-		if tool.MaxInputSize > 0 {
-			inputStr = console.FormatNumber(tool.MaxInputSize)
+	// Only render if there are unhealthy servers
+	hasIssues := false
+	for _, server := range health.Servers {
+		if server.Status != "healthy" {
+			hasIssues = true
+			break
 		}
-		outputStr := "N/A"
-		if tool.MaxOutputSize > 0 {
-			outputStr = console.FormatNumber(tool.MaxOutputSize)
-		}
-		durationStr := "N/A"
-		if tool.MaxDuration != "" {
-			durationStr = tool.MaxDuration
-		}
-
-		row := []string{
-			stringutil.Truncate(tool.Name, 40),
-			fmt.Sprintf("%d", tool.CallCount),
-			inputStr,
-			outputStr,
-			durationStr,
-		}
-		config.Rows = append(config.Rows, row)
 	}
-
-	fmt.Fprint(os.Stderr, console.RenderTable(config))
-}
-
-// renderMCPToolUsageTable renders MCP tool usage with detailed statistics
-func renderMCPToolUsageTable(mcpData *MCPToolUsageData) {
-	auditReportLog.Printf("Rendering MCP tool usage table with %d tools", len(mcpData.Summary))
-
-	// Render server-level statistics first
-	if len(mcpData.Servers) > 0 {
-		fmt.Fprintln(os.Stderr, "  Server Statistics:")
-		fmt.Fprintln(os.Stderr)
-
-		serverConfig := console.TableConfig{
-			Headers: []string{"Server", "Requests", "Tool Calls", "Total Input", "Total Output", "Avg Duration", "Errors"},
-			Rows:    make([][]string, 0, len(mcpData.Servers)),
-		}
-
-		for _, server := range mcpData.Servers {
-			inputStr := console.FormatFileSize(int64(server.TotalInputSize))
-			outputStr := console.FormatFileSize(int64(server.TotalOutputSize))
-			durationStr := server.AvgDuration
-			if durationStr == "" {
-				durationStr = "N/A"
-			}
-			errorStr := fmt.Sprintf("%d", server.ErrorCount)
-			if server.ErrorCount == 0 {
-				errorStr = "-"
-			}
-
-			row := []string{
-				stringutil.Truncate(server.ServerName, 25),
-				fmt.Sprintf("%d", server.RequestCount),
-				fmt.Sprintf("%d", server.ToolCallCount),
-				inputStr,
-				outputStr,
-				durationStr,
-				errorStr,
-			}
-			serverConfig.Rows = append(serverConfig.Rows, row)
-		}
-
-		fmt.Fprint(os.Stderr, console.RenderTable(serverConfig))
-		fmt.Fprintln(os.Stderr)
+	if !hasIssues {
+		return
 	}
-
-	// Render tool-level statistics
-	if len(mcpData.Summary) > 0 {
-		fmt.Fprintln(os.Stderr, "  Tool Statistics:")
-		fmt.Fprintln(os.Stderr)
-
-		toolConfig := console.TableConfig{
-			Headers: []string{"Server", "Tool", "Calls", "Total In", "Total Out", "Max In", "Max Out"},
-			Rows:    make([][]string, 0, len(mcpData.Summary)),
+	fmt.Fprintln(os.Stderr, "  mcp_health:")
+	for _, server := range health.Servers {
+		if server.Status != "healthy" {
+			fmt.Fprintf(os.Stderr, "    %s: %s\n", server.ServerName, server.Status)
 		}
-
-		for _, tool := range mcpData.Summary {
-			totalInStr := console.FormatFileSize(int64(tool.TotalInputSize))
-			totalOutStr := console.FormatFileSize(int64(tool.TotalOutputSize))
-			maxInStr := console.FormatFileSize(int64(tool.MaxInputSize))
-			maxOutStr := console.FormatFileSize(int64(tool.MaxOutputSize))
-
-			row := []string{
-				stringutil.Truncate(tool.ServerName, 20),
-				stringutil.Truncate(tool.ToolName, 30),
-				fmt.Sprintf("%d", tool.CallCount),
-				totalInStr,
-				totalOutStr,
-				maxInStr,
-				maxOutStr,
-			}
-			toolConfig.Rows = append(toolConfig.Rows, row)
-		}
-
-		fmt.Fprint(os.Stderr, console.RenderTable(toolConfig))
 	}
 }
 
-// renderFirewallAnalysis renders firewall analysis with summary and domain breakdown
-func renderFirewallAnalysis(analysis *FirewallAnalysis) {
-	// Summary statistics
-	fmt.Fprintf(os.Stderr, "  Total Requests : %d\n", analysis.TotalRequests)
-	fmt.Fprintf(os.Stderr, "  Allowed        : %d\n", analysis.AllowedRequests)
-	fmt.Fprintf(os.Stderr, "  Blocked        : %d\n", analysis.BlockedRequests)
-	fmt.Fprintln(os.Stderr)
-
-	// Allowed domains
-	if len(analysis.AllowedDomains) > 0 {
-		fmt.Fprintln(os.Stderr, "  Allowed Domains:")
-		for _, domain := range analysis.AllowedDomains {
-			if stats, ok := analysis.RequestsByDomain[domain]; ok {
-				fmt.Fprintf(os.Stderr, "    ✓ %s (%d requests)\n", domain, stats.Allowed)
-			}
-		}
-		fmt.Fprintln(os.Stderr)
+// renderCompactFirewall renders firewall analysis in compact form
+func renderCompactFirewall(fa *FirewallAnalysis) {
+	if fa == nil {
+		return
 	}
-
-	// Blocked domains
-	if len(analysis.BlockedDomains) > 0 {
-		fmt.Fprintln(os.Stderr, "  Blocked Domains:")
-		for _, domain := range analysis.BlockedDomains {
-			if stats, ok := analysis.RequestsByDomain[domain]; ok {
-				fmt.Fprintf(os.Stderr, "    ✗ %s (%d requests)\n", domain, stats.Blocked)
-			}
-		}
-		fmt.Fprintln(os.Stderr)
+	line := fmt.Sprintf("  firewall: %d requests", fa.TotalRequests)
+	if len(fa.BlockedDomains) > 0 {
+		line += fmt.Sprintf(" blocked_domains=%d", len(fa.BlockedDomains))
 	}
-}
-
-// renderRedactedDomainsAnalysis renders redacted domains analysis
-func renderRedactedDomainsAnalysis(analysis *RedactedDomainsAnalysis) {
-	// Summary statistics
-	fmt.Fprintf(os.Stderr, "  Total Domains Redacted: %d\n", analysis.TotalDomains)
-	fmt.Fprintln(os.Stderr)
-
-	// List domains
-	if len(analysis.Domains) > 0 {
-		fmt.Fprintln(os.Stderr, "  Redacted Domains:")
-		for _, domain := range analysis.Domains {
-			fmt.Fprintf(os.Stderr, "    🔒 %s\n", domain)
-		}
-		fmt.Fprintln(os.Stderr)
-	}
-}
-
-// renderKeyFindings renders key findings with colored severity indicators
-func renderKeyFindings(findings []Finding) {
-	// Group findings by severity for better presentation
-	critical := []Finding{}
-	high := []Finding{}
-	medium := []Finding{}
-	low := []Finding{}
-	info := []Finding{}
-
-	for _, finding := range findings {
-		switch finding.Severity {
-		case "critical":
-			critical = append(critical, finding)
-		case "high":
-			high = append(high, finding)
-		case "medium":
-			medium = append(medium, finding)
-		case "low":
-			low = append(low, finding)
-		default:
-			info = append(info, finding)
-		}
-	}
-
-	// Render critical findings first
-	for _, finding := range critical {
-		fmt.Fprintf(os.Stderr, "  🔴 %s [%s]\n", console.FormatErrorMessage(finding.Title), finding.Category)
-		fmt.Fprintf(os.Stderr, "     %s\n", finding.Description)
-		if finding.Impact != "" {
-			fmt.Fprintf(os.Stderr, "     Impact: %s\n", finding.Impact)
-		}
-		fmt.Fprintln(os.Stderr)
-	}
-
-	// Then high severity
-	for _, finding := range high {
-		fmt.Fprintf(os.Stderr, "  🟠 %s [%s]\n", console.FormatWarningMessage(finding.Title), finding.Category)
-		fmt.Fprintf(os.Stderr, "     %s\n", finding.Description)
-		if finding.Impact != "" {
-			fmt.Fprintf(os.Stderr, "     Impact: %s\n", finding.Impact)
-		}
-		fmt.Fprintln(os.Stderr)
-	}
-
-	// Medium severity
-	for _, finding := range medium {
-		fmt.Fprintf(os.Stderr, "  🟡 %s [%s]\n", finding.Title, finding.Category)
-		fmt.Fprintf(os.Stderr, "     %s\n", finding.Description)
-		if finding.Impact != "" {
-			fmt.Fprintf(os.Stderr, "     Impact: %s\n", finding.Impact)
-		}
-		fmt.Fprintln(os.Stderr)
-	}
-
-	// Low severity
-	for _, finding := range low {
-		fmt.Fprintf(os.Stderr, "  ℹ️  %s [%s]\n", finding.Title, finding.Category)
-		fmt.Fprintf(os.Stderr, "     %s\n", finding.Description)
-		if finding.Impact != "" {
-			fmt.Fprintf(os.Stderr, "     Impact: %s\n", finding.Impact)
-		}
-		fmt.Fprintln(os.Stderr)
-	}
-
-	// Info findings
-	for _, finding := range info {
-		fmt.Fprintf(os.Stderr, "  ✅ %s [%s]\n", console.FormatSuccessMessage(finding.Title), finding.Category)
-		fmt.Fprintf(os.Stderr, "     %s\n", finding.Description)
-		if finding.Impact != "" {
-			fmt.Fprintf(os.Stderr, "     Impact: %s\n", finding.Impact)
-		}
-		fmt.Fprintln(os.Stderr)
-	}
-}
-
-// renderRecommendations renders actionable recommendations
-func renderRecommendations(recommendations []Recommendation) {
-	// Group by priority
-	high := []Recommendation{}
-	medium := []Recommendation{}
-	low := []Recommendation{}
-
-	for _, rec := range recommendations {
-		switch rec.Priority {
-		case "high":
-			high = append(high, rec)
-		case "medium":
-			medium = append(medium, rec)
-		default:
-			low = append(low, rec)
-		}
-	}
-
-	// Render high priority first
-	for i, rec := range high {
-		fmt.Fprintf(os.Stderr, "  %d. [HIGH] %s\n", i+1, console.FormatWarningMessage(rec.Action))
-		fmt.Fprintf(os.Stderr, "     Reason: %s\n", rec.Reason)
-		if rec.Example != "" {
-			fmt.Fprintf(os.Stderr, "     Example: %s\n", rec.Example)
-		}
-		fmt.Fprintln(os.Stderr)
-	}
-
-	// Medium priority
-	startIdx := len(high) + 1
-	for i, rec := range medium {
-		fmt.Fprintf(os.Stderr, "  %d. [MEDIUM] %s\n", startIdx+i, rec.Action)
-		fmt.Fprintf(os.Stderr, "     Reason: %s\n", rec.Reason)
-		if rec.Example != "" {
-			fmt.Fprintf(os.Stderr, "     Example: %s\n", rec.Example)
-		}
-		fmt.Fprintln(os.Stderr)
-	}
-
-	// Low priority
-	startIdx += len(medium)
-	for i, rec := range low {
-		fmt.Fprintf(os.Stderr, "  %d. [LOW] %s\n", startIdx+i, rec.Action)
-		fmt.Fprintf(os.Stderr, "     Reason: %s\n", rec.Reason)
-		if rec.Example != "" {
-			fmt.Fprintf(os.Stderr, "     Example: %s\n", rec.Example)
-		}
-		fmt.Fprintln(os.Stderr)
-	}
-}
-
-// renderFailureAnalysis renders failure analysis information
-func renderFailureAnalysis(analysis *FailureAnalysis) {
-	fmt.Fprintf(os.Stderr, "  Primary Failure: %s\n", console.FormatErrorMessage(analysis.PrimaryFailure))
-	fmt.Fprintln(os.Stderr)
-
-	if len(analysis.FailedJobs) > 0 {
-		fmt.Fprintf(os.Stderr, "  Failed Jobs:\n")
-		for _, job := range analysis.FailedJobs {
-			fmt.Fprintf(os.Stderr, "    • %s\n", job)
-		}
-		fmt.Fprintln(os.Stderr)
-	}
-
-	fmt.Fprintf(os.Stderr, "  Error Summary: %s\n", analysis.ErrorSummary)
-	fmt.Fprintln(os.Stderr)
-
-	if analysis.RootCause != "" {
-		fmt.Fprintf(os.Stderr, "  Identified Root Cause: %s\n", console.FormatWarningMessage(analysis.RootCause))
-		fmt.Fprintln(os.Stderr)
-	}
-}
-
-// renderPerformanceMetrics renders performance metrics
-func renderPerformanceMetrics(metrics *PerformanceMetrics) {
-	if metrics.TokensPerMinute > 0 {
-		fmt.Fprintf(os.Stderr, "  Tokens per Minute: %.1f\n", metrics.TokensPerMinute)
-	}
-
-	if metrics.CostEfficiency != "" {
-		efficiencyDisplay := metrics.CostEfficiency
-		switch metrics.CostEfficiency {
-		case "excellent", "good":
-			efficiencyDisplay = console.FormatSuccessMessage(metrics.CostEfficiency)
-		case "moderate":
-			efficiencyDisplay = console.FormatWarningMessage(metrics.CostEfficiency)
-		case "poor":
-			efficiencyDisplay = console.FormatErrorMessage(metrics.CostEfficiency)
-		}
-		fmt.Fprintf(os.Stderr, "  Cost Efficiency: %s\n", efficiencyDisplay)
-	}
-
-	if metrics.AvgToolDuration != "" {
-		fmt.Fprintf(os.Stderr, "  Average Tool Duration: %s\n", metrics.AvgToolDuration)
-	}
-
-	if metrics.MostUsedTool != "" {
-		fmt.Fprintf(os.Stderr, "  Most Used Tool: %s\n", metrics.MostUsedTool)
-	}
-
-	if metrics.NetworkRequests > 0 {
-		fmt.Fprintf(os.Stderr, "  Network Requests: %d\n", metrics.NetworkRequests)
-	}
-
-	fmt.Fprintln(os.Stderr)
+	fmt.Fprintln(os.Stderr, line)
 }

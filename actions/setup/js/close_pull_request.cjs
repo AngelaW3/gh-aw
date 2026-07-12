@@ -1,13 +1,14 @@
 // @ts-check
 /// <reference types="@actions/github-script" />
 
-const { getErrorMessage } = require("./error_helpers.cjs");
+const { createAuthenticatedGitHubClient } = require("./handler_auth.cjs");
+const { ERR_NOT_FOUND } = require("./error_codes.cjs");
+const { createCloseEntityHandler, checkLabelFilter, buildCommentBody, PULL_REQUEST_CONFIG } = require("./close_entity_helpers.cjs");
+const { resolveTargetRepoConfig, resolveAndValidateRepo } = require("./repo_helpers.cjs");
 
 /**
  * @typedef {import('./types/handler-factory').HandlerFactoryFunction} HandlerFactoryFunction
  */
-
-const HANDLER_TYPE = "close_pull_request";
 
 /**
  * Get pull request details using REST API
@@ -25,7 +26,7 @@ async function getPullRequestDetails(github, owner, repo, prNumber) {
   });
 
   if (!pr) {
-    throw new Error(`Pull request #${prNumber} not found in ${owner}/${repo}`);
+    throw new Error(`${ERR_NOT_FOUND}: Pull request #${prNumber} not found in ${owner}/${repo}`);
   }
 
   return pr;
@@ -75,13 +76,18 @@ async function closePullRequest(github, owner, repo, prNumber) {
  * @type {HandlerFactoryFunction}
  */
 async function main(config = {}) {
-  // Extract configuration
   const requiredLabels = config.required_labels || [];
   const requiredTitlePrefix = config.required_title_prefix || "";
-  const maxCount = config.max || 10;
-  const comment = config.comment || "";
+  const { defaultTargetRepo, allowedRepos } = resolveTargetRepoConfig(config);
+  const githubClient = await createAuthenticatedGitHubClient(config);
+  const configuredTargetRepo = config["target-repo"] || "";
 
-  core.info(`Close pull request configuration: max=${maxCount}`);
+  core.info(`Close pull request configuration: max=${config.max || 10}`);
+  core.info(`Configured target repo: ${configuredTargetRepo || "(unset)"}`);
+  core.info(`Default target repo: ${defaultTargetRepo}`);
+  if (allowedRepos.size > 0) {
+    core.info(`Allowed repos: ${Array.from(allowedRepos).join(", ")}`);
+  }
   if (requiredLabels.length > 0) {
     core.info(`Required labels: ${requiredLabels.join(", ")}`);
   }
@@ -89,182 +95,74 @@ async function main(config = {}) {
     core.info(`Required title prefix: ${requiredTitlePrefix}`);
   }
 
-  // Track how many items we've processed for max limit
-  let processedCount = 0;
+  return createCloseEntityHandler(
+    config,
+    PULL_REQUEST_CONFIG,
+    {
+      resolveTarget(item) {
+        // Resolve and validate target repository
+        const repoResult = resolveAndValidateRepo(item, defaultTargetRepo, allowedRepos, "pull request");
+        if (!repoResult.success) {
+          return { success: false, error: repoResult.error };
+        }
+        const { repo: entityRepo, repoParts } = repoResult;
 
-  /**
-   * Message handler function that processes a single close_pull_request message
-   * @param {Object} message - The close_pull_request message to process
-   * @param {Object} resolvedTemporaryIds - Map of temporary IDs to {repo, number}
-   * @returns {Promise<Object>} Result with success/error status
-   */
-  return async function handleClosePullRequest(message, resolvedTemporaryIds) {
-    // Check if we've hit the max limit
-    if (processedCount >= maxCount) {
-      core.warning(`Skipping close_pull_request: max count of ${maxCount} reached`);
-      return {
-        success: false,
-        error: `Max count of ${maxCount} reached`,
-      };
-    }
+        let prNumber;
+        if (item.pull_request_number !== undefined) {
+          prNumber = parseInt(String(item.pull_request_number), 10);
+          if (isNaN(prNumber)) {
+            return { success: false, error: `Invalid pull request number: ${item.pull_request_number}` };
+          }
+        } else {
+          const contextPR = context.payload?.pull_request?.number;
+          if (!contextPR) {
+            return { success: false, error: "No pull_request_number provided and not in pull request context" };
+          }
+          prNumber = contextPR;
+        }
+        return { success: true, entityNumber: prNumber, owner: repoParts.owner, repo: repoParts.repo, entityRepo };
+      },
 
-    processedCount++;
+      getDetails: getPullRequestDetails,
 
-    const item = message;
+      validateLabels(entity, entityNumber, requiredLabels) {
+        if (!checkLabelFilter(entity.labels, requiredLabels)) {
+          return {
+            valid: false,
+            warning: `Skipping PR #${entityNumber}: does not match label filter (required: ${requiredLabels.join(", ")})`,
+            error: "PR does not match required labels",
+          };
+        }
+        return { valid: true };
+      },
 
-    // Determine PR number
-    let prNumber;
-    if (item.pull_request_number !== undefined) {
-      prNumber = parseInt(String(item.pull_request_number), 10);
-      if (isNaN(prNumber)) {
-        core.warning(`Invalid pull request number: ${item.pull_request_number}`);
-        return {
-          success: false,
-          error: `Invalid pull request number: ${item.pull_request_number}`,
-        };
-      }
-    } else {
-      // Use context PR if available
-      const contextPR = context.payload?.pull_request?.number;
-      if (!contextPR) {
-        core.warning("No pull_request_number provided and not in pull request context");
-        return {
-          success: false,
-          error: "No pull_request_number provided and not in pull request context",
-        };
-      }
-      prNumber = contextPR;
-    }
-
-    core.info(`Processing close_pull_request for PR #${prNumber}`);
-
-    // Get PR details
-    const { owner, repo } = context.repo;
-    let pr;
-    try {
-      pr = await getPullRequestDetails(github, owner, repo, prNumber);
-    } catch (error) {
-      const errorMsg = getErrorMessage(error);
-      core.warning(`Failed to get PR #${prNumber} details: ${errorMsg}`);
-      return {
-        success: false,
-        error: `Failed to get PR #${prNumber} details: ${errorMsg}`,
-      };
-    }
-
-    // Check if already closed
-    if (pr.state === "closed") {
-      core.info(`PR #${prNumber} is already closed`);
-      return {
-        success: true,
-        pull_request_number: pr.number,
-        pull_request_url: pr.html_url,
-      };
-    }
-
-    // Check label filter
-    if (!checkLabelFilter(pr.labels, requiredLabels)) {
-      core.info(`Skipping PR #${prNumber}: does not match label filter (required: ${requiredLabels.join(", ")})`);
-      return {
-        success: false,
-        error: `PR does not match required labels`,
-      };
-    }
-
-    // Check title prefix filter
-    if (!checkTitlePrefixFilter(pr.title, requiredTitlePrefix)) {
-      core.info(`Skipping PR #${prNumber}: title does not start with '${requiredTitlePrefix}'`);
-      return {
-        success: false,
-        error: `PR title does not start with required prefix`,
-      };
-    }
-
-    // Add comment if requested
-    if (comment && comment.trim()) {
-      try {
+      buildCommentBody(sanitizedBody) {
         const triggeringPRNumber = context.payload?.pull_request?.number;
         const triggeringIssueNumber = context.payload?.issue?.number;
-        const commentBody = buildCommentBody(comment, triggeringIssueNumber, triggeringPRNumber);
-        await addPullRequestComment(github, owner, repo, prNumber, commentBody);
-        core.info(`Added comment to PR #${prNumber}`);
-      } catch (error) {
-        const errorMsg = getErrorMessage(error);
-        core.warning(`Failed to add comment to PR #${prNumber}: ${errorMsg}`);
-        // Continue with closing even if comment fails
-      }
-    }
+        return buildCommentBody(sanitizedBody, triggeringIssueNumber, triggeringPRNumber);
+      },
 
-    // Close the PR
-    try {
-      const closedPR = await closePullRequest(github, owner, repo, prNumber);
-      core.info(`✓ Closed PR #${prNumber}: ${closedPR.title}`);
-      return {
-        success: true,
-        pull_request_number: closedPR.number,
-        pull_request_url: closedPR.html_url,
-      };
-    } catch (error) {
-      const errorMsg = getErrorMessage(error);
-      core.warning(`Failed to close PR #${prNumber}: ${errorMsg}`);
-      return {
-        success: false,
-        error: `Failed to close PR #${prNumber}: ${errorMsg}`,
-      };
-    }
-  };
-}
+      addComment: addPullRequestComment,
 
-/**
- * Check if labels match the required labels filter
- * @param {Array<{name: string}>} prLabels - Labels on the PR
- * @param {string[]} requiredLabels - Required labels (any match)
- * @returns {boolean} True if PR has at least one required label
- */
-function checkLabelFilter(prLabels, requiredLabels) {
-  if (requiredLabels.length === 0) {
-    return true;
-  }
-  const labelNames = prLabels.map(l => l.name);
-  return requiredLabels.some(required => labelNames.includes(required));
-}
+      closeEntity(github, owner, repo, prNumber) {
+        core.info(`Closing PR #${prNumber} in ${owner}/${repo}`);
+        return closePullRequest(github, owner, repo, prNumber);
+      },
 
-/**
- * Check if title matches the required prefix filter
- * @param {string} title - PR title
- * @param {string} requiredTitlePrefix - Required title prefix
- * @returns {boolean} True if title starts with required prefix
- */
-function checkTitlePrefixFilter(title, requiredTitlePrefix) {
-  if (!requiredTitlePrefix) {
-    return true;
-  }
-  return title.startsWith(requiredTitlePrefix);
-}
+      continueOnCommentError: true,
 
-/**
- * Build comment body with tracker ID and footer
- * @param {string} body - The original comment body
- * @param {number|undefined} triggeringIssueNumber - Issue number that triggered this workflow
- * @param {number|undefined} triggeringPRNumber - PR number that triggered this workflow
- * @returns {string} The complete comment body with tracker ID and footer
- */
-function buildCommentBody(body, triggeringIssueNumber, triggeringPRNumber) {
-  const { getTrackerID } = require("./get_tracker_id.cjs");
-  const { generateFooter } = require("./generate_footer.cjs");
-
-  const workflowName = process.env.GH_AW_WORKFLOW_NAME || "Workflow";
-  const workflowSource = process.env.GH_AW_WORKFLOW_SOURCE || "";
-  const workflowSourceURL = process.env.GH_AW_WORKFLOW_SOURCE_URL || "";
-  const runId = context.runId;
-  const githubServer = process.env.GITHUB_SERVER_URL || "https://github.com";
-  const runUrl = context.payload.repository ? `${context.payload.repository.html_url}/actions/runs/${runId}` : `${githubServer}/${context.repo.owner}/${context.repo.repo}/actions/runs/${runId}`;
-
-  let commentBody = body.trim();
-  commentBody += getTrackerID("markdown");
-  commentBody += generateFooter(workflowName, runUrl, workflowSource, workflowSourceURL, triggeringIssueNumber, triggeringPRNumber, undefined);
-
-  return commentBody;
+      buildSuccessResult(closedEntity, commentResult, wasAlreadyClosed, commentPosted) {
+        return {
+          success: true,
+          pull_request_number: closedEntity.number,
+          pull_request_url: closedEntity.html_url,
+          alreadyClosed: wasAlreadyClosed,
+          commentPosted,
+        };
+      },
+    },
+    githubClient
+  );
 }
 
 module.exports = { main };

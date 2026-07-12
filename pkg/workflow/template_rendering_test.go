@@ -77,7 +77,7 @@ Normal content here.
 		t.Error("Compiled workflow should contain interpolation and template rendering step")
 	}
 
-	if !strings.Contains(compiledStr, "uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd") {
+	if !strings.Contains(compiledStr, "uses: actions/github-script@") { // SHA varies
 		t.Error("Interpolation and template rendering step should use github-script action")
 	}
 
@@ -118,16 +118,16 @@ Normal content here.
 	}
 
 	// Verify the setupGlobals helper is used
-	if !strings.Contains(compiledStr, "const { setupGlobals } = require('/opt/gh-aw/actions/setup_globals.cjs')") {
+	if !strings.Contains(compiledStr, "const { setupGlobals } = require('${{ runner.temp }}/gh-aw/actions/setup_globals.cjs')") {
 		t.Error("Template rendering step should use setupGlobals helper")
 	}
 
-	if !strings.Contains(compiledStr, "setupGlobals(core, github, context, exec, io)") {
+	if !strings.Contains(compiledStr, "setupGlobals(core, github, context, exec, io, getOctokit)") {
 		t.Error("Template rendering step should call setupGlobals function")
 	}
 
 	// Verify the interpolate_prompt script is loaded via require
-	if !strings.Contains(compiledStr, "const { main } = require('/opt/gh-aw/actions/interpolate_prompt.cjs')") {
+	if !strings.Contains(compiledStr, "const { main } = require('${{ runner.temp }}/gh-aw/actions/interpolate_prompt.cjs')") {
 		t.Error("Template rendering step should require interpolate_prompt.cjs")
 	}
 

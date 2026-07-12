@@ -14,11 +14,9 @@
 package workflow
 
 import (
-	"encoding/json"
-	"fmt"
+	"slices"
 
 	"github.com/github/gh-aw/pkg/logger"
-	"github.com/github/gh-aw/pkg/sliceutil"
 )
 
 var sandboxLog = logger.New("workflow:sandbox")
@@ -27,11 +25,11 @@ var sandboxLog = logger.New("workflow:sandbox")
 type SandboxType string
 
 const (
-	SandboxTypeAWF     SandboxType = "awf"             // Uses AWF (Agent Workflow Firewall)
-	SandboxTypeSRT     SandboxType = "srt"             // Uses Anthropic Sandbox Runtime
-	SandboxTypeDefault SandboxType = "default"         // Alias for AWF (backward compat)
-	SandboxTypeRuntime SandboxType = "sandbox-runtime" // Alias for SRT (backward compat)
+	SandboxTypeAWF     SandboxType = "awf"     // Uses AWF (Agent Workflow Firewall)
+	SandboxTypeDefault SandboxType = "default" // Alias for AWF (backward compat)
 )
+
+const defaultAgentWorkspaceWritePath = "/tmp/gh-aw/agent"
 
 // SandboxConfig represents the top-level sandbox configuration from front matter
 // New format: { agent: "awf"|"srt"|{type, config}, mcp: {port, command, ...} }
@@ -48,14 +46,30 @@ type SandboxConfig struct {
 
 // AgentSandboxConfig represents the agent sandbox configuration
 type AgentSandboxConfig struct {
-	ID       string                `yaml:"id,omitempty"`      // Agent ID: "awf" or "srt" (replaces Type in new object format)
-	Type     SandboxType           `yaml:"type,omitempty"`    // Sandbox type: "awf" or "srt" (legacy, use ID instead)
-	Disabled bool                  `yaml:"-"`                 // True when agent is explicitly set to false (disables firewall). This is a runtime flag, not serialized to YAML.
-	Config   *SandboxRuntimeConfig `yaml:"config,omitempty"`  // Custom SRT config (optional)
-	Command  string                `yaml:"command,omitempty"` // Custom command to replace AWF or SRT installation
-	Args     []string              `yaml:"args,omitempty"`    // Additional arguments to append to the command
-	Env      map[string]string     `yaml:"env,omitempty"`     // Environment variables to set on the step
-	Mounts   []string              `yaml:"mounts,omitempty"`  // Container mounts to add for AWF (format: "source:dest:mode")
+	ID               string                                `yaml:"id,omitempty"`                // Agent ID: "awf" or "srt" (replaces Type in new object format)
+	Type             SandboxType                           `yaml:"type,omitempty"`              // Sandbox type: "awf" or "srt" (legacy, use ID instead)
+	Version          string                                `yaml:"version,omitempty"`           // AWF version override used to install and run the matching firewall version
+	Platform         string                                `yaml:"platform,omitempty"`          // AWF platform.type override (github.com, ghes, ghec, ghec-self-hosted)
+	NetworkIsolation bool                                  `yaml:"network-isolation,omitempty"` // AWF network topology egress mode (awf --network-isolation)
+	Disabled         bool                                  `yaml:"-"`                           // True when agent is explicitly set to false (disables firewall). This is a runtime flag, not serialized to YAML.
+	DisableReason    string                                `yaml:"-"`                           // Operator-authored justification from dangerously-disable-sandbox-agent feature; available for diagnostics and audit logging.
+	Config           *SandboxRuntimeConfig                 `yaml:"config,omitempty"`            // Custom SRT config (optional)
+	Command          string                                `yaml:"command,omitempty"`           // Custom command to replace AWF or SRT installation
+	Args             []string                              `yaml:"args,omitempty"`              // Additional arguments to append to the command
+	Env              map[string]string                     `yaml:"env,omitempty"`               // Environment variables to set on the step
+	Mounts           []string                              `yaml:"mounts,omitempty"`            // Container mounts to add for AWF (format: "source:dest:mode")
+	Memory           string                                `yaml:"memory,omitempty"`            // Memory limit for the AWF container (e.g., "4g", "8g")
+	ModelFallback    *TemplatableBool                      `yaml:"model-fallback,omitempty"`    // AWF API proxy model fallback enable/disable flag (optional)
+	Targets          map[string]*AgentAPIProxyTargetConfig `yaml:"targets,omitempty"`           // Per-provider API proxy target overrides keyed by provider name (e.g. "openai", "anthropic")
+}
+
+// AgentAPIProxyTargetConfig configures a single LLM provider's API proxy target.
+type AgentAPIProxyTargetConfig struct {
+	// AuthHeader is the custom authentication header name sent with API requests.
+	// When set, the raw API key is sent as "<authHeader>: <key>" instead of the
+	// provider default ("Authorization" for OpenAI, "x-api-key" for Anthropic).
+	// Example: "api-key" for Azure OpenAI gateways.
+	AuthHeader string `yaml:"authHeader,omitempty"`
 }
 
 // SandboxRuntimeConfig represents the Anthropic Sandbox Runtime configuration
@@ -104,164 +118,69 @@ func getAgentType(agent *AgentSandboxConfig) SandboxType {
 // isSupportedSandboxType checks if a sandbox type is valid/supported
 func isSupportedSandboxType(sandboxType SandboxType) bool {
 	return sandboxType == SandboxTypeAWF ||
-		sandboxType == SandboxTypeSRT ||
-		sandboxType == SandboxTypeDefault ||
-		sandboxType == SandboxTypeRuntime
+		sandboxType == SandboxTypeDefault
 }
 
-// isSRTEnabled checks if Sandbox Runtime is enabled for the workflow
-func isSRTEnabled(workflowData *WorkflowData) bool {
-	if workflowData == nil || workflowData.SandboxConfig == nil {
-		sandboxLog.Print("No sandbox config, SRT disabled")
-		return false
-	}
-
-	config := workflowData.SandboxConfig
-
-	// Check new format: sandbox.agent
-	if config.Agent != nil {
-		// Get effective type from ID or Type field
-		agentType := getAgentType(config.Agent)
-		enabled := agentType == SandboxTypeSRT || agentType == SandboxTypeRuntime
-		sandboxLog.Printf("SRT enabled check (new format): %v (type=%s)", enabled, agentType)
-		return enabled
-	}
-
-	// Check legacy format: sandbox.type
-	enabled := config.Type == SandboxTypeRuntime || config.Type == SandboxTypeSRT
-	sandboxLog.Printf("SRT enabled check (legacy format): %v (type=%s)", enabled, config.Type)
-	return enabled
-}
-
-// generateSRTConfigJSON generates the .srt-settings.json content
-// Network configuration is always derived from the top-level 'network' field.
-// User-provided sandbox config can override filesystem, ignoreViolations, and enableWeakerNestedSandbox.
-func generateSRTConfigJSON(workflowData *WorkflowData) (string, error) {
-	if workflowData == nil {
-		return "", fmt.Errorf("workflowData is nil")
-	}
-
-	sandboxConfig := workflowData.SandboxConfig
+// migrateSRTToAWF converts any SRT sandbox configuration to AWF
+// This is a codemod that automatically migrates workflows from the deprecated SRT to AWF
+func migrateSRTToAWF(sandboxConfig *SandboxConfig) *SandboxConfig {
 	if sandboxConfig == nil {
-		return "", fmt.Errorf("sandbox config is nil")
+		return nil
 	}
 
-	// Start with base SRT config
-	sandboxLog.Print("Generating SRT config from network permissions")
-
-	// Generate network config from top-level network field (always)
-	// Network config is NOT user-configurable from sandbox.agent.config
-	domainMap := make(map[string]bool)
-
-	// Add Copilot default domains
-	for _, domain := range CopilotDefaultDomains {
-		domainMap[domain] = true
+	// Migrate legacy Type field from SRT/sandbox-runtime to AWF/default
+	if sandboxConfig.Type == "srt" || sandboxConfig.Type == "sandbox-runtime" {
+		sandboxLog.Printf("Migrating legacy sandbox type from %s to awf", sandboxConfig.Type)
+		sandboxConfig.Type = SandboxTypeAWF
 	}
 
-	// Add NetworkPermissions domains (if specified)
-	if workflowData.NetworkPermissions != nil && len(workflowData.NetworkPermissions.Allowed) > 0 {
-		// Expand ecosystem identifiers and add individual domains
-		expandedDomains := GetAllowedDomains(workflowData.NetworkPermissions)
-		for _, domain := range expandedDomains {
-			domainMap[domain] = true
+	// Migrate Agent.Type field from SRT to AWF
+	if sandboxConfig.Agent != nil {
+		if sandboxConfig.Agent.Type == "srt" || sandboxConfig.Agent.Type == "sandbox-runtime" {
+			sandboxLog.Printf("Migrating agent type from %s to awf", sandboxConfig.Agent.Type)
+			sandboxConfig.Agent.Type = SandboxTypeAWF
+		}
+		// Migrate Agent.ID field from SRT to AWF
+		if sandboxConfig.Agent.ID == "srt" || sandboxConfig.Agent.ID == "sandbox-runtime" {
+			sandboxLog.Printf("Migrating agent ID from %s to awf", sandboxConfig.Agent.ID)
+			sandboxConfig.Agent.ID = "awf"
 		}
 	}
 
-	// Convert map keys to slice - using functional helper
-	allowedDomains := sliceutil.MapToSlice(domainMap)
-	SortStrings(allowedDomains)
-
-	srtConfig := &SandboxRuntimeConfig{
-		Network: &SRTNetworkConfig{
-			AllowedDomains:      allowedDomains,
-			BlockedDomains:      []string{},
-			AllowUnixSockets:    []string{"/var/run/docker.sock"},
-			AllowLocalBinding:   false,
-			AllowAllUnixSockets: true,
-		},
-		Filesystem: &SRTFilesystemConfig{
-			DenyRead:   []string{},
-			AllowWrite: []string{".", "/home/runner/.copilot", "/home/runner/.cache", "/tmp"},
-			DenyWrite:  []string{},
-		},
-		IgnoreViolations:          map[string][]string{},
-		EnableWeakerNestedSandbox: true,
-	}
-
-	// Apply user-provided non-network config (filesystem, ignoreViolations, enableWeakerNestedSandbox)
-	var userConfig *SandboxRuntimeConfig
-	if sandboxConfig.Agent != nil && sandboxConfig.Agent.Config != nil {
-		userConfig = sandboxConfig.Agent.Config
-	} else if sandboxConfig.Config != nil {
-		userConfig = sandboxConfig.Config
-	}
-
-	if userConfig != nil {
-		sandboxLog.Print("Applying user-provided SRT config (filesystem, ignoreViolations, enableWeakerNestedSandbox)")
-
-		// Apply filesystem config if provided
-		if userConfig.Filesystem != nil {
-			srtConfig.Filesystem = userConfig.Filesystem
-			// Normalize nil slices
-			if srtConfig.Filesystem.DenyRead == nil {
-				srtConfig.Filesystem.DenyRead = []string{}
-			}
-			if srtConfig.Filesystem.AllowWrite == nil {
-				srtConfig.Filesystem.AllowWrite = []string{}
-			}
-			if srtConfig.Filesystem.DenyWrite == nil {
-				srtConfig.Filesystem.DenyWrite = []string{}
-			}
-		}
-
-		// Apply ignoreViolations if provided
-		if userConfig.IgnoreViolations != nil {
-			srtConfig.IgnoreViolations = userConfig.IgnoreViolations
-		}
-
-		// Note: EnableWeakerNestedSandbox defaults to true in srtConfig above.
-		// We only override it with the user's value if they provided a config.
-		// Since Go's bool zero value is false, if user doesn't specify this field,
-		// it will be false in userConfig. This means users must explicitly set it
-		// to true if they want it enabled when providing custom config.
-		// This is intentional: providing custom config opts into full control.
-		srtConfig.EnableWeakerNestedSandbox = userConfig.EnableWeakerNestedSandbox
-	}
-
-	// Marshal to JSON with indentation
-	jsonBytes, err := json.MarshalIndent(srtConfig, "", "  ")
-	if err != nil {
-		return "", fmt.Errorf("failed to marshal SRT config to JSON: %w", err)
-	}
-
-	sandboxLog.Printf("Generated SRT config: %s", string(jsonBytes))
-	return string(jsonBytes), nil
+	return sandboxConfig
 }
 
 // applySandboxDefaults applies default values to sandbox configuration
 // If no sandbox config exists, creates one with awf as default agent
-// If sandbox config exists but has no agent, sets agent to awf (unless using legacy Type field or sandbox: false)
+// If sandbox config exists but has no agent, sets agent to awf (unless agent is explicitly disabled)
+// If sandbox.agent is an object with no id/type (e.g., version-only), defaults the type to awf
 func applySandboxDefaults(sandboxConfig *SandboxConfig, engineConfig *EngineConfig) *SandboxConfig {
-	// If sandbox is explicitly disabled (sandbox: false), preserve that setting
+	// First, migrate any SRT references to AWF (codemod)
+	sandboxConfig = migrateSRTToAWF(sandboxConfig)
+
+	// If agent sandbox is explicitly disabled (sandbox.agent: false), preserve that setting
 	if sandboxConfig != nil && sandboxConfig.Agent != nil && sandboxConfig.Agent.Disabled {
-		sandboxLog.Print("Sandbox explicitly disabled with sandbox: false, preserving disabled state")
+		sandboxLog.Print("Agent sandbox explicitly disabled with sandbox.agent: false, preserving disabled state")
 		return sandboxConfig
 	}
 
 	// If no sandbox config exists, create one with awf as default
 	if sandboxConfig == nil {
 		sandboxLog.Print("No sandbox config found, creating default with agent: awf")
-		return &SandboxConfig{
+		sandboxConfig = &SandboxConfig{
 			Agent: &AgentSandboxConfig{
 				Type: SandboxTypeAWF,
 			},
 		}
+		ensureDefaultAgentWritePath(sandboxConfig)
+		return sandboxConfig
 	}
 
 	// If sandbox config exists with legacy Type field set, don't override with awf default
 	// The legacy Type field indicates explicit sandbox configuration
 	if sandboxConfig.Type != "" {
 		sandboxLog.Printf("Sandbox config uses legacy Type field: %s, preserving it", sandboxConfig.Type)
+		ensureDefaultAgentWritePath(sandboxConfig)
 		return sandboxConfig
 	}
 
@@ -271,7 +190,74 @@ func applySandboxDefaults(sandboxConfig *SandboxConfig, engineConfig *EngineConf
 		sandboxConfig.Agent = &AgentSandboxConfig{
 			Type: SandboxTypeAWF,
 		}
+		ensureDefaultAgentWritePath(sandboxConfig)
+		return sandboxConfig
 	}
 
+	// If sandbox.agent is configured but has no type/ID set (e.g., a version-only object
+	// like { version: "v0.25.29" } that reached here without a prior `return`), default
+	// the type to awf so the sandbox is always enabled.  This prevents a bare
+	// sandbox.agent object from silently disabling the firewall by leaving the type empty.
+	// Note: this block is only reached when Agent != nil and Disabled == false (the
+	// Disabled case returned early above).
+	if !isSupportedSandboxType(getAgentType(sandboxConfig.Agent)) {
+		sandboxLog.Print("Sandbox agent has no type/ID configured, defaulting to awf")
+		sandboxConfig.Agent.Type = SandboxTypeAWF
+	}
+
+	ensureDefaultAgentWritePath(sandboxConfig)
 	return sandboxConfig
+}
+
+func ensureDefaultAgentWritePath(sandboxConfig *SandboxConfig) {
+	if sandboxConfig == nil || sandboxConfig.Agent == nil {
+		return
+	}
+	if sandboxConfig.Agent.Config == nil {
+		sandboxConfig.Agent.Config = &SandboxRuntimeConfig{}
+	}
+	if sandboxConfig.Agent.Config.Filesystem == nil {
+		sandboxConfig.Agent.Config.Filesystem = &SRTFilesystemConfig{}
+	}
+	if slices.Contains(sandboxConfig.Agent.Config.Filesystem.AllowWrite, defaultAgentWorkspaceWritePath) {
+		return
+	}
+	sandboxConfig.Agent.Config.Filesystem.AllowWrite = append(
+		sandboxConfig.Agent.Config.Filesystem.AllowWrite,
+		defaultAgentWorkspaceWritePath,
+	)
+}
+
+// isSandboxEnabled checks if the sandbox is enabled (either explicitly or auto-enabled)
+// Returns true when:
+// - sandbox.agent is explicitly set to awf
+// - Firewall is auto-enabled (networkPermissions.Firewall is set and enabled)
+// Returns false when:
+// - sandbox.agent is false (explicitly disabled)
+// - No sandbox configuration and no auto-enabled firewall
+func isSandboxEnabled(sandboxConfig *SandboxConfig, networkPermissions *NetworkPermissions) bool {
+	// Check if sandbox.agent is explicitly disabled
+	if sandboxConfig != nil && sandboxConfig.Agent != nil && sandboxConfig.Agent.Disabled {
+		return false
+	}
+
+	// Check if sandbox.agent is explicitly configured with a type
+	if sandboxConfig != nil && sandboxConfig.Agent != nil {
+		agentType := getAgentType(sandboxConfig.Agent)
+		if isSupportedSandboxType(agentType) {
+			return true
+		}
+	}
+
+	// Check legacy top-level Type field (deprecated but still supported)
+	if sandboxConfig != nil && isSupportedSandboxType(sandboxConfig.Type) {
+		return true
+	}
+
+	// Check if firewall is auto-enabled (AWF)
+	if networkPermissions != nil && networkPermissions.Firewall != nil && networkPermissions.Firewall.Enabled {
+		return true
+	}
+
+	return false
 }

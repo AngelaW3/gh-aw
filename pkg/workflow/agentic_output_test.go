@@ -3,7 +3,6 @@
 package workflow
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,14 +23,12 @@ func TestAgenticOutputCollection(t *testing.T) {
 on: push
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 tools:
   github:
     allowed: [list_issues]
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   add-labels:
@@ -64,21 +61,29 @@ This workflow tests the agentic output collection functionality.
 
 	lockContent := string(content)
 
-	// Verify GH_AW_SAFE_OUTPUTS is set at job level with fixed path
-	if !strings.Contains(lockContent, "GH_AW_SAFE_OUTPUTS: /opt/gh-aw/safeoutputs/outputs.jsonl") {
-		t.Error("Expected 'GH_AW_SAFE_OUTPUTS: /opt/gh-aw/safeoutputs/outputs.jsonl' environment variable in generated workflow")
+	// Verify GH_AW_SAFE_OUTPUTS is set via the "Set runtime paths" step (not job-level env,
+	// because runner context is unavailable in job-level env: blocks).
+	if !strings.Contains(lockContent, `echo "GH_AW_SAFE_OUTPUTS=${RUNNER_TEMP}/gh-aw/safeoutputs/outputs.jsonl"`) {
+		t.Error("Expected GH_AW_SAFE_OUTPUTS to be set via 'Set runtime paths' step using $GITHUB_OUTPUT")
 	}
 
 	if !strings.Contains(lockContent, "- name: Ingest agent output") {
 		t.Error("Expected 'Ingest agent output' step to be in generated workflow")
 	}
 
-	if !strings.Contains(lockContent, "- name: Upload Safe Outputs") {
-		t.Error("Expected 'Upload Safe Outputs' step to be in generated workflow")
+	// Upload Safe Outputs and Upload sanitized agent output are now merged into the
+	// unified 'agent' artifact — individual upload steps no longer exist.
+	if strings.Contains(lockContent, "- name: Upload Safe Outputs\n") {
+		t.Error("Upload Safe Outputs should be removed (merged into unified agent artifact)")
 	}
 
-	if !strings.Contains(lockContent, "- name: Upload sanitized agent output") {
-		t.Error("Expected 'Upload sanitized agent output' step to be in generated workflow")
+	if strings.Contains(lockContent, "- name: Upload sanitized agent output") {
+		t.Error("Upload sanitized agent output should be removed (merged into unified agent artifact)")
+	}
+
+	// Instead, verify that the Copy Safe Outputs step is present
+	if !strings.Contains(lockContent, "- name: Copy Safe Outputs") {
+		t.Error("Expected 'Copy Safe Outputs' step to be in generated workflow")
 	}
 
 	// Verify job output declaration for GH_AW_SAFE_OUTPUTS
@@ -91,9 +96,9 @@ This workflow tests the agentic output collection functionality.
 		t.Error("Expected job output declaration for 'has_patch'")
 	}
 
-	// Verify GH_AW_SAFE_OUTPUTS is passed to Claude
-	if !strings.Contains(lockContent, "GH_AW_SAFE_OUTPUTS: ${{ env.GH_AW_SAFE_OUTPUTS }}") {
-		t.Error("Expected GH_AW_SAFE_OUTPUTS environment variable to be passed to engine")
+	// Verify GH_AW_SAFE_OUTPUTS is passed to Claude (via step output, not GITHUB_ENV)
+	if !strings.Contains(lockContent, "GH_AW_SAFE_OUTPUTS: ${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS }}") {
+		t.Error("Expected GH_AW_SAFE_OUTPUTS environment variable to be passed to engine via step output")
 	}
 
 	// NOTE: Safe outputs instructions are now provided via the MCP server tool discovery,
@@ -108,12 +113,15 @@ This workflow tests the agentic output collection functionality.
 		t.Error("Claude workflow should NOT reference 'agent_outputs' artifact (Claude CLI no longer produces output.txt)")
 	}
 
-	// Verify that both artifacts are uploaded
-	if !strings.Contains(lockContent, fmt.Sprintf("name: %s", constants.SafeOutputArtifactName)) {
-		t.Errorf("Expected GH_AW_SAFE_OUTPUTS artifact name to be '%s'", constants.SafeOutputArtifactName)
+	// Verify the unified agent artifact is used (not separate safe-output / agent-output artifacts)
+	if strings.Contains(lockContent, "name: safe-output\n") {
+		t.Errorf("Safe outputs should now be in the unified agent artifact, not a separate '%s' artifact", constants.SafeOutputArtifactName)
+	}
+	if !strings.Contains(lockContent, "name: agent\n") {
+		t.Error("Expected unified 'agent' artifact name in generated workflow")
 	}
 
-	t.Log("Claude workflow correctly includes both GH_AW_SAFE_OUTPUTS and engine output collection")
+	t.Log("Claude workflow correctly uses unified agent artifact for safe outputs")
 }
 
 func TestCodexEngineWithOutputSteps(t *testing.T) {
@@ -125,14 +133,12 @@ func TestCodexEngineWithOutputSteps(t *testing.T) {
 on: push
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 tools:
   github:
     allowed: [list_issues]
 engine: codex
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   add-labels:
@@ -165,29 +171,41 @@ This workflow tests that Codex engine gets GH_AW_SAFE_OUTPUTS but not engine out
 
 	lockContent := string(content)
 
-	// Verify that Codex workflow DOES have GH_AW_SAFE_OUTPUTS functionality at job level
-	if !strings.Contains(lockContent, "GH_AW_SAFE_OUTPUTS: /opt/gh-aw/safeoutputs/outputs.jsonl") {
-		t.Error("Codex workflow should have 'GH_AW_SAFE_OUTPUTS: /opt/gh-aw/safeoutputs/outputs.jsonl' environment variable (GH_AW_SAFE_OUTPUTS functionality)")
+	// Verify that Codex workflow DOES have GH_AW_SAFE_OUTPUTS functionality via "Set runtime paths" step
+	// (not job-level env, because runner context is unavailable in job-level env: blocks).
+	if !strings.Contains(lockContent, `echo "GH_AW_SAFE_OUTPUTS=${RUNNER_TEMP}/gh-aw/safeoutputs/outputs.jsonl"`) {
+		t.Error("Codex workflow should set GH_AW_SAFE_OUTPUTS via 'Set runtime paths' step (GH_AW_SAFE_OUTPUTS functionality)")
 	}
 
 	if !strings.Contains(lockContent, "- name: Ingest agent output") {
 		t.Error("Codex workflow should have 'Ingest agent output' step (GH_AW_SAFE_OUTPUTS functionality)")
 	}
 
-	if !strings.Contains(lockContent, "- name: Upload Safe Outputs") {
-		t.Error("Codex workflow should have 'Upload Safe Outputs' step (GH_AW_SAFE_OUTPUTS functionality)")
+	// Upload Safe Outputs and Upload sanitized agent output are now merged into the
+	// unified 'agent' artifact — individual upload steps no longer exist.
+	if strings.Contains(lockContent, "- name: Upload Safe Outputs\n") {
+		t.Error("Upload Safe Outputs should be removed (merged into unified agent artifact)")
 	}
 
-	if !strings.Contains(lockContent, "- name: Upload sanitized agent output") {
-		t.Error("Codex workflow should have 'Upload sanitized agent output' step (GH_AW_SAFE_OUTPUTS functionality)")
+	if strings.Contains(lockContent, "- name: Upload sanitized agent output") {
+		t.Error("Upload sanitized agent output should be removed (merged into unified agent artifact)")
+	}
+
+	// The Copy Safe Outputs step should be present instead
+	if !strings.Contains(lockContent, "- name: Copy Safe Outputs") {
+		t.Error("Codex workflow should have 'Copy Safe Outputs' step (GH_AW_SAFE_OUTPUTS functionality)")
 	}
 
 	if !strings.Contains(lockContent, "GH_AW_SAFE_OUTPUTS") {
 		t.Error("Codex workflow should reference GH_AW_SAFE_OUTPUTS environment variable")
 	}
 
-	if !strings.Contains(lockContent, fmt.Sprintf("name: %s", constants.SafeOutputArtifactName)) {
-		t.Errorf("Codex workflow should reference %s artifact (GH_AW_SAFE_OUTPUTS)", constants.SafeOutputArtifactName)
+	// Safe outputs are now in the unified agent artifact, not a separate safe-output artifact
+	if strings.Contains(lockContent, "name: safe-output\n") {
+		t.Errorf("Safe outputs should now be in the unified agent artifact, not a separate '%s' artifact", constants.SafeOutputArtifactName)
+	}
+	if !strings.Contains(lockContent, "name: agent\n") {
+		t.Error("Codex workflow should reference unified 'agent' artifact")
 	}
 
 	// Verify that job outputs section includes output for GH_AW_SAFE_OUTPUTS
@@ -200,22 +218,27 @@ This workflow tests that Codex engine gets GH_AW_SAFE_OUTPUTS but not engine out
 		t.Error("Codex workflow should have job output declaration for 'has_patch'")
 	}
 
-	// Verify that Codex workflow DOES have engine output collection steps
-	// (because GetDeclaredOutputFiles returns a non-empty list)
-	if !strings.Contains(lockContent, "- name: Upload engine output files") {
-		t.Error("Codex workflow should have 'Upload engine output files' step")
+	// Verify that Codex engine output files are now included in the unified agent artifact
+	// (no separate agent_outputs artifact upload step)
+	if strings.Contains(lockContent, "- name: Upload engine output files") {
+		t.Error("Codex workflow should NOT have separate 'Upload engine output files' step (merged into unified agent artifact)")
 	}
 
-	if !strings.Contains(lockContent, "name: agent_outputs") {
-		t.Error("Codex workflow should reference 'agent_outputs' artifact")
+	if strings.Contains(lockContent, "name: agent_outputs") {
+		t.Error("Codex workflow should NOT reference 'agent_outputs' artifact (merged into unified agent artifact)")
+	}
+
+	// Engine output paths should appear in the unified artifact paths
+	if !strings.Contains(lockContent, "name: agent\n") {
+		t.Error("Codex workflow should reference unified 'agent' artifact containing engine output files")
 	}
 
 	// Verify that the Codex execution step is still present
-	if !strings.Contains(lockContent, "- name: Run Codex") {
-		t.Error("Expected 'Run Codex' step to be in generated workflow")
+	if !strings.Contains(lockContent, "- name: Execute Codex CLI") {
+		t.Error("Expected 'Execute Codex CLI' step to be in generated workflow")
 	}
 
-	t.Log("Codex workflow correctly includes both GH_AW_SAFE_OUTPUTS functionality and engine output collection")
+	t.Log("Codex workflow correctly uses unified agent artifact for safe outputs and engine output files")
 }
 
 func TestEngineOutputFileDeclarations(t *testing.T) {
@@ -239,8 +262,21 @@ func TestEngineOutputFileDeclarations(t *testing.T) {
 		t.Errorf("Codex engine should declare /tmp/gh-aw/mcp-config/logs/, got: %v", codexOutputFiles[0])
 	}
 
+	// Test Gemini engine declares output files for error log collection
+	geminiEngine := NewGeminiEngine()
+	geminiOutputFiles := geminiEngine.GetDeclaredOutputFiles()
+
+	if len(geminiOutputFiles) == 0 {
+		t.Error("Gemini engine should declare output files for error log collection")
+	}
+
+	if len(geminiOutputFiles) > 0 && geminiOutputFiles[0] != "/tmp/gh-aw/gemini-client-error-*.json" {
+		t.Errorf("Gemini engine should declare /tmp/gh-aw/gemini-client-error-*.json, got: %v", geminiOutputFiles[0])
+	}
+
 	t.Logf("Claude engine declares: %v", claudeOutputFiles)
 	t.Logf("Codex engine declares: %v", codexOutputFiles)
+	t.Logf("Gemini engine declares: %v", geminiOutputFiles)
 }
 
 func TestEngineOutputCleanupExcludesTmpFiles(t *testing.T) {
@@ -600,15 +636,90 @@ This workflow tests that the redacted URLs log file is included in artifact uplo
 	}
 	lockStr := string(lockContent)
 
-	// Verify that Upload engine output files step exists
-	if !strings.Contains(lockStr, "- name: Upload engine output files") {
-		t.Error("Expected 'Upload engine output files' step to be in generated workflow")
+	// Verify that Upload engine output files step NO LONGER exists (merged into unified artifact)
+	if strings.Contains(lockStr, "- name: Upload engine output files") {
+		t.Error("'Upload engine output files' step should be removed (merged into unified agent artifact)")
 	}
 
-	// Verify that the redacted URLs log path is included in the artifact paths
+	// Verify that the engine output path is present in the unified artifact upload paths.
+	// Copilot engine declares /tmp/gh-aw/sandbox/agent/logs/ as its output path.
+	if !strings.Contains(lockStr, "/tmp/gh-aw/sandbox/agent/logs/") {
+		t.Error("Expected Copilot engine output path '/tmp/gh-aw/sandbox/agent/logs/' to be in unified agent artifact upload paths")
+	}
+
+	// Verify that the redacted URLs log path is included in the unified artifact paths
 	if !strings.Contains(lockStr, RedactedURLsLogPath) {
-		t.Errorf("Expected '%s' to be included in artifact upload paths", RedactedURLsLogPath)
+		t.Errorf("Expected '%s' to be included in unified agent artifact upload paths", RedactedURLsLogPath)
 	}
 
-	t.Log("Successfully verified that redacted URLs log path is included in engine output collection")
+	// Verify the unified agent artifact name is used
+	if !strings.Contains(lockStr, "name: agent\n") {
+		t.Error("Expected unified 'agent' artifact name in generated workflow")
+	}
+
+	t.Log("Successfully verified that redacted URLs log path is included in the unified agent artifact")
+}
+
+func TestGeminiEngineOutputFilesGeneratedByCompiler(t *testing.T) {
+	// Create temporary directory for test files
+	tmpDir := testutil.TempDir(t, "gemini-engine-output-test")
+
+	testContent := `---
+on: push
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+tools:
+  github:
+    allowed: [list_issues]
+engine: gemini
+---
+
+# Test Gemini Engine Output Collection
+
+This workflow tests that the Gemini engine error log wildcard is uploaded as an artifact.
+`
+
+	testFile := filepath.Join(tmpDir, "test-gemini-output.md")
+	if err := os.WriteFile(testFile, []byte(testContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+	if err := compiler.CompileWorkflow(testFile); err != nil {
+		t.Fatalf("Failed to compile Gemini workflow: %v", err)
+	}
+
+	lockFile := stringutil.MarkdownToLockFile(testFile)
+	lockContent, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+	lockStr := string(lockContent)
+
+	// Verify that the compiler does NOT generate a separate Upload engine output files step
+	// (engine output paths are now merged into the unified agent artifact)
+	if strings.Contains(lockStr, "- name: Upload engine output files") {
+		t.Error("Gemini workflow should NOT have separate 'Upload engine output files' step (merged into unified agent artifact)")
+	}
+
+	// Verify that the Gemini error log wildcard path is included in the unified artifact upload
+	// under /tmp/gh-aw/ (not /tmp/) so the artifact upload LCA stays at /tmp/gh-aw/
+	if !strings.Contains(lockStr, "/tmp/gh-aw/gemini-client-error-*.json") {
+		t.Error("Gemini workflow should include '/tmp/gh-aw/gemini-client-error-*.json' in unified agent artifact upload")
+	}
+	if strings.Contains(lockStr, "path: /tmp/gemini-client-error") {
+		t.Error("Gemini workflow must NOT have '/tmp/gemini-client-error' artifact path (causes wrong LCA)")
+	}
+
+	// Verify that the unified agent artifact name is used (not separate agent_outputs)
+	if strings.Contains(lockStr, "name: agent_outputs") {
+		t.Error("Gemini engine output should be in unified 'agent' artifact, not separate 'agent_outputs'")
+	}
+	if !strings.Contains(lockStr, "name: agent\n") {
+		t.Error("Gemini workflow should use unified 'agent' artifact name")
+	}
+
+	t.Log("Successfully verified that Gemini engine error log wildcard is included in the unified agent artifact")
 }

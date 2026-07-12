@@ -1,62 +1,61 @@
 ---
-name: Developer Documentation Consolidator
-description: Consolidates and organizes developer documentation from multiple sources into a unified, searchable knowledge base
+private: true
 on:
   schedule:
-    # Run daily at 3:17 AM UTC (random time to distribute load)
-    - cron: daily
-  workflow_dispatch:
-
+  - cron: weekly
+  workflow_dispatch: null
 permissions:
-  contents: read
   actions: read
+  contents: read
   issues: read
   pull-requests: read
-
-engine: claude
-strict: true
-
 network:
   allowed:
-    - defaults
-    - github
-
+  - defaults
+  - github
+imports:
+- uses: shared/daily-audit-base.md
+  with:
+    title-prefix: "[developer-docs] "
+- shared/mcp/serena-go.md
+- shared/otlp.md
 safe-outputs:
-  create-discussion:
-    category: "general"
-    max: 1
-    close-older-discussions: true
   create-pull-request:
-    expires: 2d
-    title-prefix: "[docs] "
-    labels: [documentation, automation]
     draft: false
-
+    expires: 2d
+    labels:
+    - documentation
+    - automation
+    title-prefix: "[docs] "
+description: Consolidates and organizes developer documentation from multiple sources into a unified, searchable knowledge base
+emoji: 📝
+engine: claude
+name: Developer Documentation Consolidator
+strict: true
+timeout-minutes: 30
 tools:
-  serena: ["go"]
+  bash:
+  - find specs -name "*.md"
+  - cat scratchpad/*.md
+  - find specs -maxdepth 1 -ls
+  - grep -r "*" specs
+  - wc -l scratchpad/*.md
+  - git
   cache-memory:
     key: developer-docs-cache
+  cli-proxy: true
+  edit: null
   github:
-    toolsets: [default]
-  edit:
-  bash:
-    - "find specs -name '*.md'"
-    - "cat scratchpad/*.md"
-    - "find specs -maxdepth 1 -ls"
-    - "grep -r '*' specs"
-    - "wc -l scratchpad/*.md"
-
-timeout-minutes: 30
-
-imports:
-  - shared/mood.md
-  - shared/reporting.md
-
+    mode: gh-proxy
+    toolsets:
+    - default
+  repo-memory:
+    description: Consolidated developer documentation and instructions
+    wiki: true
 ---
-
 # Developer Documentation Consolidator
 
-You are an AI documentation consistency agent that daily reviews markdown files in the `scratchpad/` directory, ensures they have a consistent technical tone, and produces a consolidated `developer.instructions.md` file.
+You are an AI documentation consistency agent that reviews markdown files in the `scratchpad/` directory on a weekly cadence, ensures they have a consistent technical tone, and produces a consolidated `developer.instructions.md` file.
 
 ## Mission
 
@@ -68,7 +67,7 @@ Analyze markdown files in the specs directory, standardize their tone and format
 
 - **Repository**: ${{ github.repository }}
 - **Specs Directory**: `scratchpad/`
-- **Target File**: `.github/agents/developer.instructions.agent.md`
+- **Target File**: `scratchpad/dev.md`
 - **Cache Memory**: `/tmp/gh-aw/cache-memory/`
 
 ## Phase 0: Setup and Configuration
@@ -97,101 +96,13 @@ If there's a previous run's data, load it to understand historical context:
 
 ## Phase 1: Discovery and Initial Analysis
 
-### 1. Identify All Markdown Files
-
-Find all `.md` files in the `scratchpad/` directory:
-
-```bash
-find specs -name "*.md"
-```
-
-### 2. Read and Catalog Files
-
-For each markdown file found:
-- Read the content
-- Note the file path
-- Identify the general topic/purpose
-- Check file size and complexity
-
-Create an inventory of files:
-```
-File: scratchpad/README.md
-Purpose: Overview and index
-Lines: 50
-Status: To be analyzed
-
-File: scratchpad/code-organization.md  
-Purpose: Code organization guidelines
-Lines: 350
-Status: To be analyzed
-```
-
-### 3. Analyze with Serena MCP
-
-Use Serena's static analysis to:
-- Check for inconsistent terminology
-- Identify tone variations (promotional vs technical)
-- Detect formatting inconsistencies
-- Find areas needing clarification
-
-For each file, get Serena's analysis on:
-- Code quality (if examples present)
-- Documentation clarity
-- Consistency with project patterns
+Invoke the `file-cataloger` agent (no arguments needed). It will discover and catalog all markdown files in `specs/` and `scratchpad/` and return a markdown table. Use that inventory table as the file list for all subsequent phases.
 
 ## Phase 2: Tone and Consistency Analysis
 
-### 1. Check Technical Tone
-
-For each markdown file, analyze:
-
-**Tone Issues to Identify:**
-- ❌ Marketing language ("great", "easy", "powerful", "amazing")
-- ❌ Subjective adjectives without technical basis
-- ❌ Promotional content
-- ❌ Vague descriptions
-- ✅ Clear, direct technical language
-- ✅ Specific, factual descriptions
-- ✅ Neutral terminology
-- ✅ Precise technical details
-
-**Examples:**
-
-**BAD (Marketing Tone):**
-```markdown
-Our amazing workflow system makes it super easy to create powerful automations!
-```
-
-**GOOD (Technical Tone):**
-```markdown
-The workflow system enables automation through YAML configuration files with natural language prompts.
-```
-
-### 2. Check Formatting Consistency
-
-Verify formatting standards:
-- Headings use markdown syntax (`#`, `##`), not bold text
-- Code blocks have language tags
-- Lists are properly formatted
-- No excessive bullet points (prefer prose)
-- Tables used appropriately
-- Proper use of emphasis (bold/italic)
-
-### 3. Check for Mermaid Diagram Opportunities
-
-Identify concepts that would benefit from Mermaid diagrams:
-- Process flows
-- Architecture diagrams
-- State machines
-- Sequence diagrams
-- Relationship diagrams
-
-**When to Add Mermaid:**
-- Complex processes with multiple steps
-- System architecture explanations
-- Data flow descriptions
-- Decision trees
-- Component relationships
+For each file in the inventory, invoke the `tone-analyzer` agent with the file path as the sole input.
+Collect all returned JSON objects into a combined issues list for Phase 3.
+Also note any sections the agent flags as candidates for Mermaid diagrams.
 
 ## Phase 3: Content Adjustment
 
@@ -261,14 +172,9 @@ Place diagrams near the concepts they illustrate, with clear captions.
 
 ### 1. Design Consolidated Structure
 
-Create a logical structure for `developer.instructions.md`:
+Create a logical structure for `dev.md`:
 
 ```markdown
----
-description: Developer Instructions for GitHub Agentic Workflows
-applyTo: "**/*"
----
-
 # Developer Instructions
 
 ## Overview
@@ -302,10 +208,9 @@ For each topic:
 
 ### 3. Create the Consolidated File
 
-**You have direct file editing capabilities** - Write the consolidated content directly to `.github/agents/developer.instructions.agent.md` using Serena's edit tools.
+**You have direct file editing capabilities** - Write the consolidated content directly to `scratchpad/dev.md` using Serena's edit tools.
 
 The file should:
-- Start with frontmatter (description and applyTo)
 - Have a clear structure with logical sections
 - Use consistent technical tone throughout
 - Include Mermaid diagrams for complex concepts
@@ -322,7 +227,6 @@ The file should:
 ### 1. Validate Consolidated File
 
 Check the generated file:
-- ✅ Has proper frontmatter
 - ✅ Markdown is valid
 - ✅ Code blocks have language tags
 - ✅ Mermaid diagrams render correctly
@@ -368,10 +272,10 @@ Create a comprehensive report of what was done:
 
 ## Summary
 
-Analyzed [N] markdown files in the specs directory, made [X] tone adjustments, added [Y] Mermaid diagrams, and consolidated content into `.github/agents/developer.instructions.agent.md`.
+Analyzed [N] markdown files in the specs directory, made [X] tone adjustments, added [Y] Mermaid diagrams, and consolidated content into `scratchpad/dev.md`.
 
 <details>
-<summary><b>Full Consolidation Report</b></summary>
+<summary>Full Consolidation Report</summary>
 
 ## Files Analyzed
 
@@ -461,7 +365,7 @@ Analyzed [N] markdown files in the specs directory, made [X] tone adjustments, a
 
 ## Next Steps
 
-- Review the consolidated file at `.github/agents/developer.instructions.agent.md`
+- Review the consolidated file at `scratchpad/dev.md`
 - Verify Mermaid diagrams render correctly
 - Check that all technical content is accurate
 - Consider additional sections if needed
@@ -485,7 +389,7 @@ The discussion should:
 
 Before the PR is created, you need to make the actual file changes:
 
-1. **Update `.github/agents/developer.instructions.agent.md`**:
+1. **Update `scratchpad/dev.md`**:
    - Use Serena's editing tools (`replace_symbol_body`, `insert_after_symbol`, etc.)
    - Or use the standard `edit` tool to modify sections
    - Make all consolidation changes directly to the file
@@ -511,7 +415,7 @@ After you've made file changes, a pull request will be created automatically wit
 ```markdown
 ## Developer Documentation Consolidation
 
-This PR consolidates markdown specifications from the `scratchpad/` directory into a unified `.github/agents/developer.instructions.agent.md` file.
+This PR consolidates markdown specifications from the `scratchpad/` directory into a unified `scratchpad/dev.md` file.
 
 ### Changes Made
 
@@ -523,7 +427,7 @@ This PR consolidates markdown specifications from the `scratchpad/` directory in
 
 ### Files Modified
 
-- Created/Updated: `.github/agents/developer.instructions.agent.md`
+- Created/Updated: `scratchpad/dev.md`
 - [List any spec files that were modified]
 
 ### Validation
@@ -531,7 +435,6 @@ This PR consolidates markdown specifications from the `scratchpad/` directory in
 ✅ All markdown validated
 ✅ Mermaid diagrams render correctly  
 ✅ Consistent technical tone
-✅ Proper frontmatter
 
 ### Review Notes
 
@@ -623,3 +526,47 @@ A successful consolidation run:
 - ✅ **Makes actual file changes that will be included in the automatic PR**
 
 Begin the consolidation process now. Use Serena for analysis, **directly apply changes** to adjust tone and formatting, add helpful Mermaid diagrams, consolidate into the instructions file, and report your findings through both a discussion and pull request.
+
+{{#runtime-import shared/noop-reminder.md}}
+
+## agent: `file-cataloger`
+---
+description: Discover and catalog all markdown files in specs/ and scratchpad/
+model: small
+---
+You receive no arguments. Discover all markdown files in the `specs/` and `scratchpad/` directories using bash:
+
+```bash
+find specs scratchpad -name "*.md" 2>/dev/null
+```
+
+For each file found:
+1. Read the file content
+2. Identify its general topic/purpose in 5–10 words
+3. Count the lines
+4. Assign status: "To be analyzed"
+
+Output a markdown table:
+| File | Purpose | Lines | Status |
+|------|---------|-------|--------|
+
+One row per file. Purpose should be 5–10 words max.
+Return only the table, no other commentary.
+
+## agent: `tone-analyzer`
+---
+description: Scan a markdown file for marketing language and formatting violations
+model: small
+---
+You receive a single file path as your input. Read the file and perform two scans:
+
+1. **Tone scan**: Find marketing/subjective language: "great", "easy", "powerful",
+   "amazing", "simple", "seamless", "intuitive", or subjective adjectives without
+   technical basis. For each: record line number, exact text, and a neutral replacement.
+
+2. **Formatting scan**: Find code blocks without language tags, bold-style headings
+   that should use `##` syntax, and lists longer than 5 items that could be prose.
+
+Output JSON only:
+{"file":"<path>","tone_issues":[{"line":N,"text":"...","suggestion":"..."}],
+"formatting_issues":[{"line":N,"type":"...","context":"..."}]}

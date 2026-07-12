@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "📝"
 description: Reviews and improves technical documentation based on provided topics
 on:
   workflow_dispatch:
@@ -24,10 +26,10 @@ network:
     - github
 
 imports:
-  - shared/mood.md
   - ../skills/documentation/SKILL.md
   - ../agents/technical-doc-writer.agent.md
 
+  - shared/otlp.md
 safe-outputs:
   add-comment:
     max: 1
@@ -37,16 +39,17 @@ safe-outputs:
     labels: [documentation]
     reviewers: copilot
     draft: false
-  upload-asset:
+  upload-artifact:
+    retention-days: 30
   messages:
-    footer: "> 📝 *Documentation by [{workflow_name}]({run_url})*"
+    footer: "> 📝 *Documentation by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
     run-started: "✍️ The Technical Writer begins! [{workflow_name}]({run_url}) is documenting this {event_type}..."
     run-success: "📝 Documentation complete! [{workflow_name}]({run_url}) has written the docs. Clear as crystal! ✨"
     run-failure: "✍️ Writer's block! [{workflow_name}]({run_url}) {status}. The page remains blank..."
 
 steps:
   - name: Setup Node.js
-    uses: actions/setup-node@v6
+    uses: actions/setup-node@v6.4.0
     with:
       node-version: '24'
       cache: 'npm'
@@ -63,13 +66,19 @@ steps:
     run: npm run build
 
 tools:
+  cli-proxy: true
   cache-memory: true
+  repo-memory:
+    wiki: true
+    description: "Technical documentation library"
   github:
+    mode: gh-proxy
     toolsets: [default]
   edit:
   bash: true
 
 timeout-minutes: 10
+
 
 ---
 
@@ -105,7 +114,11 @@ When reviewing documentation for the specified topic in the **docs/** folder:
 
 1. **Analyze the topic** provided in the workflow input: "${{ github.event.inputs.topic }}"
 
-2. **Review relevant documentation files** in the docs/ folder related to the topic
+2. **Find relevant documentation files** using `search` before browsing files manually:
+   - Query with the topic: e.g., `search("${{ github.event.inputs.topic }}")`
+   - Run additional targeted queries if needed (e.g., `search("${{ github.event.inputs.topic }} examples")`)
+   - Read each returned file path to get the full content
+   - Then review those files in the docs/ folder
 
 3. **Make improvements** to the documentation as needed:
    - Fix clarity and conciseness issues
@@ -148,3 +161,5 @@ When reviewing documentation for the specified topic in the **docs/** folder:
 Keep your feedback specific, actionable, and empathetic. Focus on the most impactful improvements for the topic: "${{ github.event.inputs.topic }}"
 
 You have access to cache-memory for persistent storage across runs, which you can use to track documentation patterns and improvement suggestions.
+
+{{#runtime-import shared/noop-reminder.md}}

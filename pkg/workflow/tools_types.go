@@ -1,6 +1,9 @@
 package workflow
 
 import (
+	"maps"
+	"strings"
+
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/types"
 )
@@ -71,15 +74,23 @@ type ToolsConfig struct {
 	WebSearch        *WebSearchToolConfig        `yaml:"web-search,omitempty"`
 	Edit             *EditToolConfig             `yaml:"edit,omitempty"`
 	Playwright       *PlaywrightToolConfig       `yaml:"playwright,omitempty"`
-	Serena           *SerenaToolConfig           `yaml:"serena,omitempty"`
 	AgenticWorkflows *AgenticWorkflowsToolConfig `yaml:"agentic-workflows,omitempty"`
 	CacheMemory      *CacheMemoryToolConfig      `yaml:"cache-memory,omitempty"`
+	CommentMemory    *CommentMemoryToolConfig    `yaml:"comment-memory,omitempty"`
 	RepoMemory       *RepoMemoryToolConfig       `yaml:"repo-memory,omitempty"`
-	Timeout          *int                        `yaml:"timeout,omitempty"`
-	StartupTimeout   *int                        `yaml:"startup-timeout,omitempty"`
+	Timeout          *TemplatableInt32           `yaml:"timeout,omitempty"`
+	StartupTimeout   *TemplatableInt32           `yaml:"startup-timeout,omitempty"`
 
 	// Custom MCP tools (anything not in the above list)
 	Custom map[string]MCPServerConfig `yaml:",inline"`
+
+	// CLIProxy enables mounting MCP servers as standalone CLI tools on PATH.
+	// When true, each user-facing MCP server gets a bash wrapper script placed in
+	// a read-only directory added to PATH. The servers remain in the MCP gateway
+	// config, but are filtered out of the agent's final MCP config so the agent
+	// uses the CLI instead of the MCP protocol.
+	// Default is false.
+	CLIProxy bool `yaml:"cli-proxy,omitempty"`
 
 	// Raw map for backwards compatibility
 	raw map[string]any
@@ -135,6 +146,9 @@ func mcpServerConfigToMap(config MCPServerConfig) map[string]any {
 	if len(config.Headers) > 0 {
 		result["headers"] = config.Headers
 	}
+	if config.Auth != nil {
+		result["auth"] = config.Auth
+	}
 
 	// Add container-specific fields
 	if config.Container != "" {
@@ -150,10 +164,13 @@ func mcpServerConfigToMap(config MCPServerConfig) map[string]any {
 		result["mounts"] = config.Mounts
 	}
 
-	// Add custom fields (these override standard fields if there are conflicts)
-	for key, value := range config.CustomFields {
-		result[key] = value
+	// Add guard policies if set
+	if len(config.GuardPolicies) > 0 {
+		result["guard-policies"] = config.GuardPolicies
 	}
+
+	// Add custom fields (these override standard fields if there are conflicts)
+	maps.Copy(result, config.CustomFields)
 
 	return result
 }
@@ -194,28 +211,23 @@ func (t *ToolsConfig) ToMap() map[string]any {
 	if t.Playwright != nil {
 		result["playwright"] = t.Playwright
 	}
-	if t.Serena != nil {
-		// Convert back based on whether it was short syntax or object
-		if len(t.Serena.ShortSyntax) > 0 {
-			result["serena"] = t.Serena.ShortSyntax
-		} else {
-			result["serena"] = t.Serena
-		}
-	}
 	if t.AgenticWorkflows != nil {
 		result["agentic-workflows"] = t.AgenticWorkflows.Enabled
 	}
 	if t.CacheMemory != nil {
 		result["cache-memory"] = t.CacheMemory.Raw
 	}
+	if t.CommentMemory != nil {
+		result["comment-memory"] = t.CommentMemory.Raw
+	}
 	if t.RepoMemory != nil {
 		result["repo-memory"] = t.RepoMemory.Raw
 	}
 	if t.Timeout != nil {
-		result["timeout"] = *t.Timeout
+		result["timeout"] = t.Timeout.ToValue()
 	}
 	if t.StartupTimeout != nil {
-		result["startup-timeout"] = *t.StartupTimeout
+		result["startup-timeout"] = t.StartupTimeout.ToValue()
 	}
 
 	// Add custom tools - convert MCPServerConfig to map[string]any
@@ -257,57 +269,117 @@ func (g GitHubToolsets) ToStringSlice() []string {
 	return result
 }
 
+// GitHubMCPMode represents the MCP transport/deployment mode for the GitHub tool.
+type GitHubMCPMode string
+
+const (
+	// GitHubMCPModeLocal runs the GitHub MCP server as a Docker container on the runner.
+	GitHubMCPModeLocal GitHubMCPMode = "local"
+	// GitHubMCPModeRemote connects to the hosted GitHub MCP service.
+	GitHubMCPModeRemote GitHubMCPMode = "remote"
+	// GitHubMCPModeGHProxy routes GitHub operations through the gh CLI proxy.
+	GitHubMCPModeGHProxy GitHubMCPMode = "gh-proxy"
+	// GitHubMCPModeCLI is a legacy alias for GitHubMCPModeGHProxy.
+	GitHubMCPModeCLI GitHubMCPMode = "cli"
+)
+
+// GitHubIntegrityLevel represents the minimum integrity level required for repository access
+type GitHubIntegrityLevel string
+
+const (
+	// GitHubIntegrityNone allows access with no integrity requirements
+	GitHubIntegrityNone GitHubIntegrityLevel = "none"
+	// GitHubIntegrityUnapproved requires unapproved-level integrity
+	GitHubIntegrityUnapproved GitHubIntegrityLevel = "unapproved"
+	// GitHubIntegrityApproved requires approved-level integrity
+	GitHubIntegrityApproved GitHubIntegrityLevel = "approved"
+	// GitHubIntegrityMerged requires merged-level integrity
+	GitHubIntegrityMerged GitHubIntegrityLevel = "merged"
+)
+
+// GitHubReposScope represents the repository scope for guard policy enforcement
+// Can be one of: "all", "public", or an array of repository patterns
+type GitHubReposScope any // string or []any (YAML-parsed arrays are []any)
+
 // GitHubToolConfig represents the configuration for the GitHub tool
 // Can be nil (enabled with defaults), string, or an object with specific settings
 type GitHubToolConfig struct {
 	Allowed     GitHubAllowedTools `yaml:"allowed,omitempty"`
-	Mode        string             `yaml:"mode,omitempty"`
+	Mode        GitHubMCPMode      `yaml:"mode,omitempty"`
+	Type        string             `yaml:"type,omitempty"`
 	Version     string             `yaml:"version,omitempty"`
 	Args        []string           `yaml:"args,omitempty"`
 	ReadOnly    bool               `yaml:"read-only,omitempty"`
 	GitHubToken string             `yaml:"github-token,omitempty"`
 	Toolset     GitHubToolsets     `yaml:"toolsets,omitempty"`
 	Lockdown    bool               `yaml:"lockdown,omitempty"`
-	App         *GitHubAppConfig   `yaml:"app,omitempty"` // GitHub App configuration for token minting
-}
+	GitHubApp   *GitHubAppConfig   `yaml:"github-app,omitempty"` // GitHub App configuration for token minting
 
-// PlaywrightDomain represents a domain name allowed for Playwright browser automation
-type PlaywrightDomain string
-
-// PlaywrightAllowedDomains is a slice of allowed domain names for Playwright
-type PlaywrightAllowedDomains []PlaywrightDomain
-
-// ToStringSlice converts PlaywrightAllowedDomains to []string
-func (p PlaywrightAllowedDomains) ToStringSlice() []string {
-	result := make([]string, len(p))
-	for i, domain := range p {
-		result[i] = string(domain)
-	}
-	return result
+	// Guard policy fields (flat syntax under github:)
+	// AllowedRepos defines the access scope for policy enforcement.
+	// Supports: "all", "public", or an array of patterns ["owner/repo", "owner/*"] (lowercase)
+	AllowedRepos GitHubReposScope `yaml:"allowed-repos,omitempty"`
+	// Repos is deprecated. Use AllowedRepos (yaml:"allowed-repos") instead.
+	Repos GitHubReposScope `yaml:"repos,omitempty"`
+	// MinIntegrity defines the minimum integrity level required: "none", "unapproved", "approved", "merged"
+	MinIntegrity GitHubIntegrityLevel `yaml:"min-integrity,omitempty"`
+	// BlockedUsers is an optional list of GitHub usernames whose content is unconditionally blocked.
+	// Items from these users receive "blocked" integrity (below "none") and are always denied.
+	BlockedUsers []string `yaml:"blocked-users,omitempty"`
+	// BlockedUsersExpr holds a GitHub Actions expression (e.g. "${{ vars.BLOCKED_USERS }}") that
+	// resolves at runtime to a comma- or newline-separated list of blocked usernames.
+	// Set when the blocked-users field is a string expression rather than a literal array.
+	BlockedUsersExpr string `yaml:"-"`
+	// TrustedUsers is an optional list of GitHub usernames whose content is elevated to "approved"
+	// integrity regardless of author_association. Takes precedence over min-integrity checks but
+	// not over blocked-users. Requires min-integrity to be set.
+	TrustedUsers []string `yaml:"trusted-users,omitempty"`
+	// TrustedUsersExpr holds a GitHub Actions expression (e.g. "${{ vars.TRUSTED_USERS }}") that
+	// resolves at runtime to a comma- or newline-separated list of trusted usernames.
+	// Set when the trusted-users field is a string expression rather than a literal array.
+	TrustedUsersExpr string `yaml:"-"`
+	// ApprovalLabels is an optional list of GitHub label names that promote a content item's
+	// effective integrity to "approved" when present. Does not override BlockedUsers.
+	ApprovalLabels []string `yaml:"approval-labels,omitempty"`
+	// ApprovalLabelsExpr holds a GitHub Actions expression (e.g. "${{ vars.APPROVAL_LABELS }}") that
+	// resolves at runtime to a comma- or newline-separated list of approval label names.
+	// Set when the approval-labels field is a string expression rather than a literal array.
+	ApprovalLabelsExpr string `yaml:"-"`
+	// EndorsementReactions is an optional list of GitHub reaction types that promote content
+	// integrity to "approved" when added by maintainers. Only enforced in proxy mode (DIFC/CLI proxy);
+	// ignored in MCP gateway mode. Requires integrity-reactions feature flag and MCPG >= v0.2.18.
+	// When the feature flag is enabled and this field is not set, defaults to ["THUMBS_UP", "HEART"].
+	// Valid values: THUMBS_UP, THUMBS_DOWN, HEART, HOORAY, CONFUSED, ROCKET, EYES, LAUGH
+	EndorsementReactions []string `yaml:"endorsement-reactions,omitempty"`
+	// DisapprovalReactions is an optional list of GitHub reaction types that demote content
+	// integrity when added by maintainers. Only enforced in proxy mode (DIFC/CLI proxy);
+	// ignored in MCP gateway mode. Requires integrity-reactions feature flag and MCPG >= v0.2.18.
+	// When the feature flag is enabled and this field is not set, defaults to ["THUMBS_DOWN", "CONFUSED"].
+	// Valid values: THUMBS_UP, THUMBS_DOWN, HEART, HOORAY, CONFUSED, ROCKET, EYES, LAUGH
+	DisapprovalReactions []string `yaml:"disapproval-reactions,omitempty"`
+	// DisapprovalIntegrity is the integrity level assigned when a disapproval reaction is present.
+	// Optional, defaults to "none". Requires integrity-reactions feature flag and MCPG >= v0.2.18.
+	// Valid values: "none", "unapproved", "approved", "merged"
+	DisapprovalIntegrity string `yaml:"disapproval-integrity,omitempty"`
+	// EndorserMinIntegrity is the minimum integrity level required for an endorser (reactor) to
+	// promote content. Optional, defaults to "approved". Requires integrity-reactions feature flag
+	// and MCPG >= v0.2.18.
+	// Valid values: "approved", "unapproved", "merged"
+	EndorserMinIntegrity string `yaml:"endorser-min-integrity,omitempty"`
 }
 
 // PlaywrightToolConfig represents the configuration for the Playwright tool
 type PlaywrightToolConfig struct {
-	Version        string                   `yaml:"version,omitempty"`
-	AllowedDomains PlaywrightAllowedDomains `yaml:"allowed_domains,omitempty"`
-	Args           []string                 `yaml:"args,omitempty"`
+	Version string   `yaml:"version,omitempty"`
+	Args    []string `yaml:"args,omitempty"`
+	// Mode selects the integration approach: "mcp" (default) runs a Docker-based MCP
+	// server; "cli" installs @playwright/cli via npm for token-efficient CLI invocations.
+	Mode string `yaml:"mode,omitempty"`
 }
 
-// SerenaToolConfig represents the configuration for the Serena MCP tool
-type SerenaToolConfig struct {
-	Version   string                       `yaml:"version,omitempty"`
-	Args      []string                     `yaml:"args,omitempty"`
-	Mode      string                       `yaml:"mode,omitempty"` // "docker" (default) or "local" (uses uvx)
-	Languages map[string]*SerenaLangConfig `yaml:"languages,omitempty"`
-	// ShortSyntax stores the array of language names when using short syntax (e.g., ["go", "typescript"])
-	ShortSyntax []string `yaml:"-"`
-}
-
-// SerenaLangConfig represents per-language configuration for Serena
-type SerenaLangConfig struct {
-	Version      string `yaml:"version,omitempty"`
-	GoModFile    string `yaml:"go-mod-file,omitempty"`   // Path to go.mod file (Go only)
-	GoplsVersion string `yaml:"gopls-version,omitempty"` // Version of gopls to install (Go only)
+// IsCLIMode returns true when the playwright tool is configured in CLI mode (mode: cli).
+func (p *PlaywrightToolConfig) IsCLIMode() bool {
+	return p != nil && strings.EqualFold(p.Mode, "cli")
 }
 
 // BashToolConfig represents the configuration for the Bash tool
@@ -344,6 +416,13 @@ type CacheMemoryToolConfig struct {
 	Raw any `yaml:"-"`
 }
 
+// CommentMemoryToolConfig represents the configuration for comment-memory.
+// This is handled separately by comment_memory.go.
+type CommentMemoryToolConfig struct {
+	// Can be boolean, object, or null - handled by comment_memory.go
+	Raw any `yaml:"-"`
+}
+
 // MCPServerConfig represents the configuration for a custom MCP server.
 // It embeds BaseMCPServerConfig for common fields and adds workflow-specific fields.
 // This provides partial type safety for common MCP configuration fields
@@ -355,6 +434,12 @@ type MCPServerConfig struct {
 	Mode     string   `yaml:"mode,omitempty"`     // MCP server mode (stdio, http, remote, local)
 	Toolsets []string `yaml:"toolsets,omitempty"` // Toolsets to enable
 
+	// Guard policies for access control at the MCP gateway level
+	// This is a general field that can hold server-specific policy configurations
+	// For GitHub: policies are represented via GitHubAllowOnlyPolicy on GitHubToolConfig
+	// For Jira/WorkIQ: define similar server-specific policy types
+	GuardPolicies map[string]any `yaml:"guard-policies,omitempty"`
+
 	// For truly dynamic configuration (server-specific fields not covered above)
 	CustomFields map[string]any `yaml:",inline"`
 }
@@ -364,17 +449,25 @@ type MCPServerConfig struct {
 // Per MCP Gateway Specification v1.0.0: All stdio-based MCP servers MUST be containerized.
 // Direct command execution is not supported.
 type MCPGatewayRuntimeConfig struct {
-	Container      string            `yaml:"container,omitempty"`      // Container image for the gateway (required)
-	Version        string            `yaml:"version,omitempty"`        // Optional version/tag for the container
-	Entrypoint     string            `yaml:"entrypoint,omitempty"`     // Optional entrypoint override for the container
-	Args           []string          `yaml:"args,omitempty"`           // Arguments for docker run
-	EntrypointArgs []string          `yaml:"entrypointArgs,omitempty"` // Arguments passed to container entrypoint
-	Env            map[string]string `yaml:"env,omitempty"`            // Environment variables for the gateway
-	Port           int               `yaml:"port,omitempty"`           // Port for the gateway HTTP server (default: 8080)
-	APIKey         string            `yaml:"api-key,omitempty"`        // API key for gateway authentication
-	Domain         string            `yaml:"domain,omitempty"`         // Domain for gateway URL (localhost or host.docker.internal)
-	Mounts         []string          `yaml:"mounts,omitempty"`         // Volume mounts for the gateway container (format: "source:dest:mode")
-	PayloadDir     string            `yaml:"payload-dir,omitempty"`    // Directory path for storing large payload JSON files (must be absolute path)
+	Container            string            `yaml:"container,omitempty"`              // Container image for the gateway (required)
+	Version              string            `yaml:"version,omitempty"`                // Optional version/tag for the container
+	Entrypoint           string            `yaml:"entrypoint,omitempty"`             // Optional entrypoint override for the container
+	Args                 []string          `yaml:"args,omitempty"`                   // Arguments for docker run
+	EntrypointArgs       []string          `yaml:"entrypointArgs,omitempty"`         // Arguments passed to container entrypoint
+	Env                  map[string]string `yaml:"env,omitempty"`                    // Environment variables for the gateway
+	Port                 int               `yaml:"port,omitempty"`                   // Port for the gateway HTTP server (default: 8080)
+	APIKey               string            `yaml:"api-key,omitempty"`                // API key for gateway authentication
+	Domain               string            `yaml:"domain,omitempty"`                 // Domain for gateway URL (localhost or host.docker.internal)
+	Mounts               []string          `yaml:"mounts,omitempty"`                 // Volume mounts for the gateway container (format: "source:dest:mode")
+	PayloadDir           string            `yaml:"payload-dir,omitempty"`            // Directory path for storing large payload JSON files (must be absolute path)
+	PayloadPathPrefix    string            `yaml:"payload-path-prefix,omitempty"`    // Path prefix to remap payload paths for agent containers (e.g., /workspace/payloads)
+	PayloadSizeThreshold int               `yaml:"payload-size-threshold,omitempty"` // Size threshold in bytes for storing payloads to disk (default: 524288 = 512KB)
+	TrustedBots          []string          `yaml:"trusted-bots,omitempty"`           // Additional bot identity strings to pass to the gateway, merged with its built-in list
+	KeepaliveInterval    int               `yaml:"keepalive-interval,omitempty"`     // Keepalive ping interval in seconds for HTTP MCP backends (0=default 1500s, -1=disabled, >0=custom)
+	SessionTimeout       string            `yaml:"session-timeout,omitempty"`        // Session timeout for MCP gateway sessions as a Go duration string (e.g. "4h", "30m"); empty = gateway default (precedence: stdin config > MCP_GATEWAY_SESSION_TIMEOUT env var > built-in default 6h)
+	ToolTimeout          string            `yaml:"tool-timeout,omitempty"`           // Timeout for individual MCP tool calls as a Go duration string (e.g. "2m", "30s"); empty = gateway built-in default (60s)
+	OTLPEndpoint         string            `yaml:"-"`                                // OTLP collector endpoint (derived from observability.otlp, not user-settable)
+	OTLPHeaders          string            `yaml:"-"`                                // Raw OTLP HTTP headers string (derived from observability.otlp, not user-settable)
 }
 
 // HasTool checks if a tool is present in the configuration
@@ -398,12 +491,12 @@ func (t *Tools) HasTool(name string) bool {
 		return t.Edit != nil
 	case "playwright":
 		return t.Playwright != nil
-	case "serena":
-		return t.Serena != nil
 	case "agentic-workflows":
 		return t.AgenticWorkflows != nil
 	case "cache-memory":
 		return t.CacheMemory != nil
+	case "comment-memory":
+		return t.CommentMemory != nil
 	case "repo-memory":
 		return t.RepoMemory != nil
 	case "timeout":
@@ -443,14 +536,14 @@ func (t *Tools) GetToolNames() []string {
 	if t.Playwright != nil {
 		names = append(names, "playwright")
 	}
-	if t.Serena != nil {
-		names = append(names, "serena")
-	}
 	if t.AgenticWorkflows != nil {
 		names = append(names, "agentic-workflows")
 	}
 	if t.CacheMemory != nil {
 		names = append(names, "cache-memory")
+	}
+	if t.CommentMemory != nil {
+		names = append(names, "comment-memory")
 	}
 	if t.RepoMemory != nil {
 		names = append(names, "repo-memory")

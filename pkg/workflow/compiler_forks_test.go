@@ -5,12 +5,16 @@ package workflow
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/testutil"
 	"github.com/goccy/go-yaml"
 )
+
+// topLevelOnKeyPattern matches the top-level `on:` key at line start (not nested keys).
+var topLevelOnKeyPattern = regexp.MustCompile(`(?m)^on:`)
 
 func TestPullRequestForksArrayFilter(t *testing.T) {
 	// Create temporary directory for test files
@@ -33,12 +37,10 @@ on:
 
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 
 strict: false
-features:
-  dangerous-permissions-write: true
 tools:
   github:
     allowed: [issue_read]
@@ -60,12 +62,10 @@ on:
 
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 
 strict: false
-features:
-  dangerous-permissions-write: true
 tools:
   github:
     allowed: [issue_read]
@@ -89,12 +89,10 @@ on:
 
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 
 strict: false
-features:
-  dangerous-permissions-write: true
 tools:
   github:
     allowed: [issue_read]
@@ -119,12 +117,10 @@ on:
 
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 
 strict: false
-features:
-  dangerous-permissions-write: true
 tools:
   github:
     allowed: [issue_read]
@@ -147,12 +143,10 @@ on:
 
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 
 strict: false
-features:
-  dangerous-permissions-write: true
 tools:
   github:
     allowed: [issue_read]
@@ -175,12 +169,10 @@ if: github.actor != 'dependabot[bot]'
 
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 
 strict: false
-features:
-  dangerous-permissions-write: true
 tools:
   github:
     allowed: [issue_read]
@@ -201,12 +193,10 @@ on:
 
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 
 strict: false
-features:
-  dangerous-permissions-write: true
 tools:
   github:
     allowed: [issue_read]
@@ -227,12 +217,10 @@ on:
 
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 
 strict: false
-features:
-  dangerous-permissions-write: true
 tools:
   github:
     allowed: [issue_read]
@@ -253,12 +241,10 @@ on:
 
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 
 strict: false
-features:
-  dangerous-permissions-write: true
 tools:
   github:
     allowed: [issue_read]
@@ -278,12 +264,10 @@ on:
 
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 
 strict: false
-features:
-  dangerous-permissions-write: true
 tools:
   github:
     allowed: [issue_read]
@@ -366,12 +350,10 @@ on:
 
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 
 strict: false
-features:
-  dangerous-permissions-write: true
 tools:
   github:
     allowed: [issue_read]
@@ -396,12 +378,10 @@ on:
 
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 
 strict: false
-features:
-  dangerous-permissions-write: true
 tools:
   github:
     allowed: [issue_read]
@@ -420,12 +400,10 @@ on:
 
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 
 strict: false
-features:
-  dangerous-permissions-write: true
 tools:
   github:
     allowed: [issue_read]
@@ -443,12 +421,10 @@ on:
 
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 
 strict: false
-features:
-  dangerous-permissions-write: true
 tools:
   github:
     allowed: [issue_read]
@@ -552,11 +528,9 @@ on:
   reaction: eyes
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 strict: false
-features:
-  dangerous-permissions-write: true
 tools:
   github:
     allowed: [issue_read]
@@ -593,11 +567,9 @@ on:
   stop-after: +3h
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 strict: false
-features:
-  dangerous-permissions-write: true
 tools:
   github:
     allowed: [issue_read]
@@ -628,14 +600,16 @@ tools:
 			}
 
 			// Generate YAML
-			yamlContent, err := compiler.generateYAML(workflowData, testFile)
+			yamlContent, _, _, err := compiler.generateYAML(workflowData, testFile)
 			if err != nil {
 				t.Fatalf("Failed to generate YAML: %v", err)
 			}
 
-			// Check that "on": IS present (quoted form)
-			if !strings.Contains(yamlContent, `"on":`) {
-				t.Errorf("Generated YAML does not contain quoted 'on' keyword:\n%s", yamlContent)
+			// Check that an "on" top-level key is present in either quoted or plain form.
+			hasQuotedOn := strings.Contains(yamlContent, `"on":`)
+			hasPlainOn := topLevelOnKeyPattern.MatchString(yamlContent)
+			if !hasQuotedOn && !hasPlainOn {
+				t.Errorf("Generated YAML does not contain 'on' keyword:\n%s", yamlContent)
 			}
 
 			// Additional verification: parse the generated YAML to ensure it's valid

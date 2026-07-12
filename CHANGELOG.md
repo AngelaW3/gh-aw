@@ -4,6 +4,31 @@ All notable changes to this project will be documented in this file.
 
 ## v0.40.1 - 2026-02-03
 
+### Move from githubnext/gh-aw to github/gh-aw
+
+If you were a former user of the githubnext Agentic Workflows you might have to **re-register** the extension to reflect the new location.
+As the gh-aw project moved from githubnext to github please delete the old channel and register the new one. 
+
+Example:
+```text wrap
+gh extension list
+NAME   REPO              VERSION
+gh aw  githubnext/gh-aw  v0.36.0
+
+gh extension upgrade --all
+[aw]: already up to date
+
+
+gh extension remove gh-aw
+
+gh extension install github/gh-aw
+✓ Installed extension github/gh-aw
+
+gh extension list
+NAME   REPO          VERSION
+gh aw  github/gh-aw  v0.40.1
+```
+
 ### Bug Fixes
 
 #### Handle 502 Bad Gateway errors in assign_to_agent handler by treating them as success. The cloud gateway may return 502 errors during agent assignment, but the assignment typically succeeds despite the error. The handler now logs 502 errors for troubleshooting but does not fail the workflow.
@@ -415,7 +440,7 @@ Run `gh aw fix --write` to apply automatic updates across your repository.
 
 #### Terminology Change: "Agent Task" → "Agent Session"
 
-The terminology for creating Copilot agent work items has been updated from "agent task" to "agent session" to better reflect their purpose and avoid confusion with other task concepts.
+The terminology for creating Copilot coding agent work items has been updated from "agent task" to "agent session" to better reflect their purpose and avoid confusion with other task concepts.
 
 **Configuration Changes:**
 - `create-agent-task` → `create-agent-session` in safe-outputs configuration
@@ -426,6 +451,64 @@ The terminology for creating Copilot agent work items has been updated from "age
 Run `gh aw fix` to automatically update your workflow files to use the new terminology. The deprecated `create-agent-task` key is still supported during the transition period with a deprecation warning.
 
 **Note:** The external `gh agent-task` CLI command name remains unchanged as it is maintained separately.
+
+#### Replace removed `app:` with `github-app:`
+
+The deprecated `app:` workflow frontmatter field was removed and replaced with
+`github-app:`. Workflows still using `app:` will now fail validation.
+
+**Migration:**
+- Replace `app:` with `github-app:`
+- Run `gh aw fix` to apply the codemod automatically
+
+#### Replace `supportsLLMGateway` flag with `llmGatewayPort`
+
+Engine configuration now requires an explicit `llmGatewayPort` value instead of
+the old `supportsLLMGateway: true` flag. The `SupportsLLMGateway` interface
+hooks were also removed.
+
+**Migration:**
+- Replace `supportsLLMGateway: true` with `llmGatewayPort: <port>`
+- Update custom engine implementations that relied on `SupportsLLMGateway`
+
+#### Decouple status comment from AI reaction defaults
+
+Status comments are no longer enabled implicitly. Workflows that relied on the
+default started/completed status comment must now enable it explicitly.
+
+**Migration:**
+- Add `status-comment: true` to workflow frontmatter when status comments are needed
+
+#### Remove top-level `sandbox: false`
+
+The deprecated top-level `sandbox: false` flag was removed. Workflows using it
+will fail validation.
+
+**Migration:**
+- Replace `sandbox: false` with:
+  ```yaml
+  sandbox:
+    agent: false
+  ```
+- Run `gh aw fix` to apply the codemod automatically
+
+#### MCP Gateway v0.1.5 validation tightening
+
+MCP Gateway v0.1.5 introduces stricter MCP server validation:
+- stdio servers must use Docker-based TOML configuration (non-Docker stdio
+  definitions are no longer supported)
+- mounts must include explicit mount modes
+- HTTP servers cannot define mounts
+
+**Migration:**
+- Review and update MCP server definitions for the new requirements
+- Run `gh aw compile` to detect and fix invalid configurations before upgrading
+
+### Bug Fixes
+
+#### Bump the default gh-aw-firewall version to v0.27.7 and sync the embedded AWF config schema.
+
+This updates `DefaultFirewallVersion`, refreshes the embedded AWF schema for the new terminal-cap HTTP 403 behavior and `maxCacheMisses` support, and regenerates pinned workflow artifacts.
 
 ## v0.35.1 - 2026-01-06
 
@@ -2224,7 +2307,7 @@ Users must now configure a Personal Access Token (PAT) as either `COPILOT_GITHUB
 
 #### Add continuation field to logs JSON output when timeout is reached
 
-#### Add create-agent-task safe output for GitHub Copilot agent tasks
+#### Add create-agent-task safe output for GitHub Copilot coding agent tasks
 
 #### Add run summary caching to logs command for faster reprocessing
 
@@ -2744,9 +2827,9 @@ Updated 26 permission and authentication-related patterns across the Codex and C
 
 ### Bug Fixes
 
-#### Add GitHub Copilot agent setup workflow
+#### Add GitHub Copilot coding agent setup workflow
 
-Adds a `.github/workflows/copilot-setup-steps.yml` workflow file to configure the GitHub Copilot coding agent environment with preinstalled tools and dependencies. The workflow mirrors the setup steps from the CI workflow's build job, including Node.js, Go, JavaScript dependencies, development tools, and build step. This provides Copilot agents with a fully configured development environment and speeds up agent workflows.
+Adds a `.github/workflows/copilot-setup-steps.yml` workflow file to configure the GitHub Copilot coding agent environment with preinstalled tools and dependencies. The workflow mirrors the setup steps from the CI workflow's build job, including Node.js, Go, JavaScript dependencies, development tools, and build step. This provides Copilot coding agent with a fully configured development environment and speeds up agent workflows.
 
 #### Add compiler validation for GitHub Actions 21KB expression size limit
 
@@ -2941,4 +3024,3 @@ Updated the Codex engine's remote GitHub MCP server configuration to use the new
 
 - Convert TypeScript safe output files to CommonJS and remove TypeScript compilation
 - Update Claude Code CLI to version 2.0.10
-

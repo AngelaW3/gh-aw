@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/gitutil"
 	"github.com/github/gh-aw/pkg/logger"
 )
 
@@ -19,6 +21,30 @@ var actionlintLog = logger.New("cli:actionlint")
 
 // actionlintVersion caches the actionlint version to avoid repeated Docker calls
 var actionlintVersion string
+
+// actionlintRunOptions configures optional actionlint integrations and ignores.
+type actionlintRunOptions struct {
+	IncludeShellcheck bool
+	IncludePyflakes   bool
+	// IgnorePatterns contains regular expressions passed to actionlint via
+	// repeated -ignore flags to suppress known false positives.
+	IgnorePatterns []string
+}
+
+// buildActionlintIntegrationStatus returns a human-readable description of the
+// shellcheck/pyflakes integration state for actionlint execution messages.
+func buildActionlintIntegrationStatus(includeShellcheck bool, includePyflakes bool) string {
+	switch {
+	case includeShellcheck && includePyflakes:
+		return "with shellcheck/pyflakes"
+	case includeShellcheck:
+		return "with shellcheck only"
+	case includePyflakes:
+		return "with pyflakes only"
+	default:
+		return "without shellcheck/pyflakes"
+	}
+}
 
 // getActionlintDocsURL returns the documentation URL for a given actionlint error kind
 // Error kinds map to documentation anchors at https://github.com/rhysd/actionlint/blob/main/docs/checks.md
@@ -42,7 +68,7 @@ func getActionlintDocsURL(kind string) string {
 	case "expression":
 		anchor = "check-syntax-expression"
 	case "syntax-check":
-		anchor = "check-syntax-expression"
+		anchor = "check-unexpected-keys"
 	default:
 		// For other kinds, try the standard "check-{kind}" pattern
 		if !strings.HasPrefix(anchor, "check-") {
@@ -50,7 +76,7 @@ func getActionlintDocsURL(kind string) string {
 		}
 	}
 
-	return fmt.Sprintf("https://github.com/rhysd/actionlint/blob/main/docs/checks.md#%s", anchor)
+	return "https://github.com/rhysd/actionlint/blob/main/docs/checks.md#" + anchor
 }
 
 // actionlintStats tracks aggregate statistics across all actionlint validations
@@ -58,10 +84,11 @@ var actionlintStats *ActionlintStats
 
 // ActionlintStats tracks actionlint validation statistics across all files
 type ActionlintStats struct {
-	TotalWorkflows int
-	TotalErrors    int
-	TotalWarnings  int
-	ErrorsByKind   map[string]int
+	TotalWorkflows    int
+	TotalErrors       int
+	TotalWarnings     int
+	IntegrationErrors int // counts tooling/subprocess failures, not lint findings
+	ErrorsByKind      map[string]int
 }
 
 // actionlintError represents a single error from actionlint JSON output
@@ -119,16 +146,31 @@ func displayActionlintSummary() {
 				fmt.Fprintf(os.Stderr, "  • %s: %d\n", kind, count)
 			}
 		}
+	} else if actionlintStats.IntegrationErrors > 0 {
+		// Integration failures occurred but no lint issues were parsed.
+		// Explicitly distinguish this from a clean run so users are not misled.
+		msg := fmt.Sprintf("No lint issues found, but %d actionlint invocation(s) failed. "+
+			"This likely indicates a tooling or integration error, not a workflow problem.",
+			actionlintStats.IntegrationErrors)
+		fmt.Fprintf(os.Stderr, "%s\n", console.FormatWarningMessage(msg))
 	} else {
 		fmt.Fprintf(os.Stderr, "%s\n",
 			console.FormatSuccessMessage("No issues found"))
 	}
 
+	// Report any integration failures alongside lint findings
+	if totalIssues > 0 && actionlintStats.IntegrationErrors > 0 {
+		msg := fmt.Sprintf("%d actionlint invocation(s) also failed with tooling errors (not workflow validation failures)",
+			actionlintStats.IntegrationErrors)
+		fmt.Fprintf(os.Stderr, "\n%s\n", console.FormatWarningMessage(msg))
+	}
+
 	fmt.Fprintf(os.Stderr, "\n%s\n", separator)
 }
 
-// getActionlintVersion fetches and caches the actionlint version from Docker
-func getActionlintVersion() (string, error) {
+// getActionlintVersion fetches and caches the actionlint version from Docker.
+// The provided context allows caller-driven cancellation.
+func getActionlintVersion(ctx context.Context) (string, error) {
 	// Return cached version if already fetched
 	if actionlintVersion != "" {
 		return actionlintVersion, nil
@@ -137,11 +179,11 @@ func getActionlintVersion() (string, error) {
 	actionlintLog.Print("Fetching actionlint version from Docker")
 
 	// Run docker command to get version with a 30 second timeout
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	versionCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
 	cmd := exec.CommandContext(
-		ctx,
+		versionCtx,
 		"docker",
 		"run",
 		"--rm",
@@ -159,7 +201,7 @@ func getActionlintVersion() (string, error) {
 	// We only want the first line which contains the version number
 	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
 	if len(lines) == 0 {
-		return "", fmt.Errorf("no version output from actionlint")
+		return "", errors.New("no version output from actionlint")
 	}
 	version := strings.TrimSpace(lines[0])
 	actionlintVersion = version
@@ -168,27 +210,34 @@ func getActionlintVersion() (string, error) {
 	return version, nil
 }
 
-// runActionlintOnFile runs the actionlint linter on one or more .lock.yml files using Docker
-func runActionlintOnFile(lockFiles []string, verbose bool, strict bool) error {
+// runActionlintOnFiles runs the actionlint linter on one or more .lock.yml files using Docker.
+// The provided context allows caller-driven cancellation.
+func runActionlintOnFiles(ctx context.Context, lockFiles []string, verbose bool, strict bool) error {
+	return runActionlintOnFilesWithOptions(ctx, lockFiles, verbose, strict, actionlintRunOptions{
+		IncludeShellcheck: true,
+		IncludePyflakes:   true,
+	})
+}
+
+func runActionlintOnFilesWithOptions(ctx context.Context, lockFiles []string, verbose bool, strict bool, options actionlintRunOptions) error {
 	if len(lockFiles) == 0 {
 		return nil
 	}
-
 	actionlintLog.Printf("Running actionlint on %d file(s): %v (verbose=%t, strict=%t)", len(lockFiles), lockFiles, verbose, strict)
 
 	// Display actionlint version on first use
 	if actionlintVersion == "" {
-		version, err := getActionlintVersion()
+		version, err := getActionlintVersion(ctx)
 		if err != nil {
 			// Log error but continue - version display is not critical
 			actionlintLog.Printf("Could not fetch actionlint version: %v", err)
 		} else {
-			fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage(fmt.Sprintf("Using actionlint %s", version)))
+			fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage("Using actionlint "+version))
 		}
 	}
 
 	// Find git root to get the absolute path for Docker volume mount
-	gitRoot, err := findGitRoot()
+	gitRoot, err := gitutil.FindGitRoot()
 	if err != nil {
 		return fmt.Errorf("failed to find git root: %w", err)
 	}
@@ -207,27 +256,39 @@ func runActionlintOnFile(lockFiles []string, verbose bool, strict bool) error {
 	// docker run --rm -v "$(pwd)":/workdir -w /workdir rhysd/actionlint:latest -format '{{json .}}' <file1> <file2> ...
 	// Adjust timeout based on number of files (1 minute per file, minimum 5 minutes)
 	timeoutDuration := time.Duration(max(5, len(lockFiles))) * time.Minute
-	ctx, cancel := context.WithTimeout(context.Background(), timeoutDuration)
+	runCtx, cancel := context.WithTimeout(ctx, timeoutDuration)
 	defer cancel()
 
 	// Build Docker command arguments
 	dockerArgs := []string{
 		"run",
 		"--rm",
-		"-v", fmt.Sprintf("%s:/workdir", gitRoot),
+		"-v", gitRoot + ":/workdir",
 		"-w", "/workdir",
 		"rhysd/actionlint:latest",
 		"-format", "{{json .}}",
 	}
+	if !options.IncludeShellcheck {
+		// Empty value disables shellcheck integration in actionlint.
+		dockerArgs = append(dockerArgs, "-shellcheck=")
+	}
+	if !options.IncludePyflakes {
+		// Empty value disables pyflakes integration in actionlint.
+		dockerArgs = append(dockerArgs, "-pyflakes=")
+	}
+	for _, ignorePattern := range options.IgnorePatterns {
+		dockerArgs = append(dockerArgs, "-ignore", ignorePattern)
+	}
 	dockerArgs = append(dockerArgs, relPaths...)
 
-	cmd := exec.CommandContext(ctx, "docker", dockerArgs...)
+	cmd := exec.CommandContext(runCtx, "docker", dockerArgs...)
 
 	// Always show that actionlint is running (regular verbosity)
+	integrationStatus := buildActionlintIntegrationStatus(options.IncludeShellcheck, options.IncludePyflakes)
 	if len(lockFiles) == 1 {
-		fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage(fmt.Sprintf("Running actionlint (includes shellcheck & pyflakes) on %s", relPaths[0])))
+		fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage("Running actionlint ("+integrationStatus+") on "+relPaths[0]))
 	} else {
-		fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage(fmt.Sprintf("Running actionlint (includes shellcheck & pyflakes) on %d files", len(lockFiles))))
+		fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage(fmt.Sprintf("Running actionlint (%s) on %d files", integrationStatus, len(lockFiles))))
 	}
 
 	// In verbose mode, also show the command that users can run directly
@@ -246,12 +307,18 @@ func runActionlintOnFile(lockFiles []string, verbose bool, strict bool) error {
 	err = cmd.Run()
 
 	// Check for timeout
-	if ctx.Err() == context.DeadlineExceeded {
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 		fileList := "files"
 		if len(lockFiles) == 1 {
 			fileList = filepath.Base(lockFiles[0])
 		}
+		if actionlintStats != nil {
+			actionlintStats.IntegrationErrors++
+		}
 		return fmt.Errorf("actionlint timed out after %d minutes on %s - this may indicate a Docker or network issue", int(timeoutDuration.Minutes()), fileList)
+	}
+	if errors.Is(runCtx.Err(), context.Canceled) {
+		return errors.New("actionlint was canceled before completion (for example by Ctrl+C or caller cancellation)")
 	}
 
 	// Track workflows in statistics (count number of files validated)
@@ -263,6 +330,12 @@ func runActionlintOnFile(lockFiles []string, verbose bool, strict bool) error {
 	totalErrors, errorsByKind, parseErr := parseAndDisplayActionlintOutput(stdout.String(), verbose)
 	if parseErr != nil {
 		actionlintLog.Printf("Failed to parse actionlint output: %v", parseErr)
+		// Track this as an integration error: output was produced but could not be parsed
+		if actionlintStats != nil {
+			actionlintStats.IntegrationErrors++
+		}
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(
+			"actionlint output could not be parsed — this is a tooling error, not a workflow validation failure: "+parseErr.Error()))
 		// Fall back to showing raw output
 		if stdout.Len() > 0 {
 			fmt.Fprint(os.Stderr, stdout.String())
@@ -286,7 +359,8 @@ func runActionlintOnFile(lockFiles []string, verbose bool, strict bool) error {
 		// Exit code 0 = no errors
 		// Exit code 1 = errors found
 		// Other codes = actual errors
-		if exitErr, ok := err.(*exec.ExitError); ok {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
 			exitCode := exitErr.ExitCode()
 			actionlintLog.Printf("Actionlint exited with code %d, found %d errors", exitCode, totalErrors)
 			// Exit code 1 indicates errors were found
@@ -297,19 +371,35 @@ func runActionlintOnFile(lockFiles []string, verbose bool, strict bool) error {
 					if len(lockFiles) == 1 {
 						fileDescription = filepath.Base(lockFiles[0])
 					}
+					// When the output could not be parsed (parseErr != nil), totalErrors will be
+					// 0 even though actionlint signalled failures via exit code 1.  Produce an
+					// unambiguous message so the caller understands this is a tooling issue.
+					if parseErr != nil {
+						return fmt.Errorf("strict mode: actionlint exited with errors on %s but output could not be parsed — this is likely a tooling or integration error", fileDescription)
+					}
 					return fmt.Errorf("strict mode: actionlint found %d errors in %s - workflows must have no actionlint errors in strict mode", totalErrors, fileDescription)
 				}
 				// In non-strict mode, errors are logged but not treated as failures
 				return nil
 			}
-			// Other exit codes are actual errors
+			// Other exit codes indicate actual tooling/subprocess failures, not lint findings.
 			fileDescription := "workflows"
 			if len(lockFiles) == 1 {
 				fileDescription = filepath.Base(lockFiles[0])
 			}
+			if actionlintStats != nil {
+				actionlintStats.IntegrationErrors++
+			}
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(
+				fmt.Sprintf("actionlint failed with exit code %d on %s — this is a tooling error, not a workflow validation failure", exitCode, fileDescription)))
 			return fmt.Errorf("actionlint failed with exit code %d on %s", exitCode, fileDescription)
 		}
-		// Non-ExitError errors (e.g., command not found)
+		// Non-ExitError errors (e.g., command not found) are integration/tooling failures.
+		if actionlintStats != nil {
+			actionlintStats.IntegrationErrors++
+		}
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(
+			"actionlint could not be invoked — this is a tooling error, not a workflow validation failure: "+err.Error()))
 		return fmt.Errorf("actionlint failed: %w", err)
 	}
 
@@ -344,23 +434,15 @@ func parseAndDisplayActionlintOutput(stdout string, verbose bool) (int, map[stri
 			errorsByKind[err.Kind]++
 		}
 
-		// Read file content for context display
-		fileContent, readErr := os.ReadFile(err.Filepath)
-		var fileLines []string
-		if readErr == nil {
-			fileLines = strings.Split(string(fileContent), "\n")
-		}
-
-		// Create context lines around the error
+		// Use snippet from actionlint JSON output for context display.
+		// actionlint's snippet includes a caret ("^~~~") pointer line; we only
+		// keep the actual source line so console.FormatError can render its own
+		// underline based on Column and keep line numbers aligned.
 		var context []string
-		if len(fileLines) > 0 && err.Line > 0 && err.Line <= len(fileLines) {
-			startLine := max(1, err.Line-2)
-			endLine := min(len(fileLines), err.Line+2)
-
-			for i := startLine; i <= endLine; i++ {
-				if i-1 < len(fileLines) {
-					context = append(context, fileLines[i-1])
-				}
+		if err.Snippet != "" {
+			lines := strings.Split(err.Snippet, "\n")
+			if len(lines) > 0 {
+				context = []string{lines[0]}
 			}
 		}
 

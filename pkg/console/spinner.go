@@ -1,10 +1,12 @@
+//go:build !js && !wasm
+
 // Package console provides terminal UI components including spinners for
 // long-running operations.
 //
 // # Spinner Component
 //
 // The spinner provides visual feedback during long-running operations with a minimal
-// dot animation (⣾ ⣽ ⣻ ⢿ ⡿ ⣟ ⣯ ⣷). It automatically adapts to the environment:
+// dot animation (⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏). It automatically adapts to the environment:
 //   - TTY Detection: Spinners only animate in terminal environments (disabled in pipes/redirects)
 //   - Accessibility: Respects ACCESSIBLE environment variable to disable animations
 //   - Color Adaptation: Uses lipgloss adaptive colors for light/dark terminal themes
@@ -41,11 +43,14 @@ import (
 	"os"
 	"sync"
 
-	"github.com/charmbracelet/bubbles/spinner"
-	tea "github.com/charmbracelet/bubbletea"
+	"charm.land/bubbles/v2/spinner"
+	tea "charm.land/bubbletea/v2"
+	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/styles"
 	"github.com/github/gh-aw/pkg/tty"
 )
+
+var spinnerLog = logger.New("console:spinner")
 
 // updateMessageMsg is a custom message for updating the spinner message
 type updateMessageMsg string
@@ -58,8 +63,8 @@ type spinnerModel struct {
 	output  *os.File
 }
 
-func (m spinnerModel) Init() tea.Cmd { return m.spinner.Tick }
-func (m spinnerModel) View() string  { return "" } // Not used with WithoutRenderer
+func (m spinnerModel) Init() tea.Cmd  { return m.spinner.Tick }
+func (m spinnerModel) View() tea.View { return tea.View{} } // Not used with WithoutRenderer
 
 func (m spinnerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -67,10 +72,6 @@ func (m spinnerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.message = string(msg)
 		m.render()
 		return m, nil
-	case tea.KeyMsg:
-		if msg.String() == "ctrl+c" {
-			return m, tea.Quit
-		}
 	case spinner.TickMsg:
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
@@ -99,7 +100,10 @@ type SpinnerWrapper struct {
 // NewSpinner creates a new spinner with the given message using MiniDot style.
 // Automatically disabled when not running in a TTY or when ACCESSIBLE env var is set.
 func NewSpinner(message string) *SpinnerWrapper {
-	enabled := tty.IsStderrTerminal() && os.Getenv("ACCESSIBLE") == ""
+	isTTY := tty.IsStderrTerminal()
+	isAccessible := os.Getenv("ACCESSIBLE") != ""
+	enabled := isTTY && !isAccessible
+	spinnerLog.Printf("Creating spinner: message=%q, tty=%t, accessible=%t, enabled=%t", message, isTTY, isAccessible, enabled)
 	s := &SpinnerWrapper{enabled: enabled}
 
 	if enabled {
@@ -108,23 +112,44 @@ func NewSpinner(message string) *SpinnerWrapper {
 			message: message,
 			output:  os.Stderr,
 		}
-		s.program = tea.NewProgram(model, tea.WithOutput(os.Stderr), tea.WithoutRenderer())
+		// tea.WithInput(nil) disables stdin reading so the spinner does not consume key
+		// events that should be handled by subsequent interactive forms (e.g. huh.Select).
+		// Ctrl+C is still handled via OS signal delivery (SIGINT), which bubbletea
+		// processes independently of the input reader.
+		s.program = tea.NewProgram(model, tea.WithOutput(os.Stderr), tea.WithoutRenderer(), tea.WithInput(nil))
 	}
 	return s
 }
 
 func (s *SpinnerWrapper) Start() {
 	if s.enabled && s.program != nil {
-		s.mu.Lock()
-		if s.running {
-			s.mu.Unlock()
+		shouldStart := func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.running {
+				return false
+			}
+			s.running = true
+			s.wg.Add(1)
+			return true
+		}()
+		if !shouldStart {
+			spinnerLog.Print("Spinner already running, skipping Start")
 			return
 		}
-		s.running = true
-		s.wg.Add(1)
-		s.mu.Unlock()
+		spinnerLog.Print("Starting spinner")
 		go func() {
 			defer s.wg.Done()
+			defer func() {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				s.running = false
+			}()
+			defer func() {
+				if r := recover(); r != nil {
+					spinnerLog.Printf("Panic in spinner program (recovered): %v", r)
+				}
+			}()
 			_, _ = s.program.Run()
 		}()
 	}
@@ -132,30 +157,40 @@ func (s *SpinnerWrapper) Start() {
 
 func (s *SpinnerWrapper) Stop() {
 	if s.enabled && s.program != nil {
-		s.mu.Lock()
-		if s.running {
+		wasRunning := func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if !s.running {
+				return false
+			}
 			s.running = false
-			s.mu.Unlock()
+			return true
+		}()
+		if wasRunning {
+			spinnerLog.Print("Stopping spinner")
 			s.program.Quit()
 			s.wg.Wait() // Wait for the goroutine to complete
 			fmt.Fprintf(os.Stderr, "%s%s", ansiCarriageReturn, ansiClearLine)
-		} else {
-			s.mu.Unlock()
 		}
 	}
 }
 
 func (s *SpinnerWrapper) StopWithMessage(msg string) {
 	if s.enabled && s.program != nil {
-		s.mu.Lock()
-		if s.running {
+		wasRunning := func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if !s.running {
+				return false
+			}
 			s.running = false
-			s.mu.Unlock()
+			return true
+		}()
+		if wasRunning {
 			s.program.Quit()
 			s.wg.Wait() // Wait for the goroutine to complete
 			fmt.Fprintf(os.Stderr, "%s%s%s\n", ansiCarriageReturn, ansiClearLine, msg)
 		} else {
-			s.mu.Unlock()
 			// Still print the message even if spinner wasn't running
 			fmt.Fprintf(os.Stderr, "%s\n", msg)
 		}
@@ -167,13 +202,13 @@ func (s *SpinnerWrapper) StopWithMessage(msg string) {
 
 func (s *SpinnerWrapper) UpdateMessage(message string) {
 	if s.enabled && s.program != nil {
-		s.mu.Lock()
-		running := s.running
-		s.mu.Unlock()
+		running := func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.running
+		}()
 		if running {
 			s.program.Send(updateMessageMsg(message))
 		}
 	}
 }
-
-func (s *SpinnerWrapper) IsEnabled() bool { return s.enabled }

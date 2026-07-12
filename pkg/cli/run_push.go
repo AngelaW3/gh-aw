@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,11 +10,15 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/setutil"
 	"github.com/github/gh-aw/pkg/stringutil"
 
 	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/fileutil"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/sliceutil"
+	"github.com/github/gh-aw/pkg/workflow"
 )
 
 var runPushLog = logger.New("cli:run_push")
@@ -22,11 +27,13 @@ var runPushLog = logger.New("cli:run_push")
 // and the transitive closure of all imported files.
 // Note: This function always recompiles the workflow to ensure the lock file is up-to-date,
 // regardless of the frontmatter hash status.
-func collectWorkflowFiles(ctx context.Context, workflowPath string, verbose bool) ([]string, error) {
+func collectWorkflowFiles(ctx context.Context, workflowPath string, verbose bool, approve bool) ([]string, error) {
 	runPushLog.Printf("Collecting files for workflow: %s", workflowPath)
 
-	files := make(map[string]bool) // Use map to avoid duplicates
-	visited := make(map[string]bool)
+	files := make(map[string]struct { // Use map to avoid duplicates
+	})
+	visited := make(map[string]struct {
+	})
 
 	// Get absolute path for the workflow
 	absWorkflowPath, err := filepath.Abs(workflowPath)
@@ -36,8 +43,16 @@ func collectWorkflowFiles(ctx context.Context, workflowPath string, verbose bool
 	}
 	runPushLog.Printf("Resolved absolute workflow path: %s", absWorkflowPath)
 
+	// Validate the absolute path
+	absWorkflowPath, err = fileutil.ValidateAbsolutePath(absWorkflowPath)
+	if err != nil {
+		runPushLog.Printf("Invalid workflow path: %v", err)
+		return nil, fmt.Errorf("invalid workflow path: %w", err)
+	}
+
 	// Add the workflow .md file
-	files[absWorkflowPath] = true
+	files[absWorkflowPath] = struct {
+	}{}
 	runPushLog.Printf("Added workflow file: %s", absWorkflowPath)
 
 	// Check lock file and log hash status for observability
@@ -78,7 +93,7 @@ func collectWorkflowFiles(ctx context.Context, workflowPath string, verbose bool
 
 	// Always recompile (hash check is for observability only)
 	runPushLog.Printf("Always recompiling workflow: %s", absWorkflowPath)
-	if err := recompileWorkflow(ctx, absWorkflowPath, verbose); err != nil {
+	if err := recompileWorkflow(ctx, absWorkflowPath, verbose, approve); err != nil {
 		runPushLog.Printf("Failed to recompile workflow: %v", err)
 		return nil, fmt.Errorf("failed to recompile workflow: %w", err)
 	}
@@ -89,11 +104,12 @@ func collectWorkflowFiles(ctx context.Context, workflowPath string, verbose bool
 
 	// Add the corresponding .lock.yml file
 	if _, err := os.Stat(lockFilePath); err == nil {
-		files[lockFilePath] = true
+		files[lockFilePath] = struct {
+		}{}
 		runPushLog.Printf("Added lock file: %s", lockFilePath)
 	} else if verbose {
 		runPushLog.Printf("Lock file not found after compilation: %s", lockFilePath)
-		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Lock file not found after compilation: %s", lockFilePath)))
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Lock file not found after compilation: "+lockFilePath))
 	}
 
 	// Collect transitive closure of imported files
@@ -105,10 +121,7 @@ func collectWorkflowFiles(ctx context.Context, workflowPath string, verbose bool
 	runPushLog.Printf("Import collection completed")
 
 	// Convert map to slice
-	var result []string
-	for file := range files {
-		result = append(result, file)
-	}
+	result := sliceutil.MapKeys(files)
 
 	// Sort files for stable output
 	sort.Strings(result)
@@ -119,7 +132,7 @@ func collectWorkflowFiles(ctx context.Context, workflowPath string, verbose bool
 }
 
 // recompileWorkflow compiles a workflow using CompileWorkflows
-func recompileWorkflow(ctx context.Context, workflowPath string, verbose bool) error {
+func recompileWorkflow(ctx context.Context, workflowPath string, verbose bool, approve bool) error {
 	runPushLog.Printf("Recompiling workflow: %s", workflowPath)
 
 	config := CompileConfig{
@@ -135,6 +148,7 @@ func recompileWorkflow(ctx context.Context, workflowPath string, verbose bool) e
 		TrialMode:            false,
 		TrialLogicalRepoSlug: "",
 		Strict:               false,
+		Approve:              approve,
 	}
 
 	runPushLog.Printf("Compilation config: Validate=%v, NoEmit=%v", config.Validate, config.NoEmit)
@@ -173,6 +187,13 @@ func checkLockFileStatus(workflowPath string) (*LockFileStatus, error) {
 	}
 	runPushLog.Printf("Resolved absolute path: %s", absWorkflowPath)
 
+	// Validate the absolute path
+	absWorkflowPath, err = fileutil.ValidateAbsolutePath(absWorkflowPath)
+	if err != nil {
+		runPushLog.Printf("Invalid workflow path: %v", err)
+		return nil, fmt.Errorf("invalid workflow path: %w", err)
+	}
+
 	lockFilePath := stringutil.MarkdownToLockFile(absWorkflowPath)
 	runPushLog.Printf("Expected lock file path: %s", lockFilePath)
 	status := &LockFileStatus{
@@ -209,13 +230,16 @@ func checkLockFileStatus(workflowPath string) (*LockFileStatus, error) {
 }
 
 // collectImports recursively collects all imported files (transitive closure)
-func collectImports(workflowPath string, files map[string]bool, visited map[string]bool, verbose bool) error {
+func collectImports(workflowPath string, files map[string]struct {
+}, visited map[string]struct {
+}, verbose bool) error {
 	// Avoid processing the same file multiple times
-	if visited[workflowPath] {
+	if setutil.Contains(visited, workflowPath) {
 		runPushLog.Printf("Skipping already visited file: %s", workflowPath)
 		return nil
 	}
-	visited[workflowPath] = true
+	visited[workflowPath] = struct {
+	}{}
 
 	runPushLog.Printf("Processing imports for: %s", workflowPath)
 
@@ -244,26 +268,25 @@ func collectImports(workflowPath string, files map[string]bool, visited map[stri
 	}
 	runPushLog.Printf("Found imports field in %s", workflowPath)
 
-	// Parse imports field - can be array of strings or objects with path
+	// Parse imports field - can be array of strings or objects with path,
+	// or an object with 'aw' subfield for agentic workflow paths.
 	workflowDir := filepath.Dir(workflowPath)
 	runPushLog.Printf("Workflow directory: %s", workflowDir)
 	var imports []string
 
-	switch v := importsField.(type) {
-	case []any:
-		runPushLog.Printf("Parsing imports as []any with %d items", len(v))
-		for i, item := range v {
+	// extractPathsFromArray extracts file paths from a []any import list.
+	extractPathsFromArray := func(items []any) []string {
+		var paths []string
+		for i, item := range items {
 			switch importItem := item.(type) {
 			case string:
-				// Simple string import
 				runPushLog.Printf("Import %d: string format: %s", i, importItem)
-				imports = append(imports, importItem)
+				paths = append(paths, importItem)
 			case map[string]any:
-				// Object import with path field
 				if pathValue, hasPath := importItem["path"]; hasPath {
 					if pathStr, ok := pathValue.(string); ok {
 						runPushLog.Printf("Import %d: object format with path: %s", i, pathStr)
-						imports = append(imports, pathStr)
+						paths = append(paths, pathStr)
 					} else {
 						runPushLog.Printf("Import %d: object has path but not string type", i)
 					}
@@ -274,9 +297,29 @@ func collectImports(workflowPath string, files map[string]bool, visited map[stri
 				runPushLog.Printf("Import %d: unknown type: %T", i, importItem)
 			}
 		}
+		return paths
+	}
+
+	switch v := importsField.(type) {
+	case []any:
+		runPushLog.Printf("Parsing imports as []any with %d items", len(v))
+		imports = extractPathsFromArray(v)
 	case []string:
 		runPushLog.Printf("Parsing imports as []string with %d items", len(v))
 		imports = v
+	case map[string]any:
+		// Object form: extract paths from the 'aw' subfield.
+		// The 'apm-packages' subfield contains package names, not file paths.
+		if awAny, hasAW := v["aw"]; hasAW {
+			switch aw := awAny.(type) {
+			case []any:
+				runPushLog.Printf("Parsing imports.aw as []any with %d items", len(aw))
+				imports = extractPathsFromArray(aw)
+			case []string:
+				runPushLog.Printf("Parsing imports.aw as []string with %d items", len(aw))
+				imports = aw
+			}
+		}
 	default:
 		runPushLog.Printf("Imports field has unexpected type: %T", v)
 	}
@@ -288,11 +331,11 @@ func collectImports(workflowPath string, files map[string]bool, visited map[stri
 		runPushLog.Printf("Processing import %d/%d: %s", i+1, len(imports), importPath)
 
 		// Resolve the import path
-		resolvedPath := resolveImportPathLocal(importPath, workflowDir)
+		resolvedPath := resolveImportPath(importPath, workflowDir, importPathRunPushOpts)
 		if resolvedPath == "" {
 			runPushLog.Printf("Could not resolve import path: %s", importPath)
 			if verbose {
-				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Could not resolve import: %s", importPath)))
+				fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Could not resolve import: "+importPath))
 			}
 			continue
 		}
@@ -312,14 +355,15 @@ func collectImports(workflowPath string, files map[string]bool, visited map[stri
 		if _, err := os.Stat(absImportPath); err != nil {
 			runPushLog.Printf("Import file not found: %s (error: %v)", absImportPath, err)
 			if verbose {
-				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Import file not found: %s", absImportPath)))
+				fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Import file not found: "+absImportPath))
 			}
 			continue
 		}
 		runPushLog.Printf("Import file exists: %s", absImportPath)
 
 		// Add the import file
-		files[absImportPath] = true
+		files[absImportPath] = struct {
+		}{}
 		runPushLog.Printf("Added import file: %s", absImportPath)
 
 		// Recursively collect imports from this file
@@ -334,75 +378,11 @@ func collectImports(workflowPath string, files map[string]bool, visited map[stri
 	return nil
 }
 
-// resolveImportPathLocal is a local version of resolveImportPath for push functionality
-// This is needed to avoid circular dependencies with imports.go
-func resolveImportPathLocal(importPath, baseDir string) string {
-	runPushLog.Printf("Resolving import path: %s (baseDir: %s)", importPath, baseDir)
-
-	// Handle section references (file.md#Section) - strip the section part
-	if strings.Contains(importPath, "#") {
-		parts := strings.SplitN(importPath, "#", 2)
-		runPushLog.Printf("Stripping section reference: %s -> %s", importPath, parts[0])
-		importPath = parts[0]
-	}
-
-	// Skip workflowspec format imports (owner/repo/path@sha)
-	if strings.Contains(importPath, "@") || isWorkflowSpecFormatLocal(importPath) {
-		runPushLog.Printf("Skipping workflowspec format import: %s", importPath)
-		return ""
-	}
-
-	// If the import path is absolute (starts with /), use it relative to repo root
-	if strings.HasPrefix(importPath, "/") {
-		runPushLog.Printf("Import path is absolute (starts with /): %s", importPath)
-		// Find git root
-		gitRoot, err := findGitRoot()
-		if err != nil {
-			runPushLog.Printf("Failed to find git root: %v", err)
-			return ""
-		}
-		resolved := filepath.Join(gitRoot, strings.TrimPrefix(importPath, "/"))
-		runPushLog.Printf("Resolved absolute import: %s (git root: %s)", resolved, gitRoot)
-		return resolved
-	}
-
-	// Otherwise, resolve relative to the workflow file's directory
-	resolved := filepath.Join(baseDir, importPath)
-	runPushLog.Printf("Resolved relative import: %s", resolved)
-	return resolved
-}
-
-// isWorkflowSpecFormatLocal is a local version of isWorkflowSpecFormat for push functionality
-// This is duplicated from imports.go to avoid circular dependencies
-func isWorkflowSpecFormatLocal(path string) bool {
-	runPushLog.Printf("Checking if workflowspec format: %s", path)
-
-	// Check if it contains @ (ref separator) or looks like owner/repo/path
-	if strings.Contains(path, "@") {
-		runPushLog.Printf("Path contains @ - workflowspec format: %s", path)
-		return true
-	}
-
-	// Remove section reference if present
-	cleanPath := path
-	if idx := strings.Index(path, "#"); idx != -1 {
-		cleanPath = path[:idx]
-		runPushLog.Printf("Removed section reference: %s -> %s", path, cleanPath)
-	}
-
-	// Check if it has at least 3 parts and doesn't start with . or /
-	parts := strings.Split(cleanPath, "/")
-	if len(parts) >= 3 && !strings.HasPrefix(cleanPath, ".") && !strings.HasPrefix(cleanPath, "/") {
-		runPushLog.Printf("Path has %d parts and matches owner/repo/path format - workflowspec format: %s", len(parts), path)
-		return true
-	}
-
-	runPushLog.Printf("Path is not workflowspec format: %s", path)
-	return false
-}
-
 // pushWorkflowFiles commits and pushes the workflow files to the repository
-func pushWorkflowFiles(workflowName string, files []string, refOverride string, verbose bool) error {
+func pushWorkflowFiles(ctx context.Context, workflowName string, files []string, refOverride string, verbose bool) error {
+	if ctx == nil {
+		return errors.New("context is required")
+	}
 	runPushLog.Printf("Pushing %d files for workflow: %s", len(files), workflowName)
 	runPushLog.Printf("Files to push: %v", files)
 
@@ -416,7 +396,7 @@ func pushWorkflowFiles(workflowName string, files []string, refOverride string, 
 	// Stage all files
 	gitArgs := append([]string{"add"}, files...)
 	runPushLog.Printf("Executing git command: git %v", gitArgs)
-	cmd := exec.Command("git", gitArgs...)
+	cmd := exec.CommandContext(ctx, "git", gitArgs...)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		runPushLog.Printf("Failed to stage files: %v, output: %s", err, string(output))
 		return fmt.Errorf("failed to stage files: %w\nOutput: %s", err, string(output))
@@ -429,7 +409,7 @@ func pushWorkflowFiles(workflowName string, files []string, refOverride string, 
 
 	// Check if there are any staged files in git (after we've staged our files)
 	runPushLog.Printf("Checking staged files with git diff --cached --name-only")
-	statusCmd := exec.Command("git", "diff", "--cached", "--name-only")
+	statusCmd := exec.CommandContext(ctx, "git", "diff", "--cached", "--name-only")
 	statusOutput, err := statusCmd.CombinedOutput()
 	if err != nil {
 		runPushLog.Printf("Failed to check git status: %v, output: %s", err, string(statusOutput))
@@ -438,7 +418,7 @@ func pushWorkflowFiles(workflowName string, files []string, refOverride string, 
 	runPushLog.Printf("Git status output: %s", string(statusOutput))
 
 	// Check if there are no staged changes (nothing to commit)
-	if len(strings.TrimSpace(string(statusOutput))) == 0 {
+	if strings.TrimSpace(string(statusOutput)) == "" {
 		runPushLog.Printf("No staged changes detected")
 		if verbose {
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("No changes to commit"))
@@ -465,7 +445,7 @@ func pushWorkflowFiles(workflowName string, files []string, refOverride string, 
 
 		runPushLog.Printf("Current branch matches --ref value: %s", currentBranch)
 		if verbose {
-			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Verified current branch matches --ref: %s", currentBranch)))
+			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Verified current branch matches --ref: "+currentBranch))
 		}
 	}
 
@@ -476,17 +456,26 @@ func pushWorkflowFiles(workflowName string, files []string, refOverride string, 
 	// Check if there are staged files beyond what we just staged
 	// Convert our files list to a map for quick lookup
 	runPushLog.Printf("Building map of our files for comparison")
-	ourFiles := make(map[string]bool)
+	ourFiles := make(map[string]struct {
+	})
 	for _, file := range files {
 		// Normalize the path
 		absPath, err := filepath.Abs(file)
 		if err == nil {
-			ourFiles[absPath] = true
-			runPushLog.Printf("Added to our files map: %s (absolute: %s)", file, absPath)
+			// Validate the absolute path
+			validPath, validErr := fileutil.ValidateAbsolutePath(absPath)
+			if validErr == nil {
+				ourFiles[validPath] = struct {
+				}{}
+				runPushLog.Printf("Added to our files map: %s (absolute: %s)", file, validPath)
+			} else {
+				runPushLog.Printf("Failed to validate path for %s: %v", absPath, validErr)
+			}
 		} else {
 			runPushLog.Printf("Failed to get absolute path for %s: %v", file, err)
 		}
-		ourFiles[file] = true
+		ourFiles[file] = struct {
+		}{}
 		runPushLog.Printf("Added to our files map: %s", file)
 	}
 
@@ -497,11 +486,15 @@ func pushWorkflowFiles(workflowName string, files []string, refOverride string, 
 		runPushLog.Printf("Checking staged file: %s", stagedFile)
 		// Try both absolute and relative paths
 		absStagedPath, err := filepath.Abs(stagedFile)
-		if err == nil && ourFiles[absStagedPath] {
-			runPushLog.Printf("Staged file %s matches our file %s (absolute)", stagedFile, absStagedPath)
-			continue
+		if err == nil {
+			// Validate the staged path
+			validPath, validErr := fileutil.ValidateAbsolutePath(absStagedPath)
+			if validErr == nil && setutil.Contains(ourFiles, validPath) {
+				runPushLog.Printf("Staged file %s matches our file %s (absolute)", stagedFile, validPath)
+				continue
+			}
 		}
-		if ourFiles[stagedFile] {
+		if setutil.Contains(ourFiles, stagedFile) {
 			runPushLog.Printf("Staged file %s matches our file (relative)", stagedFile)
 			continue
 		}
@@ -524,12 +517,12 @@ func pushWorkflowFiles(workflowName string, files []string, refOverride string, 
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Please commit or unstage these files before using --push"))
 		fmt.Fprintln(os.Stderr, "")
 
-		return fmt.Errorf("git has staged files not part of workflow - commit or unstage them before using --push")
+		return errors.New("git has staged files not part of workflow - commit or unstage them before using --push")
 	}
 	runPushLog.Printf("No extra staged files detected - all staged files are part of our workflow")
 
 	// Create commit message
-	commitMessage := fmt.Sprintf("Updated agentic workflow %s", workflowName)
+	commitMessage := "Updated agentic workflow " + workflowName
 	runPushLog.Printf("Creating commit with message: %s", commitMessage)
 
 	// Show what will be committed and ask for confirmation using console helper
@@ -556,13 +549,13 @@ func pushWorkflowFiles(workflowName string, files []string, refOverride string, 
 
 	if !confirmed {
 		runPushLog.Print("Push cancelled by user")
-		return fmt.Errorf("push cancelled by user")
+		return errors.New("push cancelled by user")
 	}
 	runPushLog.Printf("User confirmed - proceeding with commit and push")
 
 	// Commit the changes
 	runPushLog.Printf("Executing git commit with message: %s", commitMessage)
-	cmd = exec.Command("git", "commit", "-m", commitMessage)
+	cmd = exec.CommandContext(ctx, "git", "commit", "-m", commitMessage)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		runPushLog.Printf("Failed to commit: %v, output: %s", err, string(output))
 		return fmt.Errorf("failed to commit changes: %w\nOutput: %s", err, string(output))
@@ -576,7 +569,7 @@ func pushWorkflowFiles(workflowName string, files []string, refOverride string, 
 	// Push the changes
 	runPushLog.Print("Pushing changes to remote")
 	runPushLog.Printf("Executing git push")
-	cmd = exec.Command("git", "push")
+	cmd = exec.CommandContext(ctx, "git", "push")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		runPushLog.Printf("Failed to push: %v, output: %s", err, string(output))
 		return fmt.Errorf("failed to push changes: %w\nOutput: %s", err, string(output))
@@ -605,8 +598,12 @@ func checkFrontmatterHashMismatch(workflowPath, lockFilePath string) (bool, erro
 		return false, fmt.Errorf("failed to read lock file: %w", err)
 	}
 
-	// Extract hash from lock file
-	existingHash := extractHashFromLockFile(string(lockContent))
+	// Extract hash from lock file using the workflow package function
+	metadata, _, err := workflow.ExtractMetadataFromLockFile(string(lockContent))
+	var existingHash string
+	if err == nil && metadata != nil {
+		existingHash = metadata.FrontmatterHash
+	}
 	if existingHash == "" {
 		runPushLog.Print("No frontmatter-hash found in lock file")
 		// No hash in lock file - consider it stale to regenerate with hash
@@ -631,16 +628,4 @@ func checkFrontmatterHashMismatch(workflowPath, lockFilePath string) (bool, erro
 	}
 
 	return mismatch, nil
-}
-
-// extractHashFromLockFile extracts the frontmatter-hash from a lock file content
-func extractHashFromLockFile(content string) string {
-	// Look for: # frontmatter-hash: <hash>
-	lines := strings.Split(content, "\n")
-	for _, line := range lines {
-		if len(line) > 20 && line[:20] == "# frontmatter-hash: " {
-			return strings.TrimSpace(line[20:])
-		}
-	}
-	return ""
 }

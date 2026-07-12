@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🔧"
 name: Semantic Function Refactoring
 description: Analyzes Go codebase daily to identify opportunities for semantic function extraction and refactoring
 on:
@@ -13,9 +15,9 @@ permissions:
 engine: claude
 
 imports:
-  - shared/mood.md
-  - shared/reporting.md
+  - shared/go-source-analysis.md
 
+  - shared/otlp.md
 safe-outputs:
   close-issue:
     required-title-prefix: "[refactor] "
@@ -28,22 +30,15 @@ safe-outputs:
     max: 1
 
 tools:
-  serena: ["go"]
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets: [default, issues]
   edit:
-  bash:
-    - "find pkg -name '*.go' ! -name '*_test.go' -type f"
-    - "find pkg -type f -name '*.go' ! -name '*_test.go'"
-    - "find pkg/ -maxdepth 1 -ls"
-    - "find pkg/workflow/ -maxdepth 1 -ls"
-    - "wc -l pkg/**/*.go"
-    - "head -n * pkg/**/*.go"
-    - "grep -r 'func ' pkg --include='*.go'"
-    - "cat pkg/**/*.go"
 
 timeout-minutes: 20
 strict: true
+
 ---
 
 # Semantic Function Clustering and Refactoring
@@ -476,3 +471,5 @@ This analysis is successful when:
 7. ✅ A detailed issue is created with actionable findings
 
 **Objective**: Improve code organization and reduce duplication by identifying refactoring opportunities through semantic function clustering and duplicate detection. Focus on high-impact, actionable findings that developers can implement.
+
+{{#runtime-import shared/noop-reminder.md}}

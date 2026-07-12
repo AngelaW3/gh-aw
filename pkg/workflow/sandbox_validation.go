@@ -11,65 +11,59 @@
 package workflow
 
 import (
+	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
-	"github.com/github/gh-aw/pkg/logger"
 )
 
-var sandboxValidationLog = logger.New("workflow:sandbox_validation")
+var sandboxValidationLog = newValidationLogger("sandbox")
+
+const minSandboxDisableJustificationLength = 20
+
+var githubActionsExpressionPattern = regexp.MustCompile(`\$\{\{[\s\S]*\}\}`)
 
 // validateMountsSyntax validates that mount strings follow the correct syntax
 // Expected format: "source:destination:mode" where mode is either "ro" or "rw"
 func validateMountsSyntax(mounts []string) error {
 	for i, mount := range mounts {
-		// Split the mount string by colons
-		parts := strings.Split(mount, ":")
-
-		// Must have exactly 3 parts: source, destination, mode
-		if len(parts) != 3 {
+		parts, kind := parseMountEntry(mount)
+		switch kind {
+		case mountValidationOK:
+			sandboxValidationLog.Printf("Validated mount %d: source=%s, dest=%s, mode=%s", i, parts.source, parts.dest, parts.mode)
+		case mountValidationFormatError:
 			return NewValidationError(
 				fmt.Sprintf("sandbox.mounts[%d]", i),
 				mount,
 				"mount syntax must follow 'source:destination:mode' format with exactly 3 colon-separated parts",
 				fmt.Sprintf("Use the format 'source:destination:mode'.\n\nExample:\nsandbox:\n  mounts:\n    - \"/host/path:/container/path:ro\"\n\nSee: %s", constants.DocsSandboxURL),
 			)
-		}
-
-		source := parts[0]
-		dest := parts[1]
-		mode := parts[2]
-
-		// Validate that source and destination are not empty
-		if source == "" {
+		case mountValidationModeError:
+			return NewValidationError(
+				fmt.Sprintf("sandbox.mounts[%d].mode", i),
+				parts.mode,
+				"mount mode must be 'ro' (read-only) or 'rw' (read-write)",
+				fmt.Sprintf("Change the mount mode to either 'ro' or 'rw'.\n\nExample:\nsandbox:\n  mounts:\n    - \"/host/path:/container/path:ro\"  # read-only\n    - \"/host/path:/container/path:rw\"  # read-write\n\nSee: %s", constants.DocsSandboxURL),
+			)
+		case mountValidationEmptySource:
 			return NewValidationError(
 				fmt.Sprintf("sandbox.mounts[%d].source", i),
 				mount,
 				"source path cannot be empty",
 				fmt.Sprintf("Provide a valid source path.\n\nExample:\nsandbox:\n  mounts:\n    - \"/host/path:/container/path:ro\"\n\nSee: %s", constants.DocsSandboxURL),
 			)
-		}
-		if dest == "" {
+		case mountValidationEmptyDestination:
 			return NewValidationError(
 				fmt.Sprintf("sandbox.mounts[%d].destination", i),
 				mount,
 				"destination path cannot be empty",
 				fmt.Sprintf("Provide a valid destination path.\n\nExample:\nsandbox:\n  mounts:\n    - \"/host/path:/container/path:ro\"\n\nSee: %s", constants.DocsSandboxURL),
 			)
+		default:
+			return fmt.Errorf("internal error: unsupported mount validation kind %d for sandbox mount %q", kind, mount)
 		}
-
-		// Validate mode is either "ro" or "rw"
-		if mode != "ro" && mode != "rw" {
-			return NewValidationError(
-				fmt.Sprintf("sandbox.mounts[%d].mode", i),
-				mode,
-				"mount mode must be 'ro' (read-only) or 'rw' (read-write)",
-				fmt.Sprintf("Change the mount mode to either 'ro' or 'rw'.\n\nExample:\nsandbox:\n  mounts:\n    - \"/host/path:/container/path:ro\"  # read-only\n    - \"/host/path:/container/path:rw\"  # read-write\n\nSee: %s", constants.DocsSandboxURL),
-			)
-		}
-
-		sandboxValidationLog.Printf("Validated mount %d: source=%s, dest=%s, mode=%s", i, source, dest, mode)
 	}
 
 	return nil
@@ -88,13 +82,23 @@ func validateSandboxConfig(workflowData *WorkflowData) error {
 
 	sandboxConfig := workflowData.SandboxConfig
 
-	// Check if sandbox: false or sandbox.agent: false was specified
-	// In non-strict mode, this is allowed (with a warning shown at compile time)
-	// The strict mode check happens in validateStrictFirewall()
+	// Check if sandbox.agent: false was specified
+	// This requires the "dangerously-disable-sandbox-agent" feature to include a
+	// justification string. Without a valid justification, disabling the sandbox
+	// is a validation error.
 	if sandboxConfig.Agent != nil && sandboxConfig.Agent.Disabled {
-		// sandbox: false is allowed in non-strict mode, so we don't error here
-		// The warning is emitted in compiler.go
-		sandboxValidationLog.Print("sandbox: false detected, will be validated by strict mode check")
+		justification, err := getSandboxDisableJustification(workflowData)
+		if err != nil {
+			flag := string(constants.DangerouslyDisableSandboxAgentFeatureFlag)
+			return NewValidationError(
+				"sandbox.agent",
+				"false",
+				fmt.Sprintf("disabling the agent sandbox removes a trust boundary: '%s' must be a literal justification string (%d+ chars, no expressions): %v", flag, minSandboxDisableJustificationLength, err),
+				fmt.Sprintf("Add the feature value to your workflow frontmatter:\n\nfeatures:\n  %s: \"controlled environment with no internet access\"\nsandbox:\n  agent: false\n\nSee: %s", flag, constants.DocsSandboxURL),
+			)
+		}
+		sandboxConfig.Agent.DisableReason = justification
+		sandboxValidationLog.Printf("sandbox.agent: false permitted by %s justification: %q", constants.DangerouslyDisableSandboxAgentFeatureFlag, justification)
 	}
 
 	// Validate mounts syntax if specified in agent config
@@ -105,52 +109,15 @@ func validateSandboxConfig(workflowData *WorkflowData) error {
 		}
 	}
 
-	// Validate that SRT is only used with Copilot engine
-	if isSRTEnabled(workflowData) {
-		// Check if the sandbox-runtime feature flag is enabled
-		if !isFeatureEnabled(constants.SandboxRuntimeFeatureFlag, workflowData) {
-			return NewConfigurationError(
-				"features.sandbox-runtime",
-				"not enabled",
-				"sandbox-runtime feature is experimental and requires the feature flag to be enabled",
-				"Enable the sandbox-runtime feature flag in your workflow:\nfeatures:\n  sandbox-runtime: true\n\nOr set the environment variable: GH_AW_FEATURES=sandbox-runtime",
-			)
-		}
-
-		if workflowData.EngineConfig == nil || workflowData.EngineConfig.ID != "copilot" {
-			engineID := "none"
-			if workflowData.EngineConfig != nil {
-				engineID = workflowData.EngineConfig.ID
-			}
-			return NewConfigurationError(
-				"engine",
-				engineID,
-				"sandbox-runtime is only supported with Copilot engine",
-				"Change your workflow to use the Copilot engine:\nengine: copilot\nsandbox: sandbox-runtime",
-			)
-		}
-
-		// Check for mutual exclusivity with AWF
-		if workflowData.NetworkPermissions != nil && workflowData.NetworkPermissions.Firewall != nil && workflowData.NetworkPermissions.Firewall.Enabled {
-			return NewConfigurationError(
-				"sandbox",
-				"sandbox-runtime with network.firewall",
-				"sandbox-runtime and AWF firewall cannot be used together",
-				fmt.Sprintf("Choose one sandbox approach:\n\nOption 1 (sandbox-runtime):\nsandbox: sandbox-runtime\n\nOption 2 (AWF firewall):\nnetwork:\n  firewall: true\n\nSee: %s", constants.DocsSandboxURL),
-			)
-		}
-	}
-
-	// Validate config structure if provided
+	// Validate config structure if provided (deprecated - was only for SRT)
 	if sandboxConfig.Config != nil {
-		if sandboxConfig.Type != SandboxTypeRuntime {
-			return NewConfigurationError(
-				"sandbox.config",
-				string(sandboxConfig.Type),
-				"custom sandbox config can only be provided when type is 'sandbox-runtime'",
-				"Set sandbox type to 'sandbox-runtime' to use custom config:\nsandbox:\n  type: sandbox-runtime\n  config:\n    # your custom config here",
-			)
-		}
+		// Config is no longer used - SRT removed
+		return NewConfigurationError(
+			"sandbox.config",
+			"deprecated",
+			"custom sandbox config is deprecated (was only for Sandbox Runtime which has been removed)",
+			"Remove sandbox.config from your workflow. AWF (Agent Workflow Firewall) is the only supported sandbox and does not use this configuration.",
+		)
 	}
 
 	// Validate MCP gateway port if configured
@@ -161,29 +128,61 @@ func validateSandboxConfig(workflowData *WorkflowData) error {
 		sandboxValidationLog.Printf("Validated MCP gateway port: %d", sandboxConfig.MCP.Port)
 	}
 
-	// Validate that if agent sandbox is enabled, MCP gateway must be enabled
-	// The MCP gateway is enabled when MCP servers are configured (tools that use MCP)
-	// Only validate this when sandbox is explicitly configured (not nil)
-	// If SandboxConfig is nil, defaults will be applied later and MCP check doesn't apply yet
-	if !isSandboxDisabled(workflowData) {
-		// Sandbox is enabled - check if MCP gateway is enabled
-		// Only enforce this if sandbox was explicitly configured (has agent or type set)
-		// This prevents false positives for workflows where sandbox defaults haven't been applied yet
-		hasExplicitSandboxConfig := (sandboxConfig.Agent != nil && !sandboxConfig.Agent.Disabled) ||
-			sandboxConfig.Type != ""
-
-		if hasExplicitSandboxConfig && !HasMCPServers(workflowData) {
+	// Validate that if agent sandbox is enabled, MCP gateway is always enabled.
+	// The MCP gateway is enabled when MCP servers are configured (tools that use MCP).
+	// Note: Even if agent sandbox is disabled (sandbox.agent: false), the MCP gateway
+	// must still be enabled. Agent sandbox and MCP gateway are now independent.
+	if sandboxConfig.Agent != nil && !sandboxConfig.Agent.Disabled {
+		if !HasMCPServers(workflowData) {
 			return NewConfigurationError(
 				"sandbox",
 				"enabled without MCP servers",
 				"agent sandbox requires MCP servers to be configured",
-				"Add MCP tools to your workflow:\n\ntools:\n  github:\n    mode: remote\n  playwright:\n    allowed_domains: [\"example.com\"]\n\nOr disable the sandbox:\nsandbox: false",
+				"Add MCP tools to your workflow:\n\ntools:\n  github:\n    mode: remote\n  playwright: null\n\nOr disable the agent sandbox:\nsandbox:\n  agent: false",
 			)
 		}
-		if hasExplicitSandboxConfig {
-			sandboxValidationLog.Print("Sandbox enabled with MCP gateway - validation passed")
-		}
+		sandboxValidationLog.Print("Agent sandbox enabled with MCP gateway - validation passed")
 	}
 
 	return nil
+}
+
+func getSandboxDisableJustification(workflowData *WorkflowData) (string, error) {
+	if workflowData == nil || workflowData.Features == nil {
+		return "", errors.New("dangerously-disable-sandbox-agent feature is missing")
+	}
+
+	flagName := string(constants.DangerouslyDisableSandboxAgentFeatureFlag)
+	value, found := getFeatureValueCaseInsensitive(workflowData.Features, flagName)
+	if !found {
+		return "", errors.New("dangerously-disable-sandbox-agent feature is missing")
+	}
+
+	justification, ok := value.(string)
+	if !ok {
+		return "", fmt.Errorf("feature must be a string, got %T", value)
+	}
+
+	trimmed := strings.TrimSpace(justification)
+	if len(trimmed) < minSandboxDisableJustificationLength {
+		return "", fmt.Errorf("feature must be at least %d characters", minSandboxDisableJustificationLength)
+	}
+
+	if githubActionsExpressionPattern.MatchString(trimmed) {
+		return "", errors.New("feature cannot use GitHub Actions expressions")
+	}
+
+	return trimmed, nil
+}
+
+func getFeatureValueCaseInsensitive(features map[string]any, flagName string) (any, bool) {
+	if value, exists := features[flagName]; exists {
+		return value, true
+	}
+	for key, value := range features {
+		if strings.EqualFold(key, flagName) {
+			return value, true
+		}
+	}
+	return nil, false
 }

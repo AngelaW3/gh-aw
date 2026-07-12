@@ -1,7 +1,6 @@
 package workflow
 
 import (
-	"encoding/json"
 	"fmt"
 
 	"github.com/github/gh-aw/pkg/logger"
@@ -9,126 +8,23 @@ import (
 
 var addCommentLog = logger.New("workflow:add_comment")
 
-// AddCommentConfig holds configuration for creating GitHub issue/PR comments from agent output (deprecated, use AddCommentsConfig)
-type AddCommentConfig struct {
-	// Empty struct for now, as per requirements, but structured for future expansion
-}
+// AddCommentConfig is a deprecated alias of AddCommentsConfig.
+type AddCommentConfig = AddCommentsConfig
 
 // AddCommentsConfig holds configuration for creating GitHub issue/PR comments from agent output
 type AddCommentsConfig struct {
-	BaseSafeOutputConfig `yaml:",inline"`
-	Target               string   `yaml:"target,omitempty"`              // Target for comments: "triggering" (default), "*" (any issue), or explicit issue number
-	TargetRepoSlug       string   `yaml:"target-repo,omitempty"`         // Target repository in format "owner/repo" for cross-repository comments
-	AllowedRepos         []string `yaml:"allowed-repos,omitempty"`       // List of additional repositories that comments can be added to (additionally to the target-repo)
-	Discussion           *bool    `yaml:"discussion,omitempty"`          // Target discussion comments instead of issue/PR comments. Must be true if present.
-	HideOlderComments    bool     `yaml:"hide-older-comments,omitempty"` // When true, minimizes/hides all previous comments from the same workflow before creating the new comment
-	AllowedReasons       []string `yaml:"allowed-reasons,omitempty"`     // List of allowed reasons for hiding older comments (default: all reasons allowed)
-}
-
-// buildCreateOutputAddCommentJob creates the add_comment job
-func (c *Compiler) buildCreateOutputAddCommentJob(data *WorkflowData, mainJobName string, createIssueJobName string, createDiscussionJobName string, createPullRequestJobName string) (*Job, error) {
-	addCommentLog.Printf("Building add_comment job: target=%s, discussion=%v", data.SafeOutputs.AddComments.Target, data.SafeOutputs.AddComments.Discussion != nil && *data.SafeOutputs.AddComments.Discussion)
-	if data.SafeOutputs == nil || data.SafeOutputs.AddComments == nil {
-		return nil, fmt.Errorf("safe-outputs.add-comment configuration is required")
-	}
-
-	// Build pre-steps for debugging output
-	var preSteps []string
-	preSteps = append(preSteps, "      - name: Debug agent outputs\n")
-	preSteps = append(preSteps, "        env:\n")
-	preSteps = append(preSteps, fmt.Sprintf("          AGENT_OUTPUT: ${{ needs.%s.outputs.output }}\n", mainJobName))
-	preSteps = append(preSteps, fmt.Sprintf("          AGENT_OUTPUT_TYPES: ${{ needs.%s.outputs.output_types }}\n", mainJobName))
-	preSteps = append(preSteps, "        run: |\n")
-	preSteps = append(preSteps, "          echo \"Output: $AGENT_OUTPUT\"\n")
-	preSteps = append(preSteps, "          echo \"Output types: $AGENT_OUTPUT_TYPES\"\n")
-
-	// Build custom environment variables specific to add-comment
-	var customEnvVars []string
-
-	// Pass the comment target configuration
-	if data.SafeOutputs.AddComments.Target != "" {
-		customEnvVars = append(customEnvVars, fmt.Sprintf("          GH_AW_COMMENT_TARGET: %q\n", data.SafeOutputs.AddComments.Target))
-	}
-	// Pass the discussion flag configuration
-	if data.SafeOutputs.AddComments.Discussion != nil && *data.SafeOutputs.AddComments.Discussion {
-		customEnvVars = append(customEnvVars, "          GITHUB_AW_COMMENT_DISCUSSION: \"true\"\n")
-	}
-	// Pass the hide-older-comments flag configuration
-	if data.SafeOutputs.AddComments.HideOlderComments {
-		customEnvVars = append(customEnvVars, "          GH_AW_HIDE_OLDER_COMMENTS: \"true\"\n")
-	}
-	// Pass the allowed-reasons list configuration
-	if len(data.SafeOutputs.AddComments.AllowedReasons) > 0 {
-		reasonsJSON, err := json.Marshal(data.SafeOutputs.AddComments.AllowedReasons)
-		if err == nil {
-			customEnvVars = append(customEnvVars, fmt.Sprintf("          GH_AW_ALLOWED_REASONS: %q\n", string(reasonsJSON)))
-		}
-	}
-	// Add environment variables for the URLs from other safe output jobs if they exist
-	if createIssueJobName != "" {
-		customEnvVars = append(customEnvVars, fmt.Sprintf("          GH_AW_CREATED_ISSUE_URL: ${{ needs.%s.outputs.issue_url }}\n", createIssueJobName))
-		customEnvVars = append(customEnvVars, fmt.Sprintf("          GH_AW_CREATED_ISSUE_NUMBER: ${{ needs.%s.outputs.issue_number }}\n", createIssueJobName))
-		customEnvVars = append(customEnvVars, fmt.Sprintf("          GH_AW_TEMPORARY_ID_MAP: ${{ needs.%s.outputs.temporary_id_map }}\n", createIssueJobName))
-	}
-	if createDiscussionJobName != "" {
-		customEnvVars = append(customEnvVars, fmt.Sprintf("          GH_AW_CREATED_DISCUSSION_URL: ${{ needs.%s.outputs.discussion_url }}\n", createDiscussionJobName))
-		customEnvVars = append(customEnvVars, fmt.Sprintf("          GH_AW_CREATED_DISCUSSION_NUMBER: ${{ needs.%s.outputs.discussion_number }}\n", createDiscussionJobName))
-	}
-	if createPullRequestJobName != "" {
-		customEnvVars = append(customEnvVars, fmt.Sprintf("          GH_AW_CREATED_PULL_REQUEST_URL: ${{ needs.%s.outputs.pull_request_url }}\n", createPullRequestJobName))
-		customEnvVars = append(customEnvVars, fmt.Sprintf("          GH_AW_CREATED_PULL_REQUEST_NUMBER: ${{ needs.%s.outputs.pull_request_number }}\n", createPullRequestJobName))
-	}
-
-	// Add standard environment variables (metadata + staged/target repo)
-	customEnvVars = append(customEnvVars, c.buildStandardSafeOutputEnvVars(data, data.SafeOutputs.AddComments.TargetRepoSlug)...)
-
-	// Create outputs for the job
-	outputs := map[string]string{
-		"comment_id":  "${{ steps.add_comment.outputs.comment_id }}",
-		"comment_url": "${{ steps.add_comment.outputs.comment_url }}",
-	}
-
-	// Build job condition with event check if target is not specified
-	jobCondition := BuildSafeOutputType("add_comment")
-	if data.SafeOutputs.AddComments != nil && data.SafeOutputs.AddComments.Target == "" {
-		eventCondition := BuildOr(
-			BuildOr(
-				BuildPropertyAccess("github.event.issue.number"),
-				BuildPropertyAccess("github.event.pull_request.number"),
-			),
-			BuildPropertyAccess("github.event.discussion.number"),
-		)
-		jobCondition = BuildAnd(jobCondition, eventCondition)
-	}
-
-	// Build the needs list - always depend on mainJobName, and conditionally on the other jobs
-	needs := []string{mainJobName}
-	if createIssueJobName != "" {
-		needs = append(needs, createIssueJobName)
-	}
-	if createDiscussionJobName != "" {
-		needs = append(needs, createDiscussionJobName)
-	}
-	if createPullRequestJobName != "" {
-		needs = append(needs, createPullRequestJobName)
-	}
-
-	// Use the shared builder function to create the job
-	return c.buildSafeOutputJob(data, SafeOutputJobConfig{
-		JobName:        "add_comment",
-		StepName:       "Add Issue Comment",
-		StepID:         "add_comment",
-		MainJobName:    mainJobName,
-		CustomEnvVars:  customEnvVars,
-		Script:         getAddCommentScript(),
-		Permissions:    NewPermissionsContentsReadIssuesWritePRWriteDiscussionsWrite(),
-		Outputs:        outputs,
-		Condition:      jobCondition,
-		Needs:          needs,
-		PreSteps:       preSteps,
-		Token:          data.SafeOutputs.AddComments.GitHubToken,
-		TargetRepoSlug: data.SafeOutputs.AddComments.TargetRepoSlug,
-	})
+	BaseSafeOutputConfig   `yaml:",inline"`
+	SafeOutputFilterConfig `yaml:",inline"`
+	Target                 string   `yaml:"target,omitempty"`                    // Target for comments: "triggering" (default), "*" (any issue), or explicit issue number
+	TargetRepoSlug         string   `yaml:"target-repo,omitempty"`               // Target repository in format "owner/repo" for cross-repository comments
+	AllowedRepos           []string `yaml:"allowed-repos,omitempty"`             // List of additional repositories that comments can be added to (additionally to the target-repo)
+	HideOlderComments      *string  `yaml:"hide-older-comments,omitempty"`       // When true, minimizes/hides all previous comments from the same workflow before creating the new comment
+	HideOlderCommentsMatch []string `yaml:"hide-older-comments-match,omitempty"` // Internal list populated from hide-older-comments.match and passed to the JS handler as exact workflow ID matches
+	AllowedReasons         []string `yaml:"allowed-reasons,omitempty"`           // List of allowed reasons for hiding older comments (default: all reasons allowed)
+	Issues                 *bool    `yaml:"issues,omitempty"`                    // When false, excludes issues:write permission and issues from event condition. Default (nil or true) includes issues:write.
+	PullRequests           *bool    `yaml:"pull-requests,omitempty"`             // When false, excludes pull-requests:write permission and PRs from event condition. Default (nil or true) includes pull-requests:write.
+	Discussions            *bool    `yaml:"discussions,omitempty"`               // When true, includes discussions:write permission. Default (nil or false) excludes discussions:write.
+	Footer                 *string  `yaml:"footer,omitempty"`                    // Controls whether AI-generated footer is added. When false, visible footer is omitted but XML markers are kept.
 }
 
 // parseCommentsConfig handles add-comment configuration
@@ -138,31 +34,107 @@ func (c *Compiler) parseCommentsConfig(outputMap map[string]any) *AddCommentsCon
 		return nil
 	}
 
-	addCommentLog.Print("Parsing add-comment configuration")
+	// Get config data for pre-processing before YAML unmarshaling
+	configData, _ := outputMap["add-comment"].(map[string]any)
 
-	// Unmarshal into typed config struct
-	var config AddCommentsConfig
-	if err := unmarshalConfig(outputMap, "add-comment", &config, addCommentLog); err != nil {
+	if err := preprocessHideOlderCommentsConfig(configData, addCommentLog); err != nil {
+		addCommentLog.Printf("Invalid hide-older-comments configuration: %v", err)
+		return nil
+	}
+
+	// Pre-process templatable bool fields
+	if err := preprocessBoolFieldAsString(configData, "hide-older-comments", addCommentLog); err != nil {
+		addCommentLog.Printf("Invalid hide-older-comments value: %v", err)
+		return nil
+	}
+	if err := preprocessBoolFieldAsString(configData, "footer", addCommentLog); err != nil {
+		addCommentLog.Printf("Invalid footer value: %v", err)
+		return nil
+	}
+
+	// Pre-process templatable int fields
+	if err := preprocessIntFieldAsString(configData, "max", addCommentLog); err != nil {
+		addCommentLog.Printf("Invalid max value: %v", err)
+		return nil
+	}
+
+	// Pre-process list fields that also accept a GitHub Actions expression string.
+	if err := preprocessStringArrayFieldAsTemplatable(configData, "allowed-repos", addCommentLog); err != nil {
+		addCommentLog.Printf("Invalid allowed-repos value: %v", err)
+		return nil
+	}
+
+	config := parseConfigScaffold(outputMap, "add-comment", addCommentLog, func(err error) *AddCommentsConfig {
 		addCommentLog.Printf("Failed to unmarshal config: %v", err)
 		// For backward compatibility, handle nil/empty config
-		config = AddCommentsConfig{}
+		return &AddCommentsConfig{}
+	})
+	if config == nil {
+		return nil
 	}
 
 	// Set default max if not specified
-	if config.Max == 0 {
-		config.Max = 1
+	if config.Max == nil {
+		config.Max = defaultIntStr(1)
 	}
 
-	// Validate target-repo (wildcard "*" is not allowed)
-	if validateTargetRepoSlug(config.TargetRepoSlug, addCommentLog) {
-		return nil // Invalid configuration, return nil to cause validation error
+	return config
+}
+
+func preprocessHideOlderCommentsConfig(configData map[string]any, debugLog *logger.Logger) error {
+	if configData == nil {
+		return nil
 	}
 
-	// Validate discussion field - must be true if present
-	if config.Discussion != nil && !*config.Discussion {
-		addCommentLog.Print("Invalid discussion: must be true if present")
-		return nil // Invalid configuration, return nil to cause validation error
+	raw, exists := configData["hide-older-comments"]
+	if !exists || raw == nil {
+		return nil
 	}
 
-	return &config
+	objectConfig, ok := raw.(map[string]any)
+	if !ok {
+		return nil
+	}
+
+	if enabledRaw, hasEnabled := objectConfig["enabled"]; hasEnabled {
+		switch enabled := enabledRaw.(type) {
+		case bool:
+			configData["hide-older-comments"] = enabled
+		case string:
+			if !isExpression(enabled) {
+				return fmt.Errorf("field %q must be a boolean or a GitHub Actions expression", "hide-older-comments.enabled")
+			}
+			configData["hide-older-comments"] = enabled
+		default:
+			return fmt.Errorf("field %q must be a boolean or a GitHub Actions expression", "hide-older-comments.enabled")
+		}
+	} else {
+		configData["hide-older-comments"] = true
+	}
+
+	if matchRaw, hasMatch := objectConfig["match"]; hasMatch {
+		configData["hide-older-comments-match"] = parseStringSliceAny(matchRaw, debugLog)
+	}
+
+	return nil
+}
+
+// buildAddCommentPermissions computes the permissions for the add_comment job based on config.
+// Issues: nil or true → issues:write (default: true)
+// PullRequests: nil or true → pull-requests:write (default: true)
+// Discussions: true → discussions:write (default: false)
+func buildAddCommentPermissions(config *AddCommentsConfig) *Permissions {
+	permMap := map[PermissionScope]PermissionLevel{
+		PermissionContents: PermissionRead,
+	}
+	if config == nil || config.Issues == nil || *config.Issues {
+		permMap[PermissionIssues] = PermissionWrite
+	}
+	if config == nil || config.PullRequests == nil || *config.PullRequests {
+		permMap[PermissionPullRequests] = PermissionWrite
+	}
+	if config != nil && config.Discussions != nil && *config.Discussions {
+		permMap[PermissionDiscussions] = PermissionWrite
+	}
+	return NewPermissionsFromMap(permMap)
 }

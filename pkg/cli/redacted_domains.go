@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -43,7 +44,8 @@ func parseRedactedDomainsLog(logPath string, verbose bool) (*RedactedDomainsAnal
 	}
 	defer file.Close()
 
-	domainsSet := make(map[string]bool)
+	domainsSet := make(map[string]struct {
+	})
 
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
@@ -51,7 +53,8 @@ func parseRedactedDomainsLog(logPath string, verbose bool) (*RedactedDomainsAnal
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		domainsSet[line] = true
+		domainsSet[line] = struct {
+		}{}
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -120,21 +123,27 @@ func analyzeRedactedDomains(runDir string, verbose bool) (*RedactedDomainsAnalys
 
 	// Fallback: search recursively for redacted-urls.log
 	var foundPath string
-	_ = filepath.Walk(runDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info == nil {
+	if walkErr := filepath.Walk(runDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			redactedDomainsLog.Printf("walk error at %s: %v", path, err)
+			return nil
+		}
+		if info == nil {
 			return nil
 		}
 		if !info.IsDir() && info.Name() == "redacted-urls.log" {
 			foundPath = path
-			return fmt.Errorf("found") // Stop walking
+			return errWalkStop
 		}
 		return nil
-	})
+	}); walkErr != nil && !errors.Is(walkErr, errWalkStop) {
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("filesystem error walking %s: %v", runDir, walkErr)))
+	}
 
 	if foundPath != "" {
 		redactedDomainsLog.Printf("Found redacted-urls.log via recursive search: %s", foundPath)
 		if verbose {
-			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Found redacted-urls.log at %s", foundPath)))
+			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Found redacted-urls.log at "+foundPath))
 		}
 		return parseRedactedDomainsLog(foundPath, verbose)
 	}
@@ -142,7 +151,7 @@ func analyzeRedactedDomains(runDir string, verbose bool) (*RedactedDomainsAnalys
 	// No redacted domains log found - this is not an error, just means no URLs were redacted
 	redactedDomainsLog.Print("No redacted-urls.log found")
 	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("No redacted-urls.log found in %s", runDir)))
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("No redacted-urls.log found in "+runDir))
 	}
 	return nil, nil
 }

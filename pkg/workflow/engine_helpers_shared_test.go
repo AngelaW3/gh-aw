@@ -3,127 +3,11 @@
 package workflow
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 )
-
-// TestInjectCustomEngineSteps verifies that custom steps are properly injected
-func TestInjectCustomEngineSteps(t *testing.T) {
-	tests := []struct {
-		name           string
-		workflowData   *WorkflowData
-		expectedSteps  int
-		expectedErr    bool
-		convertErrStep int // Which step should fail conversion (0 = none)
-	}{
-		{
-			name: "No custom steps",
-			workflowData: &WorkflowData{
-				EngineConfig: nil,
-			},
-			expectedSteps: 0,
-		},
-		{
-			name: "Empty custom steps",
-			workflowData: &WorkflowData{
-				EngineConfig: &EngineConfig{
-					Steps: []map[string]any{},
-				},
-			},
-			expectedSteps: 0,
-		},
-		{
-			name: "Single custom step",
-			workflowData: &WorkflowData{
-				EngineConfig: &EngineConfig{
-					Steps: []map[string]any{
-						{
-							"name": "Test Step",
-							"run":  "echo 'test'",
-						},
-					},
-				},
-			},
-			expectedSteps: 1,
-		},
-		{
-			name: "Multiple custom steps",
-			workflowData: &WorkflowData{
-				EngineConfig: &EngineConfig{
-					Steps: []map[string]any{
-						{
-							"name": "Step 1",
-							"run":  "echo 'step1'",
-						},
-						{
-							"name": "Step 2",
-							"run":  "echo 'step2'",
-						},
-						{
-							"name": "Step 3",
-							"run":  "echo 'step3'",
-						},
-					},
-				},
-			},
-			expectedSteps: 3,
-		},
-		{
-			name: "Step conversion error - should continue",
-			workflowData: &WorkflowData{
-				EngineConfig: &EngineConfig{
-					Steps: []map[string]any{
-						{
-							"name": "Step 1",
-							"run":  "echo 'step1'",
-						},
-						{
-							"name": "Step 2 - will fail",
-							"run":  "echo 'step2'",
-						},
-						{
-							"name": "Step 3",
-							"run":  "echo 'step3'",
-						},
-					},
-				},
-			},
-			expectedSteps:  2, // Only 2 steps should succeed
-			convertErrStep: 2, // Second step fails
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Create a mock convert function
-			stepCounter := 0
-			convertStepFunc := func(stepMap map[string]any) (string, error) {
-				stepCounter++
-				// Simulate conversion error for specific step
-				if tt.convertErrStep > 0 && stepCounter == tt.convertErrStep {
-					return "", fmt.Errorf("conversion error for step %d", stepCounter)
-				}
-				// Return a simple YAML representation
-				name := stepMap["name"]
-				return fmt.Sprintf("      - name: %v\n        run: test\n", name), nil
-			}
-
-			steps := InjectCustomEngineSteps(tt.workflowData, convertStepFunc)
-
-			if len(steps) != tt.expectedSteps {
-				t.Errorf("Expected %d steps, got %d", tt.expectedSteps, len(steps))
-			}
-
-			// Verify each step contains valid YAML
-			for i, step := range steps {
-				if len(step) == 0 {
-					t.Errorf("Step %d is empty", i)
-				}
-			}
-		})
-	}
-}
 
 // TestHandleCustomMCPToolInSwitch verifies custom MCP tool handling in switch statements
 func TestHandleCustomMCPToolInSwitch(t *testing.T) {
@@ -211,7 +95,7 @@ func TestHandleCustomMCPToolInSwitch(t *testing.T) {
 			renderFunc := func(yaml *strings.Builder, toolName string, toolConfig map[string]any, isLast bool) error {
 				renderCalled = true
 				if tt.simulateError {
-					return fmt.Errorf("simulated render error")
+					return errors.New("simulated render error")
 				}
 				// Write some output to verify it was called
 				fmt.Fprintf(yaml, "rendered: %s, isLast: %v\n", toolName, isLast)
@@ -239,48 +123,6 @@ func TestHandleCustomMCPToolInSwitch(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// TestInjectCustomEngineStepsWithRealConversion tests with actual ConvertStepToYAML function
-func TestInjectCustomEngineStepsWithRealConversion(t *testing.T) {
-	workflowData := &WorkflowData{
-		EngineConfig: &EngineConfig{
-			Steps: []map[string]any{
-				{
-					"name": "Install dependencies",
-					"run":  "npm install",
-				},
-				{
-					"name": "Run tests",
-					"run":  "npm test",
-				},
-			},
-		},
-	}
-
-	steps := InjectCustomEngineSteps(workflowData, ConvertStepToYAML)
-
-	if len(steps) != 2 {
-		t.Fatalf("Expected 2 steps, got %d", len(steps))
-	}
-
-	// Verify the YAML content of the first step
-	firstStepYAML := steps[0][0]
-	if !strings.Contains(firstStepYAML, "Install dependencies") {
-		t.Errorf("First step should contain 'Install dependencies', got: %s", firstStepYAML)
-	}
-	if !strings.Contains(firstStepYAML, "npm install") {
-		t.Errorf("First step should contain 'npm install', got: %s", firstStepYAML)
-	}
-
-	// Verify the YAML content of the second step
-	secondStepYAML := steps[1][0]
-	if !strings.Contains(secondStepYAML, "Run tests") {
-		t.Errorf("Second step should contain 'Run tests', got: %s", secondStepYAML)
-	}
-	if !strings.Contains(secondStepYAML, "npm test") {
-		t.Errorf("Second step should contain 'npm test', got: %s", secondStepYAML)
 	}
 }
 
@@ -525,7 +367,7 @@ func TestRenderJSONMCPConfig(t *testing.T) {
 			options: JSONMCPConfigOptions{
 				ConfigPath: "/tmp/test-config.json",
 				Renderers: MCPToolRenderers{
-					RenderGitHub: func(yaml *strings.Builder, githubTool any, isLast bool, workflowData *WorkflowData) {
+					RenderGitHub: func(yaml *strings.Builder, githubTool map[string]any, isLast bool, workflowData *WorkflowData) {
 						yaml.WriteString("              \"github\": { \"test\": true }")
 						if !isLast {
 							yaml.WriteString(",")
@@ -542,16 +384,16 @@ func TestRenderJSONMCPConfig(t *testing.T) {
 					RenderCacheMemory:      func(yaml *strings.Builder, isLast bool, workflowData *WorkflowData) {},
 					RenderAgenticWorkflows: func(yaml *strings.Builder, isLast bool) {},
 					RenderSafeOutputs:      func(yaml *strings.Builder, isLast bool, workflowData *WorkflowData) {},
-					RenderWebFetch:         func(yaml *strings.Builder, isLast bool) {},
 					RenderCustomMCPConfig:  nil,
 				},
 			},
 			expectedContent: []string{
-				"cat << MCPCONFIG_EOF | bash /opt/gh-aw/actions/start_mcp_gateway.sh",
+				"GH_AW_NODE=$(which node 2>/dev/null || command -v node 2>/dev/null || echo node)",
+				"cat << GH_AW_MCP_CONFIG_NORM_EOF | \"$GH_AW_NODE\" \"${RUNNER_TEMP}/gh-aw/actions/start_mcp_gateway.cjs\"",
 				"\"mcpServers\": {",
 				"\"github\": { \"test\": true },",
 				"\"playwright\": { \"test\": true }",
-				"MCPCONFIG_EOF",
+				"GH_AW_MCP_CONFIG_NORM_EOF",
 			},
 		},
 		{
@@ -564,7 +406,7 @@ func TestRenderJSONMCPConfig(t *testing.T) {
 			options: JSONMCPConfigOptions{
 				ConfigPath: "/tmp/filtered-config.json",
 				Renderers: MCPToolRenderers{
-					RenderGitHub: func(yaml *strings.Builder, githubTool any, isLast bool, workflowData *WorkflowData) {
+					RenderGitHub: func(yaml *strings.Builder, githubTool map[string]any, isLast bool, workflowData *WorkflowData) {
 						yaml.WriteString("              \"github\": { \"filtered\": true }")
 						if !isLast {
 							yaml.WriteString(",")
@@ -575,7 +417,6 @@ func TestRenderJSONMCPConfig(t *testing.T) {
 					RenderCacheMemory:      func(yaml *strings.Builder, isLast bool, workflowData *WorkflowData) {},
 					RenderAgenticWorkflows: func(yaml *strings.Builder, isLast bool) {},
 					RenderSafeOutputs:      func(yaml *strings.Builder, isLast bool, workflowData *WorkflowData) {},
-					RenderWebFetch:         func(yaml *strings.Builder, isLast bool) {},
 					RenderCustomMCPConfig:  nil,
 				},
 				FilterTool: func(toolName string) bool {
@@ -584,7 +425,8 @@ func TestRenderJSONMCPConfig(t *testing.T) {
 				},
 			},
 			expectedContent: []string{
-				"cat << MCPCONFIG_EOF | bash /opt/gh-aw/actions/start_mcp_gateway.sh",
+				"GH_AW_NODE=$(which node 2>/dev/null || command -v node 2>/dev/null || echo node)",
+				"cat << GH_AW_MCP_CONFIG_NORM_EOF | \"$GH_AW_NODE\" \"${RUNNER_TEMP}/gh-aw/actions/start_mcp_gateway.cjs\"",
 				"\"github\": { \"filtered\": true }",
 			},
 			unexpectedContent: []string{
@@ -600,14 +442,13 @@ func TestRenderJSONMCPConfig(t *testing.T) {
 			options: JSONMCPConfigOptions{
 				ConfigPath: "/tmp/debug-config.json",
 				Renderers: MCPToolRenderers{
-					RenderGitHub: func(yaml *strings.Builder, githubTool any, isLast bool, workflowData *WorkflowData) {
+					RenderGitHub: func(yaml *strings.Builder, githubTool map[string]any, isLast bool, workflowData *WorkflowData) {
 						yaml.WriteString("              \"github\": {}\n")
 					},
 					RenderPlaywright:       func(yaml *strings.Builder, playwrightTool any, isLast bool) {},
 					RenderCacheMemory:      func(yaml *strings.Builder, isLast bool, workflowData *WorkflowData) {},
 					RenderAgenticWorkflows: func(yaml *strings.Builder, isLast bool) {},
 					RenderSafeOutputs:      func(yaml *strings.Builder, isLast bool, workflowData *WorkflowData) {},
-					RenderWebFetch:         func(yaml *strings.Builder, isLast bool) {},
 					RenderCustomMCPConfig:  nil,
 				},
 				PostEOFCommands: func(yaml *strings.Builder) {
@@ -616,33 +457,11 @@ func TestRenderJSONMCPConfig(t *testing.T) {
 				},
 			},
 			expectedContent: []string{
-				"MCPCONFIG_EOF",
+				"GH_AW_MCP_CONFIG_NORM_EOF",
 			},
 			unexpectedContent: []string{
 				"echo \"DEBUG OUTPUT\"",
 				"cat /tmp/debug-config.json",
-			},
-		},
-		{
-			name:     "Config with web-fetch tool",
-			tools:    map[string]any{},
-			mcpTools: []string{"web-fetch"},
-			options: JSONMCPConfigOptions{
-				ConfigPath: "/tmp/web-fetch-config.json",
-				Renderers: MCPToolRenderers{
-					RenderGitHub:           func(yaml *strings.Builder, githubTool any, isLast bool, workflowData *WorkflowData) {},
-					RenderPlaywright:       func(yaml *strings.Builder, playwrightTool any, isLast bool) {},
-					RenderCacheMemory:      func(yaml *strings.Builder, isLast bool, workflowData *WorkflowData) {},
-					RenderAgenticWorkflows: func(yaml *strings.Builder, isLast bool) {},
-					RenderSafeOutputs:      func(yaml *strings.Builder, isLast bool, workflowData *WorkflowData) {},
-					RenderWebFetch: func(yaml *strings.Builder, isLast bool) {
-						yaml.WriteString("              \"web-fetch\": { \"enabled\": true }\n")
-					},
-					RenderCustomMCPConfig: nil,
-				},
-			},
-			expectedContent: []string{
-				"\"web-fetch\": { \"enabled\": true }",
 			},
 		},
 	}
@@ -658,6 +477,8 @@ func TestRenderJSONMCPConfig(t *testing.T) {
 			}
 
 			result := yaml.String()
+			// Normalize randomized heredoc delimiters before content checks
+			result = normalizeHeredocDelimiters(result)
 
 			// Verify expected content
 			for _, expected := range tt.expectedContent {
@@ -681,9 +502,8 @@ func TestRenderJSONMCPConfig_IsLastHandling(t *testing.T) {
 	tools := map[string]any{
 		"github":     map[string]any{},
 		"playwright": map[string]any{},
-		"web-fetch":  map[string]any{},
 	}
-	mcpTools := []string{"github", "playwright", "web-fetch"}
+	mcpTools := []string{"github", "playwright"}
 
 	var callOrder []string
 	var isLastValues []bool
@@ -691,7 +511,7 @@ func TestRenderJSONMCPConfig_IsLastHandling(t *testing.T) {
 	options := JSONMCPConfigOptions{
 		ConfigPath: "/tmp/test.json",
 		Renderers: MCPToolRenderers{
-			RenderGitHub: func(yaml *strings.Builder, githubTool any, isLast bool, workflowData *WorkflowData) {
+			RenderGitHub: func(yaml *strings.Builder, githubTool map[string]any, isLast bool, workflowData *WorkflowData) {
 				callOrder = append(callOrder, "github")
 				isLastValues = append(isLastValues, isLast)
 			},
@@ -702,11 +522,7 @@ func TestRenderJSONMCPConfig_IsLastHandling(t *testing.T) {
 			RenderCacheMemory:      func(yaml *strings.Builder, isLast bool, workflowData *WorkflowData) {},
 			RenderAgenticWorkflows: func(yaml *strings.Builder, isLast bool) {},
 			RenderSafeOutputs:      func(yaml *strings.Builder, isLast bool, workflowData *WorkflowData) {},
-			RenderWebFetch: func(yaml *strings.Builder, isLast bool) {
-				callOrder = append(callOrder, "web-fetch")
-				isLastValues = append(isLastValues, isLast)
-			},
-			RenderCustomMCPConfig: nil,
+			RenderCustomMCPConfig:  nil,
 		},
 	}
 
@@ -718,7 +534,7 @@ func TestRenderJSONMCPConfig_IsLastHandling(t *testing.T) {
 	}
 
 	// Verify call order
-	expectedOrder := []string{"github", "playwright", "web-fetch"}
+	expectedOrder := []string{"github", "playwright"}
 	if len(callOrder) != len(expectedOrder) {
 		t.Fatalf("Expected %d calls, got %d", len(expectedOrder), len(callOrder))
 	}
@@ -729,7 +545,7 @@ func TestRenderJSONMCPConfig_IsLastHandling(t *testing.T) {
 	}
 
 	// Verify isLast values
-	expectedIsLast := []bool{false, false, true}
+	expectedIsLast := []bool{false, true}
 	if len(isLastValues) != len(expectedIsLast) {
 		t.Fatalf("Expected %d isLast values, got %d", len(expectedIsLast), len(isLastValues))
 	}

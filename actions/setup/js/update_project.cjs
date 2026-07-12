@@ -3,7 +3,21 @@
 
 const { loadAgentOutput } = require("./load_agent_output.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
-const { loadTemporaryIdMap, resolveIssueNumber, isTemporaryId, normalizeTemporaryId } = require("./temporary_id.cjs");
+const { loadTemporaryIdMapFromResolved, resolveIssueNumber, isTemporaryId, normalizeTemporaryId } = require("./temporary_id.cjs");
+const { logStagedPreviewInfo } = require("./staged_preview.cjs");
+const { isStagedMode } = require("./safe_output_helpers.cjs");
+const { ERR_API, ERR_CONFIG, ERR_NOT_FOUND, ERR_PARSE, ERR_VALIDATION } = require("./error_codes.cjs");
+const { parseRepoSlug, resolveTargetRepoConfig, isRepoAllowed } = require("./repo_helpers.cjs");
+const { logGraphQLError } = require("./github_api_helpers.cjs");
+
+/** @type {import('./github_api_helpers.cjs').GraphQLErrorHints} */
+const PROJECT_GRAPHQL_HINTS = {
+  insufficientScopesHint:
+    "This looks like a token permission problem for Projects v2. The GraphQL fields used by update_project require a token with Projects access (classic PAT: scope 'project'; fine-grained PAT: Organization permission 'Projects' and access to the org). Fix: set safe-outputs.update-project.github-token to a secret PAT that can access the target org project.",
+  notFoundHint:
+    "GitHub returned NOT_FOUND for ProjectV2. This can mean either: (1) the project number is wrong for Projects v2, (2) the project is a classic Projects board (not Projects v2), or (3) the token does not have access to that org/user project.",
+  notFoundPredicate: msg => /projectV2\b/.test(msg),
+};
 
 /**
  * Normalize agent output keys for update_project.
@@ -21,6 +35,7 @@ function normalizeUpdateProjectOutput(value) {
 
   if (output.content_type === undefined && output.contentType !== undefined) output.content_type = output.contentType;
   if (output.content_number === undefined && output.contentNumber !== undefined) output.content_number = output.contentNumber;
+  if (output.target_repo === undefined && output.targetRepo !== undefined) output.target_repo = output.targetRepo;
 
   if (output.draft_title === undefined && output.draftTitle !== undefined) output.draft_title = output.draftTitle;
   if (output.draft_body === undefined && output.draftBody !== undefined) output.draft_body = output.draftBody;
@@ -31,43 +46,6 @@ function normalizeUpdateProjectOutput(value) {
 
   return output;
 }
-
-/**
- * Log detailed GraphQL error information
- * @param {Error & { errors?: Array<{ type?: string, message: string, path?: unknown, locations?: unknown }>, request?: unknown, data?: unknown }} error - GraphQL error
- * @param {string} operation - Operation description
- */
-function logGraphQLError(error, operation) {
-  core.info(`GraphQL Error during: ${operation}`);
-  core.info(`Message: ${getErrorMessage(error)}`);
-
-  const errorList = Array.isArray(error.errors) ? error.errors : [];
-  const hasInsufficientScopes = errorList.some(e => e?.type === "INSUFFICIENT_SCOPES");
-  const hasNotFound = errorList.some(e => e?.type === "NOT_FOUND");
-
-  if (hasInsufficientScopes) {
-    core.info(
-      "This looks like a token permission problem for Projects v2. The GraphQL fields used by update_project require a token with Projects access (classic PAT: scope 'project'; fine-grained PAT: Organization permission 'Projects' and access to the org). Fix: set safe-outputs.update-project.github-token to a secret PAT that can access the target org project."
-    );
-  } else if (hasNotFound && /projectV2\b/.test(getErrorMessage(error))) {
-    core.info(
-      "GitHub returned NOT_FOUND for ProjectV2. This can mean either: (1) the project number is wrong for Projects v2, (2) the project is a classic Projects board (not Projects v2), or (3) the token does not have access to that org/user project."
-    );
-  }
-
-  if (error.errors) {
-    core.info(`Errors array (${error.errors.length} error(s)):`);
-    error.errors.forEach((err, idx) => {
-      core.info(`  [${idx + 1}] ${err.message}`);
-      if (err.type) core.info(`      Type: ${err.type}`);
-      if (err.path) core.info(`      Path: ${JSON.stringify(err.path)}`);
-      if (err.locations) core.info(`      Locations: ${JSON.stringify(err.locations)}`);
-    });
-  }
-
-  if (error.request) core.info(`Request: ${JSON.stringify(error.request, null, 2)}`);
-  if (error.data) core.info(`Response data: ${JSON.stringify(error.data, null, 2)}`);
-}
 /**
  * Parse project number from URL
  * @param {unknown} projectUrl - Project URL
@@ -75,12 +53,12 @@ function logGraphQLError(error, operation) {
  */
 function parseProjectInput(projectUrl) {
   if (!projectUrl || typeof projectUrl !== "string") {
-    throw new Error(`Invalid project input: expected string, got ${typeof projectUrl}. The "project" field is required and must be a full GitHub project URL.`);
+    throw new Error(`${ERR_VALIDATION}: Invalid project input: expected string, got ${typeof projectUrl}. The "project" field is required and must be a full GitHub project URL.`);
   }
 
-  const urlMatch = projectUrl.match(/github\.com\/(?:users|orgs)\/[^/]+\/projects\/(\d+)/);
+  const urlMatch = projectUrl.match(/^https:\/\/[^/]+\/(?:users|orgs)\/[^/]+\/projects\/(\d+)/);
   if (!urlMatch) {
-    throw new Error(`Invalid project URL: "${projectUrl}". The "project" field must be a full GitHub project URL (e.g., https://github.com/orgs/myorg/projects/123).`);
+    throw new Error(`${ERR_VALIDATION}: Invalid project URL: "${projectUrl}". The "project" field must be a full GitHub project URL (e.g., https://github.com/orgs/myorg/projects/123).`);
   }
 
   return urlMatch[1];
@@ -93,12 +71,12 @@ function parseProjectInput(projectUrl) {
  */
 function parseProjectUrl(projectUrl) {
   if (!projectUrl || typeof projectUrl !== "string") {
-    throw new Error(`Invalid project input: expected string, got ${typeof projectUrl}. The "project" field is required and must be a full GitHub project URL.`);
+    throw new Error(`${ERR_VALIDATION}: Invalid project input: expected string, got ${typeof projectUrl}. The "project" field is required and must be a full GitHub project URL.`);
   }
 
-  const match = projectUrl.match(/github\.com\/(users|orgs)\/([^/]+)\/projects\/(\d+)/);
+  const match = projectUrl.match(/^https:\/\/[^/]+\/(users|orgs)\/([^/]+)\/projects\/(\d+)/);
   if (!match) {
-    throw new Error(`Invalid project URL: "${projectUrl}". The "project" field must be a full GitHub project URL (e.g., https://github.com/orgs/myorg/projects/123).`);
+    throw new Error(`${ERR_VALIDATION}: Invalid project URL: "${projectUrl}". The "project" field must be a full GitHub project URL (e.g., https://github.com/orgs/myorg/projects/123).`);
   }
 
   return {
@@ -259,7 +237,9 @@ async function resolveProjectV2(projectInfo, projectNumberInt, github) {
   } catch (fallbackError) {
     // Both direct query and fallback list query failed - this could be a transient API error
     const who = projectInfo.scope === "orgs" ? `org ${projectInfo.ownerLogin}` : `user ${projectInfo.ownerLogin}`;
-    throw new Error(`Unable to resolve project #${projectNumberInt} for ${who}. Both direct projectV2 query and fallback projectsV2 list query failed. This may be a transient GitHub API error. Error: ${getErrorMessage(fallbackError)}`);
+    throw new Error(
+      `${ERR_NOT_FOUND}: Unable to resolve project #${projectNumberInt} for ${who}. Both direct projectV2 query and fallback projectsV2 list query failed. This may be a transient GitHub API error. Error: ${getErrorMessage(fallbackError)}`
+    );
   }
 
   const nodes = Array.isArray(list.nodes) ? list.nodes : [];
@@ -271,7 +251,7 @@ async function resolveProjectV2(projectInfo, projectNumberInt, github) {
   const total = typeof list.totalCount === "number" ? ` (totalCount=${list.totalCount})` : "";
   const who = projectInfo.scope === "orgs" ? `org ${projectInfo.ownerLogin}` : `user ${projectInfo.ownerLogin}`;
 
-  throw new Error(`Project #${projectNumberInt} not found or not accessible for ${who}.${total} Accessible Projects v2: ${summary}`);
+  throw new Error(`${ERR_NOT_FOUND}: Project #${projectNumberInt} not found or not accessible for ${who}.${total} Accessible Projects v2: ${summary}`);
 }
 /**
  * Check if a field name conflicts with unsupported GitHub built-in field types
@@ -385,6 +365,331 @@ async function findExistingDraftByTitle(github, projectId, targetTitle) {
 }
 
 /**
+ * Find an existing project item by content ID (issue or PR)
+ * @param {Object} github - GitHub client (Octokit instance)
+ * @param {string} projectId - Project node ID
+ * @param {string} contentId - Content node ID (issue or PR)
+ * @returns {Promise<{id: string} | null>} Existing project item or null if not found
+ */
+async function findExistingItemByContentId(github, projectId, contentId) {
+  let hasNextPage = true;
+  let endCursor = null;
+
+  while (hasNextPage) {
+    const result = await github.graphql(
+      `query($projectId: ID!, $after: String) {
+        node(id: $projectId) {
+          ... on ProjectV2 {
+            items(first: 100, after: $after) {
+              nodes {
+                id
+                content {
+                  ... on Issue {
+                    id
+                  }
+                  ... on PullRequest {
+                    id
+                  }
+                }
+              }
+              pageInfo {
+                hasNextPage
+                endCursor
+              }
+            }
+          }
+        }
+      }`,
+      { projectId, after: endCursor }
+    );
+
+    if (!result?.node?.items) {
+      core.warning(`Project ${projectId} not found or inaccessible; stopping item search.`);
+      break;
+    }
+
+    const found = result.node.items.nodes.find(item => item.content?.id === contentId);
+    if (found) return found;
+
+    hasNextPage = result.node.items.pageInfo.hasNextPage;
+    endCursor = result.node.items.pageInfo.endCursor;
+  }
+
+  return null;
+}
+
+/**
+ * Infer the expected GraphQL data type for a project field based on its name and value.
+ * @param {string} fieldName - Field name from YAML
+ * @param {unknown} fieldValue - Field value from YAML
+ * @param {RegExp} datePattern - Pattern to validate date values (YYYY-MM-DD)
+ * @returns {"DATE" | "TEXT" | "SINGLE_SELECT"}
+ */
+function inferFieldDataType(fieldName, fieldValue, datePattern) {
+  const isDateField = fieldName.toLowerCase().includes("date");
+  // "classification" is always treated as a free-text field rather than single-select;
+  // pipe-delimited values ("A|B|C") also signal a free-text field storing multi-option strings.
+  const isTextField = fieldName.toLowerCase() === "classification" || (typeof fieldValue === "string" && fieldValue.includes("|"));
+  if (isDateField && typeof fieldValue === "string" && datePattern.test(fieldValue)) {
+    return "DATE";
+  }
+  if (isTextField) {
+    return "TEXT";
+  }
+  return "SINGLE_SELECT";
+}
+
+/**
+ * Apply field value updates to a project item, creating fields as needed.
+ * @param {Object} github - GitHub client (Octokit instance)
+ * @param {string} projectId - Project node ID
+ * @param {string} itemId - Project item node ID
+ * @param {Record<string, unknown>} fields - Field name/value pairs to update
+ * @returns {Promise<void>}
+ */
+async function applyFieldUpdates(github, projectId, itemId, fields) {
+  const projectFields = await fetchAllProjectFields(github, projectId);
+  const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+
+  for (const [fieldName, fieldValue] of Object.entries(fields)) {
+    const normalizedFieldName = fieldName
+      .split(/[\s_-]+/)
+      .map(word => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+      .join(" ");
+    let field = projectFields.find(f => f.name.toLowerCase() === normalizedFieldName.toLowerCase());
+
+    if (isUnsupportedBuiltInFieldType(fieldName, normalizedFieldName)) {
+      continue;
+    }
+
+    const expectedDataType = inferFieldDataType(fieldName, fieldValue, datePattern);
+    const isDateField = fieldName.toLowerCase().includes("date");
+    const isTextField = expectedDataType === "TEXT";
+
+    if (checkFieldTypeMismatch(fieldName, field, expectedDataType)) {
+      continue;
+    }
+
+    if (!field) {
+      if (isDateField) {
+        if (typeof fieldValue === "string" && datePattern.test(fieldValue)) {
+          try {
+            field = (
+              await github.graphql(
+                `mutation($projectId: ID!, $name: String!, $dataType: ProjectV2CustomFieldType!) {
+                  createProjectV2Field(input: {
+                    projectId: $projectId,
+                    name: $name,
+                    dataType: $dataType
+                  }) {
+                    projectV2Field {
+                      ... on ProjectV2Field {
+                        id
+                        name
+                        dataType
+                      }
+                    }
+                  }
+                }`,
+                { projectId, name: normalizedFieldName, dataType: "DATE" }
+              )
+            ).createProjectV2Field.projectV2Field;
+          } catch (createError) {
+            core.warning(`Failed to create date field "${fieldName}": ${getErrorMessage(createError)}`);
+            continue;
+          }
+        } else {
+          core.warning(`Field "${fieldName}" looks like a date field but value "${fieldValue}" is not in YYYY-MM-DD format. Skipping field creation.`);
+          continue;
+        }
+      } else if (isTextField) {
+        try {
+          field = (
+            await github.graphql(
+              `mutation($projectId: ID!, $name: String!, $dataType: ProjectV2CustomFieldType!) {
+                createProjectV2Field(input: {
+                  projectId: $projectId,
+                  name: $name,
+                  dataType: $dataType
+                }) {
+                  projectV2Field {
+                    ... on ProjectV2Field {
+                      id
+                      name
+                    }
+                    ... on ProjectV2SingleSelectField {
+                      id
+                      name
+                      options { id name }
+                    }
+                  }
+                }
+              }`,
+              { projectId, name: normalizedFieldName, dataType: "TEXT" }
+            )
+          ).createProjectV2Field.projectV2Field;
+        } catch (createError) {
+          core.warning(`Failed to create field "${fieldName}": ${getErrorMessage(createError)}`);
+          continue;
+        }
+      } else {
+        try {
+          field = (
+            await github.graphql(
+              `mutation($projectId: ID!, $name: String!, $dataType: ProjectV2CustomFieldType!, $options: [ProjectV2SingleSelectFieldOptionInput!]!) {
+                createProjectV2Field(input: {
+                  projectId: $projectId,
+                  name: $name,
+                  dataType: $dataType,
+                  singleSelectOptions: $options
+                }) {
+                  projectV2Field {
+                    ... on ProjectV2SingleSelectField {
+                      id
+                      name
+                      options { id name }
+                    }
+                    ... on ProjectV2Field {
+                      id
+                      name
+                    }
+                  }
+                }
+              }`,
+              { projectId, name: normalizedFieldName, dataType: "SINGLE_SELECT", options: [{ name: String(fieldValue), description: "", color: "GRAY" }] }
+            )
+          ).createProjectV2Field.projectV2Field;
+        } catch (createError) {
+          core.warning(`Failed to create field "${fieldName}": ${getErrorMessage(createError)}`);
+          continue;
+        }
+      }
+    }
+
+    if (!field) {
+      core.warning(`Field "${fieldName}" could not be created or resolved; skipping.`);
+      continue;
+    }
+
+    let valueToSet;
+    if (field.dataType === "DATE") {
+      valueToSet = { date: String(fieldValue) };
+    } else if (field.dataType === "NUMBER") {
+      const numValue = typeof fieldValue === "number" ? fieldValue : parseFloat(String(fieldValue));
+      if (isNaN(numValue)) {
+        core.warning(`Invalid number value "${fieldValue}" for field "${fieldName}"`);
+        continue;
+      }
+      valueToSet = { number: numValue };
+    } else if (field.dataType === "ITERATION") {
+      if (!field.configuration?.iterations) {
+        core.warning(`Iteration field "${fieldName}" has no configured iterations`);
+        continue;
+      }
+      const iteration = field.configuration.iterations.find(iter => iter.title.toLowerCase() === String(fieldValue).toLowerCase());
+      if (!iteration) {
+        const availableIterations = field.configuration.iterations.map(i => i.title).join(", ");
+        core.warning(`Iteration "${fieldValue}" not found in field "${fieldName}". Available iterations: ${availableIterations}`);
+        continue;
+      }
+      valueToSet = { iterationId: iteration.id };
+    } else if (field.options) {
+      const option = field.options.find(o => o.name.toLowerCase() === String(fieldValue).toLowerCase());
+      if (!option) {
+        const availableOptions = field.options.map(o => o.name).join(", ");
+        core.warning(`Option "${fieldValue}" not found in field "${fieldName}". Available options: ${availableOptions}. To add this option, please update the field manually in the GitHub Projects UI.`);
+        continue;
+      }
+      valueToSet = { singleSelectOptionId: option.id };
+    } else {
+      valueToSet = { text: String(fieldValue) };
+    }
+
+    await github.graphql(
+      `mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $value: ProjectV2FieldValue!) {
+        updateProjectV2ItemFieldValue(input: {
+          projectId: $projectId,
+          itemId: $itemId,
+          fieldId: $fieldId,
+          value: $value
+        }) {
+          projectV2Item {
+            id
+          }
+        }
+      }`,
+      { projectId, itemId, fieldId: field.id, value: valueToSet }
+    );
+  }
+}
+
+/**
+ * Fetch all fields for a GitHub Project v2, paginating through all results.
+ * @param {Object} github - GitHub client (Octokit instance)
+ * @param {string} projectId - Project node ID
+ * @returns {Promise<Array>} All field nodes
+ */
+async function fetchAllProjectFields(github, projectId) {
+  const allFields = [];
+  let hasNextPage = true;
+  let endCursor = null;
+
+  while (hasNextPage) {
+    const result = await github.graphql(
+      `query($projectId: ID!, $after: String) {
+        node(id: $projectId) {
+          ... on ProjectV2 {
+            fields(first: 100, after: $after) {
+              nodes {
+                ... on ProjectV2Field {
+                  id
+                  name
+                  dataType
+                }
+                ... on ProjectV2SingleSelectField {
+                  id
+                  name
+                  dataType
+                  options {
+                    id
+                    name
+                    color
+                  }
+                }
+                ... on ProjectV2IterationField {
+                  id
+                  name
+                  dataType
+                  configuration {
+                    iterations {
+                      id
+                      title
+                      startDate
+                      duration
+                    }
+                  }
+                }
+              }
+              pageInfo {
+                hasNextPage
+                endCursor
+              }
+            }
+          }
+        }
+      }`,
+      { projectId, after: endCursor }
+    );
+
+    allFields.push(...result.node.fields.nodes);
+    hasNextPage = result.node.fields.pageInfo.hasNextPage;
+    endCursor = result.node.fields.pageInfo.endCursor;
+  }
+
+  return allFields;
+}
+
+/**
  * Update a GitHub Project v2
  * @param {any} output - Safe output configuration
  * @param {Map<string, any>} temporaryIdMap - Map of temporary IDs to resolved issue numbers
@@ -398,9 +703,26 @@ async function updateProject(output, temporaryIdMap = new Map(), githubClient = 
   // @ts-ignore - global.github is set by setupGlobals() from github-script context
   const github = githubClient || global.github;
   if (!github) {
-    throw new Error("GitHub client is required but not provided. Either pass a github client to updateProject() or ensure global.github is set.");
+    throw new Error(`${ERR_CONFIG}: GitHub client is required but not provided. Either pass a github client to updateProject() or ensure global.github is set.`);
   }
   const { owner, repo } = context.repo;
+
+  // Determine the effective owner/repo for content resolution.
+  // When target_repo is provided, use it instead of the workflow's host repo.
+  // This enables org-level project workflows to resolve issues from other repos.
+  let contentOwner = owner;
+  let targetRepo = repo;
+  if (output.target_repo && typeof output.target_repo === "string") {
+    const targetRepoSlug = output.target_repo.trim();
+    const parsed = parseRepoSlug(targetRepoSlug);
+    if (!parsed) {
+      throw new Error(`${ERR_VALIDATION}: Invalid target_repo format "${targetRepoSlug}". Use "owner/repo" format (e.g., "github/docs").`);
+    }
+    contentOwner = parsed.owner;
+    targetRepo = parsed.repo;
+    core.info(`Using target_repo ${targetRepoSlug} for content resolution`);
+  }
+
   const projectInfo = parseProjectUrl(output.project);
   const projectNumberFromUrl = projectInfo.projectNumber;
 
@@ -438,7 +760,7 @@ async function updateProject(output, temporaryIdMap = new Map(), githubClient = 
     } catch (err) {
       // prettier-ignore
       const error = /** @type {Error & { errors?: Array<{ type?: string, message: string, path?: unknown, locations?: unknown }>, request?: unknown, data?: unknown }} */ (err);
-      logGraphQLError(error, "Fetching repository information");
+      logGraphQLError(error, "Fetching repository information", PROJECT_GRAPHQL_HINTS);
       throw error;
     }
 
@@ -478,7 +800,7 @@ async function updateProject(output, temporaryIdMap = new Map(), githubClient = 
     try {
       const projectNumberInt = parseInt(projectNumberFromUrl, 10);
       if (!Number.isFinite(projectNumberInt)) {
-        throw new Error(`Invalid project number parsed from URL: ${projectNumberFromUrl}`);
+        throw new Error(`${ERR_PARSE}: Invalid project number parsed from URL: ${projectNumberFromUrl}`);
       }
       const project = await resolveProjectV2(projectInfo, projectNumberInt, github);
       projectId = project.id;
@@ -487,24 +809,24 @@ async function updateProject(output, temporaryIdMap = new Map(), githubClient = 
     } catch (err) {
       // prettier-ignore
       const error = /** @type {Error & { errors?: Array<{ type?: string, message: string, path?: unknown, locations?: unknown }>, request?: unknown, data?: unknown }} */ (err);
-      logGraphQLError(error, "Resolving project from URL");
+      logGraphQLError(error, "Resolving project from URL", PROJECT_GRAPHQL_HINTS);
       throw error;
     }
 
     if (wantsCreateView) {
       const view = output?.view;
       if (!view || typeof view !== "object") {
-        throw new Error('Invalid view. When operation is "create_view", you must provide view: { name, layout, ... }.');
+        throw new Error(`${ERR_VALIDATION}: Invalid view. When operation is "create_view", you must provide view: { name, layout, ... }.`);
       }
 
       const name = typeof view.name === "string" ? view.name.trim() : "";
       if (!name) {
-        throw new Error('Invalid view.name. When operation is "create_view", view.name is required and must be a non-empty string.');
+        throw new Error(`${ERR_VALIDATION}: Invalid view.name. When operation is "create_view", view.name is required and must be a non-empty string.`);
       }
 
       const layout = typeof view.layout === "string" ? view.layout.trim() : "";
       if (!layout || !["table", "board", "roadmap"].includes(layout)) {
-        throw new Error("Invalid view.layout. Must be one of: table, board, roadmap.");
+        throw new Error(`${ERR_VALIDATION}: Invalid view.layout. Must be one of: table, board, roadmap.`);
       }
 
       const filter = typeof view.filter === "string" ? view.filter : undefined;
@@ -513,7 +835,7 @@ async function updateProject(output, temporaryIdMap = new Map(), githubClient = 
       if (visibleFields) {
         const invalid = visibleFields.filter(v => typeof v !== "number" || !Number.isFinite(v));
         if (invalid.length > 0) {
-          throw new Error(`Invalid view.visible_fields. Must be an array of numbers (field IDs). Invalid values: ${invalid.map(v => JSON.stringify(v)).join(", ")}`);
+          throw new Error(`${ERR_VALIDATION}: Invalid view.visible_fields. Must be an array of numbers (field IDs). Invalid values: ${invalid.map(v => JSON.stringify(v)).join(", ")}`);
         }
       }
 
@@ -527,7 +849,7 @@ async function updateProject(output, temporaryIdMap = new Map(), githubClient = 
       }
 
       if (typeof github.request !== "function") {
-        throw new Error("GitHub client does not support github.request(); cannot call Projects Views REST API.");
+        throw new Error(`${ERR_API}: GitHub client does not support github.request(); cannot call Projects Views REST API.`);
       }
 
       const route = projectInfo.scope === "orgs" ? "POST /orgs/{org}/projectsV2/{project_number}/views" : "POST /users/{user_id}/projectsV2/{project_number}/views";
@@ -564,7 +886,7 @@ async function updateProject(output, temporaryIdMap = new Map(), githubClient = 
     if (wantsCreateFields) {
       const fieldsConfig = output?.field_definitions;
       if (!fieldsConfig || !Array.isArray(fieldsConfig)) {
-        throw new Error('Invalid field_definitions. When operation is "create_fields", you must provide field_definitions as an array.');
+        throw new Error(`${ERR_VALIDATION}: Invalid field_definitions. When operation is "create_fields", you must provide field_definitions as an array.`);
       }
 
       core.info(`[3/4] Creating ${fieldsConfig.length} project field(s)...`);
@@ -689,24 +1011,23 @@ async function updateProject(output, temporaryIdMap = new Map(), githubClient = 
         core.warning('content_number/issue/pull_request is ignored when content_type is "draft_issue".');
       }
 
-      // Extract and normalize temporary_id and draft_issue_id using shared helpers
+      // Extract, validate, and normalize temporary_id and draft_issue_id using shared helpers.
+      // normalizeTemporaryId strips any leading '#' so the bare key form is used consistently.
       const rawTemporaryId = typeof output.temporary_id === "string" ? output.temporary_id.trim() : "";
-      const temporaryId = rawTemporaryId.startsWith("#") ? rawTemporaryId.slice(1) : rawTemporaryId;
-
       const rawDraftIssueId = typeof output.draft_issue_id === "string" ? output.draft_issue_id.trim() : "";
-      const draftIssueId = rawDraftIssueId.startsWith("#") ? rawDraftIssueId.slice(1) : rawDraftIssueId;
 
-      // Validate temporary_id format if it uses the auto-generated prefix
-      // Allow user-friendly IDs like "draft-1" but enforce format for auto-generated IDs
-      if (temporaryId && temporaryId.startsWith("aw_") && !isTemporaryId(temporaryId)) {
-        throw new Error(`Invalid temporary_id format: "${temporaryId}". Expected format: aw_ followed by 12 hex characters (e.g., "aw_abc123def456").`);
+      // Validate IDs used for draft chaining.
+      // Draft issue chaining must use strict temporary IDs to match the unified handler manager.
+      if (rawTemporaryId && !isTemporaryId(rawTemporaryId)) {
+        throw new Error(`${ERR_VALIDATION}: Invalid temporary_id format: "${rawTemporaryId}". Expected format: aw_ followed by 3 to 12 alphanumeric or underscore characters (e.g., "aw_abc", "aw_pr_fix").`);
       }
 
-      // Validate draft_issue_id format if it uses the auto-generated prefix
-      // Allow user-friendly IDs like "draft-1" but enforce format for auto-generated IDs
-      if (draftIssueId && draftIssueId.startsWith("aw_") && !isTemporaryId(draftIssueId)) {
-        throw new Error(`Invalid draft_issue_id format: "${draftIssueId}". Expected format: aw_ followed by 12 hex characters (e.g., "aw_abc123def456").`);
+      if (rawDraftIssueId && !isTemporaryId(rawDraftIssueId)) {
+        throw new Error(`${ERR_VALIDATION}: Invalid draft_issue_id format: "${rawDraftIssueId}". Expected format: aw_ followed by 3 to 12 alphanumeric or underscore characters (e.g., "aw_abc", "aw_pr_fix").`);
       }
+
+      const temporaryId = rawTemporaryId ? normalizeTemporaryId(rawTemporaryId) : "";
+      const draftIssueId = rawDraftIssueId ? normalizeTemporaryId(rawDraftIssueId) : "";
 
       const draftTitle = typeof output.draft_title === "string" ? output.draft_title.trim() : "";
       const draftBody = typeof output.draft_body === "string" ? output.draft_body : undefined;
@@ -735,17 +1056,17 @@ async function updateProject(output, temporaryIdMap = new Map(), githubClient = 
               itemId = existingDraftItem.id;
               core.info(`✓ Found draft issue "${draftTitle}" by title fallback`);
             } else {
-              throw new Error(`draft_issue_id "${draftIssueId}" not found in temporary ID map and no draft with title "${draftTitle}" found`);
+              throw new Error(`${ERR_NOT_FOUND}: draft_issue_id "${draftIssueId}" not found in temporary ID map and no draft with title "${draftTitle}" found`);
             }
           } else {
-            throw new Error(`draft_issue_id "${draftIssueId}" not found in temporary ID map and no draft_title provided for fallback lookup`);
+            throw new Error(`${ERR_NOT_FOUND}: draft_issue_id "${draftIssueId}" not found in temporary ID map and no draft_title provided for fallback lookup`);
           }
         }
       }
       // Mode 2: Create new draft or find by title
       else {
         if (!draftTitle) {
-          throw new Error('Invalid draft_title. When content_type is "draft_issue" and draft_issue_id is not provided, draft_title is required and must be a non-empty string.');
+          throw new Error(`${ERR_CONFIG}: Invalid draft_title. When content_type is "draft_issue" and draft_issue_id is not provided, draft_title is required and must be a non-empty string.`);
         }
 
         // Check for existing draft issue with the same title
@@ -781,131 +1102,8 @@ async function updateProject(output, temporaryIdMap = new Map(), githubClient = 
         }
       }
 
-      const fieldsToUpdate = output.fields ? { ...output.fields } : {};
-      if (Object.keys(fieldsToUpdate).length > 0) {
-        const projectFields = (
-          await github.graphql(
-            "query($projectId: ID!) {\n            node(id: $projectId) {\n              ... on ProjectV2 {\n                fields(first: 20) {\n                  nodes {\n                    ... on ProjectV2Field {\n                      id\n                      name\n                      dataType\n                    }\n                    ... on ProjectV2SingleSelectField {\n                      id\n                      name\n                      dataType\n                      options {\n                        id\n                        name\n                        color\n                      }\n                    }\n                    ... on ProjectV2IterationField {\n                      id\n                      name\n                      dataType\n                      configuration {\n                        iterations {\n                          id\n                          title\n                          startDate\n                          duration\n                        }\n                      }\n                    }\n                  }\n                }\n              }\n            }\n          }",
-            { projectId }
-          )
-        ).node.fields.nodes;
-        for (const [fieldName, fieldValue] of Object.entries(fieldsToUpdate)) {
-          const normalizedFieldName = fieldName
-            .split(/[\s_-]+/)
-            .map(word => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
-            .join(" ");
-          let valueToSet,
-            field = projectFields.find(f => f.name.toLowerCase() === normalizedFieldName.toLowerCase());
-
-          // Check if field name conflicts with unsupported built-in types
-          if (isUnsupportedBuiltInFieldType(fieldName, normalizedFieldName)) {
-            continue;
-          }
-
-          // Detect expected field type based on field name and value heuristics
-          const datePattern = /^\d{4}-\d{2}-\d{2}$/;
-          const isDateField = fieldName.toLowerCase().includes("_date") || fieldName.toLowerCase().includes("date");
-          const isTextField = "classification" === fieldName.toLowerCase() || ("string" == typeof fieldValue && fieldValue.includes("|"));
-          let expectedDataType;
-          if (isDateField && typeof fieldValue === "string" && datePattern.test(fieldValue)) {
-            expectedDataType = "DATE";
-          } else if (isTextField) {
-            expectedDataType = "TEXT";
-          } else {
-            expectedDataType = "SINGLE_SELECT";
-          }
-
-          // Check for type mismatch if field already exists
-          if (checkFieldTypeMismatch(fieldName, field, expectedDataType)) {
-            continue; // Skip fields with unsupported built-in types
-          }
-
-          if (!field)
-            if (fieldName.toLowerCase().includes("_date") || fieldName.toLowerCase().includes("date")) {
-              // Check if field name suggests it's a date field (e.g., start_date, end_date, due_date)
-              // Date field values must match ISO 8601 format (YYYY-MM-DD)
-              if (typeof fieldValue === "string" && datePattern.test(fieldValue)) {
-                try {
-                  field = (
-                    await github.graphql(
-                      "mutation($projectId: ID!, $name: String!, $dataType: ProjectV2CustomFieldType!) {\n                    createProjectV2Field(input: {\n                      projectId: $projectId,\n                      name: $name,\n                      dataType: $dataType\n                    }) {\n                      projectV2Field {\n                        ... on ProjectV2Field {\n                          id\n                          name\n                          dataType\n                        }\n                      }\n                    }\n                  }",
-                      { projectId, name: normalizedFieldName, dataType: "DATE" }
-                    )
-                  ).createProjectV2Field.projectV2Field;
-                } catch (createError) {
-                  core.warning(`Failed to create date field "${fieldName}": ${getErrorMessage(createError)}`);
-                  continue;
-                }
-              } else {
-                core.warning(`Field "${fieldName}" looks like a date field but value "${fieldValue}" is not in YYYY-MM-DD format. Skipping field creation.`);
-                continue;
-              }
-            } else if ("classification" === fieldName.toLowerCase() || ("string" == typeof fieldValue && fieldValue.includes("|")))
-              try {
-                field = (
-                  await github.graphql(
-                    "mutation($projectId: ID!, $name: String!, $dataType: ProjectV2CustomFieldType!) {\n                    createProjectV2Field(input: {\n                      projectId: $projectId,\n                      name: $name,\n                      dataType: $dataType\n                    }) {\n                      projectV2Field {\n                        ... on ProjectV2Field {\n                          id\n                          name\n                        }\n                        ... on ProjectV2SingleSelectField {\n                          id\n                          name\n                          options { id name }\n                        }\n                      }\n                    }\n                  }",
-                    { projectId, name: normalizedFieldName, dataType: "TEXT" }
-                  )
-                ).createProjectV2Field.projectV2Field;
-              } catch (createError) {
-                core.warning(`Failed to create field "${fieldName}": ${getErrorMessage(createError)}`);
-                continue;
-              }
-            else
-              try {
-                field = (
-                  await github.graphql(
-                    "mutation($projectId: ID!, $name: String!, $dataType: ProjectV2CustomFieldType!, $options: [ProjectV2SingleSelectFieldOptionInput!]!) {\n                    createProjectV2Field(input: {\n                      projectId: $projectId,\n                      name: $name,\n                      dataType: $dataType,\n                      singleSelectOptions: $options\n                    }) {\n                      projectV2Field {\n                        ... on ProjectV2SingleSelectField {\n                          id\n                          name\n                          options { id name }\n                        }\n                        ... on ProjectV2Field {\n                          id\n                          name\n                        }\n                      }\n                    }\n                  }",
-                    { projectId, name: normalizedFieldName, dataType: "SINGLE_SELECT", options: [{ name: String(fieldValue), description: "", color: "GRAY" }] }
-                  )
-                ).createProjectV2Field.projectV2Field;
-              } catch (createError) {
-                core.warning(`Failed to create field "${fieldName}": ${getErrorMessage(createError)}`);
-                continue;
-              }
-          if (field.dataType === "DATE") valueToSet = { date: String(fieldValue) };
-          else if (field.dataType === "NUMBER") {
-            // NUMBER fields use ProjectV2FieldValue input type with number property
-            // The number value must be a valid float or integer
-            // Convert string values to numbers if needed
-            const numValue = typeof fieldValue === "number" ? fieldValue : parseFloat(String(fieldValue));
-            if (isNaN(numValue)) {
-              core.warning(`Invalid number value "${fieldValue}" for field "${fieldName}"`);
-              continue;
-            }
-            valueToSet = { number: numValue };
-          } else if (field.dataType === "ITERATION") {
-            // ITERATION fields use ProjectV2FieldValue input type with iterationId property
-            // The value should match an iteration title or ID
-            if (!field.configuration || !field.configuration.iterations) {
-              core.warning(`Iteration field "${fieldName}" has no configured iterations`);
-              continue;
-            }
-            // Try to find iteration by title (case-insensitive match)
-            const iteration = field.configuration.iterations.find(iter => iter.title.toLowerCase() === String(fieldValue).toLowerCase());
-            if (!iteration) {
-              const availableIterations = field.configuration.iterations.map(i => i.title).join(", ");
-              core.warning(`Iteration "${fieldValue}" not found in field "${fieldName}". Available iterations: ${availableIterations}`);
-              continue;
-            }
-            valueToSet = { iterationId: iteration.id };
-          } else if (field.options) {
-            let option = field.options.find(o => o.name === fieldValue);
-            if (!option) {
-              // GitHub's GraphQL API does not support adding new options to existing single-select fields
-              // The updateProjectV2Field mutation does not exist - users must add options manually via UI
-              const availableOptions = field.options.map(o => o.name).join(", ");
-              core.warning(`Option "${fieldValue}" not found in field "${fieldName}". Available options: ${availableOptions}. To add this option, please update the field manually in the GitHub Projects UI.`);
-              continue;
-            }
-            valueToSet = { singleSelectOptionId: option.id };
-          } else valueToSet = { text: String(fieldValue) };
-          await github.graphql(
-            "mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $value: ProjectV2FieldValue!) {\n              updateProjectV2ItemFieldValue(input: {\n                projectId: $projectId,\n                itemId: $itemId,\n                fieldId: $fieldId,\n                value: $value\n              }) {\n                projectV2Item {\n                  id\n                }\n              }\n            }",
-            { projectId, itemId, fieldId: field.id, value: valueToSet }
-          );
-        }
+      if (output.fields && Object.keys(output.fields).length > 0) {
+        await applyFieldUpdates(github, projectId, itemId, output.fields);
       }
 
       core.setOutput("item-id", itemId);
@@ -919,25 +1117,24 @@ async function updateProject(output, temporaryIdMap = new Map(), githubClient = 
         draftItemId: itemId,
       };
     }
+
     let contentNumber = null;
     if (hasContentNumber || hasIssue || hasPullRequest) {
       const rawContentNumber = hasContentNumber ? output.content_number : hasIssue ? output.issue : output.pull_request;
-      const sanitizedContentNumber = null == rawContentNumber ? "" : "number" == typeof rawContentNumber ? rawContentNumber.toString() : String(rawContentNumber).trim();
+      const sanitizedContentNumber = rawContentNumber == null ? "" : typeof rawContentNumber === "number" ? rawContentNumber.toString() : String(rawContentNumber).trim();
 
       if (sanitizedContentNumber) {
-        // Try to resolve as temporary ID first
         const resolved = resolveIssueNumber(sanitizedContentNumber, temporaryIdMap);
 
         if (resolved.wasTemporaryId) {
           if (resolved.errorMessage || !resolved.resolved) {
-            throw new Error(`Failed to resolve temporary ID in content_number: ${resolved.errorMessage || "Unknown error"}`);
+            throw new Error(`${ERR_API}: Failed to resolve temporary ID in content_number: ${resolved.errorMessage || "Unknown error"}`);
           }
           core.info(`✓ Resolved temporary ID ${sanitizedContentNumber} to issue #${resolved.resolved.number}`);
           contentNumber = resolved.resolved.number;
         } else {
-          // Not a temporary ID - validate as numeric
           if (!/^\d+$/.test(sanitizedContentNumber)) {
-            throw new Error(`Invalid content number "${rawContentNumber}". Provide a positive integer or a valid temporary ID (format: aw_XXXXXXXXXXXX).`);
+            throw new Error(`${ERR_VALIDATION}: Invalid content number "${rawContentNumber}". Provide a positive integer or a valid temporary ID (format: aw_ followed by 3-12 alphanumeric characters).`);
           }
           contentNumber = Number.parseInt(sanitizedContentNumber, 10);
         }
@@ -945,170 +1142,57 @@ async function updateProject(output, temporaryIdMap = new Map(), githubClient = 
         core.warning("Content number field provided but empty; skipping project item update.");
       }
     }
-    if (null !== contentNumber) {
-      const contentType = "pull_request" === output.content_type ? "PullRequest" : "issue" === output.content_type || output.issue ? "Issue" : "PullRequest",
-        contentQuery =
-          "Issue" === contentType
-            ? "query($owner: String!, $repo: String!, $number: Int!) {\n            repository(owner: $owner, name: $repo) {\n              issue(number: $number) {\n                id\n              }\n            }\n          }"
-            : "query($owner: String!, $repo: String!, $number: Int!) {\n            repository(owner: $owner, name: $repo) {\n              pullRequest(number: $number) {\n                id\n              }\n            }\n          }",
-        contentResult = await github.graphql(contentQuery, { owner, repo, number: contentNumber }),
-        contentData = "Issue" === contentType ? contentResult.repository.issue : contentResult.repository.pullRequest,
-        contentId = contentData.id,
-        existingItem = await (async function (projectId, contentId) {
-          let hasNextPage = !0,
-            endCursor = null;
-          for (; hasNextPage; ) {
-            const result = await github.graphql(
-                "query($projectId: ID!, $after: String) {\n              node(id: $projectId) {\n                ... on ProjectV2 {\n                  items(first: 100, after: $after) {\n                    nodes {\n                      id\n                      content {\n                        ... on Issue {\n                          id\n                        }\n                        ... on PullRequest {\n                          id\n                        }\n                      }\n                    }\n                    pageInfo {\n                      hasNextPage\n                      endCursor\n                    }\n                  }\n                }\n              }\n            }",
-                { projectId, after: endCursor }
-              ),
-              found = result.node.items.nodes.find(item => item.content && item.content.id === contentId);
-            if (found) return found;
-            ((hasNextPage = result.node.items.pageInfo.hasNextPage), (endCursor = result.node.items.pageInfo.endCursor));
-          }
-          return null;
-        })(projectId, contentId);
+
+    if (contentNumber !== null) {
+      const contentType = output.content_type === "pull_request" ? "PullRequest" : output.content_type === "issue" || output.issue ? "Issue" : "PullRequest";
+      const contentQuery =
+        contentType === "Issue"
+          ? `query($owner: String!, $repo: String!, $number: Int!) {
+              repository(owner: $owner, name: $repo) {
+                issue(number: $number) {
+                  id
+                }
+              }
+            }`
+          : `query($owner: String!, $repo: String!, $number: Int!) {
+              repository(owner: $owner, name: $repo) {
+                pullRequest(number: $number) {
+                  id
+                }
+              }
+            }`;
+      const contentResult = await github.graphql(contentQuery, { owner: contentOwner, repo: targetRepo, number: contentNumber });
+      const contentData = contentType === "Issue" ? contentResult.repository.issue : contentResult.repository.pullRequest;
+      if (!contentData) {
+        throw new Error(`${ERR_VALIDATION}: ${contentType} #${contentNumber} not found in ${contentOwner}/${targetRepo}.`);
+      }
+      const contentId = contentData.id;
+      const existingItem = await findExistingItemByContentId(github, projectId, contentId);
+
       let itemId;
-      if (existingItem) ((itemId = existingItem.id), core.info("✓ Item already on board"));
-      else {
+      if (existingItem) {
+        itemId = existingItem.id;
+        core.info("✓ Item already on board");
+      } else {
         itemId = (
           await github.graphql(
-            "mutation($projectId: ID!, $contentId: ID!) {\n            addProjectV2ItemById(input: {\n              projectId: $projectId,\n              contentId: $contentId\n            }) {\n              item {\n                id\n              }\n            }\n          }",
+            `mutation($projectId: ID!, $contentId: ID!) {
+              addProjectV2ItemById(input: {
+                projectId: $projectId,
+                contentId: $contentId
+              }) {
+                item {
+                  id
+                }
+              }
+            }`,
             { projectId, contentId }
           )
         ).addProjectV2ItemById.item.id;
       }
-      const fieldsToUpdate = output.fields ? { ...output.fields } : {};
-      if (Object.keys(fieldsToUpdate).length > 0) {
-        const projectFields = (
-          await github.graphql(
-            "query($projectId: ID!) {\n            node(id: $projectId) {\n              ... on ProjectV2 {\n                fields(first: 20) {\n                  nodes {\n                    ... on ProjectV2Field {\n                      id\n                      name\n                      dataType\n                    }\n                    ... on ProjectV2SingleSelectField {\n                      id\n                      name\n                      dataType\n                      options {\n                        id\n                        name\n                        color\n                      }\n                    }\n                    ... on ProjectV2IterationField {\n                      id\n                      name\n                      dataType\n                      configuration {\n                        iterations {\n                          id\n                          title\n                          startDate\n                          duration\n                        }\n                      }\n                    }\n                  }\n                }\n              }\n            }\n          }",
-            { projectId }
-          )
-        ).node.fields.nodes;
-        for (const [fieldName, fieldValue] of Object.entries(fieldsToUpdate)) {
-          const normalizedFieldName = fieldName
-            .split(/[\s_-]+/)
-            .map(word => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
-            .join(" ");
-          let valueToSet,
-            field = projectFields.find(f => f.name.toLowerCase() === normalizedFieldName.toLowerCase());
 
-          // Check if field name conflicts with unsupported built-in types
-          if (isUnsupportedBuiltInFieldType(fieldName, normalizedFieldName)) {
-            continue;
-          }
-
-          // Detect expected field type based on field name and value heuristics
-          const datePattern = /^\d{4}-\d{2}-\d{2}$/;
-          const isDateField = fieldName.toLowerCase().includes("_date") || fieldName.toLowerCase().includes("date");
-          const isTextField = "classification" === fieldName.toLowerCase() || ("string" == typeof fieldValue && fieldValue.includes("|"));
-          let expectedDataType;
-          if (isDateField && typeof fieldValue === "string" && datePattern.test(fieldValue)) {
-            expectedDataType = "DATE";
-          } else if (isTextField) {
-            expectedDataType = "TEXT";
-          } else {
-            expectedDataType = "SINGLE_SELECT";
-          }
-
-          // Check for type mismatch if field already exists
-          if (checkFieldTypeMismatch(fieldName, field, expectedDataType)) {
-            continue; // Skip fields with unsupported built-in types
-          }
-
-          if (!field)
-            if (fieldName.toLowerCase().includes("_date") || fieldName.toLowerCase().includes("date")) {
-              // Check if field name suggests it's a date field (e.g., start_date, end_date, due_date)
-              // Date field values must match ISO 8601 format (YYYY-MM-DD)
-              if (typeof fieldValue === "string" && datePattern.test(fieldValue)) {
-                try {
-                  field = (
-                    await github.graphql(
-                      "mutation($projectId: ID!, $name: String!, $dataType: ProjectV2CustomFieldType!) {\n                    createProjectV2Field(input: {\n                      projectId: $projectId,\n                      name: $name,\n                      dataType: $dataType\n                    }) {\n                      projectV2Field {\n                        ... on ProjectV2Field {\n                          id\n                          name\n                          dataType\n                        }\n                      }\n                    }\n                  }",
-                      { projectId, name: normalizedFieldName, dataType: "DATE" }
-                    )
-                  ).createProjectV2Field.projectV2Field;
-                } catch (createError) {
-                  core.warning(`Failed to create date field "${fieldName}": ${getErrorMessage(createError)}`);
-                  continue;
-                }
-              } else {
-                core.warning(`Field "${fieldName}" looks like a date field but value "${fieldValue}" is not in YYYY-MM-DD format. Skipping field creation.`);
-                continue;
-              }
-            } else if ("classification" === fieldName.toLowerCase() || ("string" == typeof fieldValue && fieldValue.includes("|")))
-              try {
-                field = (
-                  await github.graphql(
-                    "mutation($projectId: ID!, $name: String!, $dataType: ProjectV2CustomFieldType!) {\n                    createProjectV2Field(input: {\n                      projectId: $projectId,\n                      name: $name,\n                      dataType: $dataType\n                    }) {\n                      projectV2Field {\n                        ... on ProjectV2Field {\n                          id\n                          name\n                        }\n                        ... on ProjectV2SingleSelectField {\n                          id\n                          name\n                          options { id name }\n                        }\n                      }\n                    }\n                  }",
-                    { projectId, name: normalizedFieldName, dataType: "TEXT" }
-                  )
-                ).createProjectV2Field.projectV2Field;
-              } catch (createError) {
-                core.warning(`Failed to create field "${fieldName}": ${getErrorMessage(createError)}`);
-                continue;
-              }
-            else
-              try {
-                field = (
-                  await github.graphql(
-                    "mutation($projectId: ID!, $name: String!, $dataType: ProjectV2CustomFieldType!, $options: [ProjectV2SingleSelectFieldOptionInput!]!) {\n                    createProjectV2Field(input: {\n                      projectId: $projectId,\n                      name: $name,\n                      dataType: $dataType,\n                      singleSelectOptions: $options\n                    }) {\n                      projectV2Field {\n                        ... on ProjectV2SingleSelectField {\n                          id\n                          name\n                          options { id name }\n                        }\n                        ... on ProjectV2Field {\n                          id\n                          name\n                        }\n                      }\n                    }\n                  }",
-                    { projectId, name: normalizedFieldName, dataType: "SINGLE_SELECT", options: [{ name: String(fieldValue), description: "", color: "GRAY" }] }
-                  )
-                ).createProjectV2Field.projectV2Field;
-              } catch (createError) {
-                core.warning(`Failed to create field "${fieldName}": ${getErrorMessage(createError)}`);
-                continue;
-              }
-          // Check dataType first to properly handle DATE fields before checking for options
-          // This prevents date fields from being misidentified as single-select fields
-          if (field.dataType === "DATE") {
-            // Date fields use ProjectV2FieldValue input type with date property
-            // The date value must be in ISO 8601 format (YYYY-MM-DD) with no time component
-            // Unlike other field types that may require IDs, date fields accept the date string directly
-            valueToSet = { date: String(fieldValue) };
-          } else if (field.dataType === "NUMBER") {
-            // NUMBER fields use ProjectV2FieldValue input type with number property
-            // The number value must be a valid float or integer
-            // Convert string values to numbers if needed
-            const numValue = typeof fieldValue === "number" ? fieldValue : parseFloat(String(fieldValue));
-            if (isNaN(numValue)) {
-              core.warning(`Invalid number value "${fieldValue}" for field "${fieldName}"`);
-              continue;
-            }
-            valueToSet = { number: numValue };
-          } else if (field.dataType === "ITERATION") {
-            // ITERATION fields use ProjectV2FieldValue input type with iterationId property
-            // The value should match an iteration title or ID
-            if (!field.configuration || !field.configuration.iterations) {
-              core.warning(`Iteration field "${fieldName}" has no configured iterations`);
-              continue;
-            }
-            // Try to find iteration by title (case-insensitive match)
-            const iteration = field.configuration.iterations.find(iter => iter.title.toLowerCase() === String(fieldValue).toLowerCase());
-            if (!iteration) {
-              const availableIterations = field.configuration.iterations.map(i => i.title).join(", ");
-              core.warning(`Iteration "${fieldValue}" not found in field "${fieldName}". Available iterations: ${availableIterations}`);
-              continue;
-            }
-            valueToSet = { iterationId: iteration.id };
-          } else if (field.options) {
-            let option = field.options.find(o => o.name === fieldValue);
-            if (!option) {
-              // GitHub's GraphQL API does not support adding new options to existing single-select fields
-              // The updateProjectV2Field mutation does not exist - users must add options manually via UI
-              const availableOptions = field.options.map(o => o.name).join(", ");
-              core.warning(`Option "${fieldValue}" not found in field "${fieldName}". Available options: ${availableOptions}. To add this option, please update the field manually in the GitHub Projects UI.`);
-              continue;
-            }
-            valueToSet = { singleSelectOptionId: option.id };
-          } else valueToSet = { text: String(fieldValue) };
-          await github.graphql(
-            "mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $value: ProjectV2FieldValue!) {\n              updateProjectV2ItemFieldValue(input: {\n                projectId: $projectId,\n                itemId: $itemId,\n                fieldId: $fieldId,\n                value: $value\n              }) {\n                projectV2Item {\n                  id\n                }\n              }\n            }",
-            { projectId, itemId, fieldId: field.id, value: valueToSet }
-          );
-        }
+      if (output.fields && Object.keys(output.fields).length > 0) {
+        await applyFieldUpdates(github, projectId, itemId, output.fields);
       }
 
       core.setOutput("item-id", itemId);
@@ -1143,7 +1227,7 @@ async function main(config = {}, githubClient = null) {
   const github = githubClient || global.github;
 
   if (!github) {
-    throw new Error("GitHub client is required but not provided. Either pass a github client to main() or ensure global.github is set by github-script action.");
+    throw new Error(`${ERR_CONFIG}: GitHub client is required but not provided. Either pass a github client to main() or ensure global.github is set by github-script action.`);
   }
 
   // Extract configuration
@@ -1155,6 +1239,12 @@ async function main(config = {}, githubClient = null) {
   const maxCount = Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : DEFAULT_MAX_COUNT;
   const configuredViews = Array.isArray(config.views) ? config.views : [];
   const configuredFieldDefinitions = Array.isArray(config.field_definitions) ? config.field_definitions : [];
+
+  // Resolve target-repo and allowed-repos for cross-repo content resolution validation
+  const { defaultTargetRepo, allowedRepos } = resolveTargetRepoConfig(config);
+
+  // Check if we're in staged mode
+  const isStaged = isStagedMode(config);
 
   if (configuredViews.length > 0) {
     core.info(`Found ${configuredViews.length} configured view(s) in frontmatter`);
@@ -1173,12 +1263,32 @@ async function main(config = {}, githubClient = null) {
   /**
    * Message handler function that processes a single update_project message
    * @param {Object} message - The update_project message to process
-   * @param {Map<string, {repo?: string, number?: number, projectUrl?: string, draftItemId?: string}>} temporaryIdMap - Unified map of temporary IDs
    * @param {Object} resolvedTemporaryIds - Plain object version of temporaryIdMap for backward compatibility
+   * @param {Map<string, {repo?: string, number?: number, projectUrl?: string, draftItemId?: string}>|null} temporaryIdMap - Unified map of temporary IDs
    * @returns {Promise<Object>} Result with success/error status, and optionally temporaryId/draftItemId for draft issue creation
    */
-  return async function handleUpdateProject(message, temporaryIdMap, resolvedTemporaryIds = {}) {
+  return async function handleUpdateProject(message, resolvedTemporaryIds = {}, temporaryIdMap = null) {
     message = normalizeUpdateProjectOutput(message);
+
+    const tempIdMap = temporaryIdMap instanceof Map ? temporaryIdMap : loadTemporaryIdMapFromResolved(resolvedTemporaryIds);
+
+    // Validate target_repo if provided: must be in the allowed repos list.
+    // Note: defaultTargetRepo already falls back to context.repo (the current workflow repository)
+    // when no target-repo is configured in the frontmatter — so the host repo is always implicitly allowed.
+    if (message.target_repo && typeof message.target_repo === "string") {
+      const targetRepoSlug = message.target_repo.trim();
+      // defaultTargetRepo (target-repo config or current workflow repo) is always permitted;
+      // additional repos must be listed in allowed-repos.
+      const isDefaultRepo = targetRepoSlug === defaultTargetRepo;
+      if (!isDefaultRepo && !isRepoAllowed(targetRepoSlug, allowedRepos)) {
+        const errorMsg = `Repository "${targetRepoSlug}" is not allowed for cross-repo content resolution. Configure safe-outputs.update-project.target-repo to set it as the default repository, or add it to safe-outputs.update-project.allowed-repos in the workflow frontmatter to permit this repository.`;
+        core.error(errorMsg);
+        return {
+          success: false,
+          error: errorMsg,
+        };
+      }
+    }
 
     // Check max limit
     if (processedCount >= maxCount) {
@@ -1220,25 +1330,41 @@ async function main(config = {}, githubClient = null) {
 
       // Resolve temporary project ID if present
       if (effectiveProjectUrl && typeof effectiveProjectUrl === "string") {
-        // Strip # prefix if present
         const projectStr = effectiveProjectUrl.trim();
-        const projectWithoutHash = projectStr.startsWith("#") ? projectStr.substring(1) : projectStr;
 
-        // Check if it's a temporary ID (aw_XXXXXXXXXXXX)
-        if (/^aw_[0-9a-f]{12}$/i.test(projectWithoutHash)) {
-          // Look up in the unified temporaryIdMap
-          const resolved = temporaryIdMap.get(projectWithoutHash.toLowerCase());
-          if (resolved && resolved.projectUrl) {
+        // Check if it's a temporary ID using the canonical pattern (aw_XXX to aw_XXXXXXXX)
+        if (isTemporaryId(projectStr)) {
+          // Look up in the unified temporaryIdMap using normalized (lowercase) ID
+          const normalizedId = normalizeTemporaryId(projectStr);
+          const resolved = tempIdMap.get(normalizedId);
+          if (resolved && typeof resolved === "object" && "projectUrl" in resolved && resolved.projectUrl) {
             core.info(`Resolved temporary project ID ${projectStr} to ${resolved.projectUrl}`);
             effectiveProjectUrl = resolved.projectUrl;
           } else {
-            throw new Error(`Temporary project ID '${projectStr}' not found. Ensure create_project was called before update_project.`);
+            throw new Error(`${ERR_NOT_FOUND}: Temporary project ID '${projectStr}' not found. Ensure create_project was called before update_project.`);
           }
         }
       }
 
       // Create effective message with resolved project URL
       const resolvedMessage = { ...message, project: effectiveProjectUrl };
+
+      const hasContentNumber = resolvedMessage.content_number !== undefined && resolvedMessage.content_number !== null && String(resolvedMessage.content_number).trim() !== "";
+      const hasIssue = resolvedMessage.issue !== undefined && resolvedMessage.issue !== null && String(resolvedMessage.issue).trim() !== "";
+      const hasPullRequest = resolvedMessage.pull_request !== undefined && resolvedMessage.pull_request !== null && String(resolvedMessage.pull_request).trim() !== "";
+      if (resolvedMessage.content_type !== "draft_issue" && (hasContentNumber || hasIssue || hasPullRequest)) {
+        const rawContentNumber = hasContentNumber ? resolvedMessage.content_number : hasIssue ? resolvedMessage.issue : resolvedMessage.pull_request;
+        const sanitizedContentNumber = typeof rawContentNumber === "number" ? rawContentNumber.toString() : String(rawContentNumber).trim();
+        const resolved = resolveIssueNumber(sanitizedContentNumber, tempIdMap);
+        if (resolved.wasTemporaryId && !resolved.resolved) {
+          core.info(`Deferring update_project: unresolved temporary ID (${sanitizedContentNumber})`);
+          return {
+            success: false,
+            deferred: true,
+            error: resolved.errorMessage || `Unresolved temporary ID: ${sanitizedContentNumber}`,
+          };
+        }
+      }
 
       // Store the first project URL for view creation
       if (!firstProjectUrl && effectiveProjectUrl) {
@@ -1261,13 +1387,13 @@ async function main(config = {}, githubClient = null) {
           };
 
           try {
-            await updateProject(fieldsOutput, temporaryIdMap, github);
+            await updateProject(fieldsOutput, tempIdMap, github);
             core.info("✓ Created configured fields");
           } catch (err) {
             // prettier-ignore
             const error = /** @type {Error & { errors?: Array<{ type?: string, message: string, path?: unknown, locations?: unknown }>, request?: unknown, data?: unknown }} */ (err);
             core.error("Failed to create configured fields");
-            logGraphQLError(error, "Creating configured fields");
+            logGraphQLError(error, "Creating configured fields", PROJECT_GRAPHQL_HINTS);
           }
         }
       }
@@ -1278,8 +1404,22 @@ async function main(config = {}, githubClient = null) {
         effectiveMessage.field_definitions = configuredFieldDefinitions;
       }
 
+      // If in staged mode, preview without executing
+      if (isStaged) {
+        const operation = effectiveMessage?.operation || "update";
+        logStagedPreviewInfo(`Would ${operation} project ${effectiveProjectUrl}`);
+        return {
+          success: true,
+          staged: true,
+          previewInfo: {
+            projectUrl: effectiveProjectUrl,
+            operation,
+          },
+        };
+      }
+
       // Process the update_project message
-      const updateResult = await updateProject(effectiveMessage, temporaryIdMap, github);
+      const updateResult = await updateProject(effectiveMessage, tempIdMap, github);
 
       // After processing the first message, create configured views if any
       // Views are created after the first item is processed to ensure the project exists
@@ -1287,8 +1427,7 @@ async function main(config = {}, githubClient = null) {
         viewsCreated = true;
         core.info(`Creating ${configuredViews.length} configured view(s) on project: ${firstProjectUrl}`);
 
-        for (let i = 0; i < configuredViews.length; i++) {
-          const viewConfig = configuredViews[i];
+        for (const [i, viewConfig] of configuredViews.entries()) {
           try {
             // Create a synthetic output item for view creation
             const viewOutput = {
@@ -1304,13 +1443,13 @@ async function main(config = {}, githubClient = null) {
               },
             };
 
-            await updateProject(viewOutput, temporaryIdMap, github);
+            await updateProject(viewOutput, tempIdMap, github);
             core.info(`✓ Created view ${i + 1}/${configuredViews.length}: ${viewConfig.name} (${viewConfig.layout})`);
           } catch (err) {
             // prettier-ignore
             const error = /** @type {Error & { errors?: Array<{ type?: string, message: string, path?: unknown, locations?: unknown }>, request?: unknown, data?: unknown }} */ (err);
             core.error(`Failed to create configured view ${i + 1}: ${viewConfig.name}`);
-            logGraphQLError(error, `Creating configured view: ${viewConfig.name}`);
+            logGraphQLError(error, `Creating configured view: ${viewConfig.name}`, PROJECT_GRAPHQL_HINTS);
           }
         }
       }
@@ -1330,7 +1469,7 @@ async function main(config = {}, githubClient = null) {
     } catch (err) {
       // prettier-ignore
       const error = /** @type {Error & { errors?: Array<{ type?: string, message: string, path?: unknown, locations?: unknown }>, request?: unknown, data?: unknown }} */ (err);
-      logGraphQLError(error, "update_project");
+      logGraphQLError(error, "update_project", PROJECT_GRAPHQL_HINTS);
       return {
         success: false,
         error: getErrorMessage(error),
@@ -1339,4 +1478,4 @@ async function main(config = {}, githubClient = null) {
   };
 }
 
-module.exports = { updateProject, parseProjectInput, main };
+module.exports = { updateProject, parseProjectInput, main, normalizeUpdateProjectOutput, summarizeProjectsV2, summarizeEmptyProjectsV2List, inferFieldDataType };

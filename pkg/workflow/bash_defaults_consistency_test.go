@@ -95,9 +95,15 @@ func TestBashDefaultsConsistency(t *testing.T) {
 			// Extract cache-memory config for Claude
 			cacheMemoryConfig, _ := compiler.extractCacheMemoryConfigFromMap(claudeTools)
 
+			workflowData := &WorkflowData{
+				Tools:       copilotTools,
+				SafeOutputs: tt.safeOutputs,
+				ParsedTools: NewTools(copilotTools),
+			}
+
 			// Get results from both engines
-			claudeResult := claudeEngine.computeAllowedClaudeToolsString(claudeTools, tt.safeOutputs, cacheMemoryConfig)
-			copilotResult := copilotEngine.computeCopilotToolArguments(copilotTools, tt.safeOutputs, nil, nil)
+			claudeResult := claudeEngine.computeAllowedClaudeToolsString(claudeTools, tt.safeOutputs, cacheMemoryConfig, nil, nil)
+			copilotResult := copilotEngine.computeCopilotToolArguments(copilotTools, tt.safeOutputs, nil, workflowData)
 
 			t.Logf("Claude tools after defaults: %+v", claudeTools)
 			t.Logf("Copilot tools after defaults: %+v", copilotTools)
@@ -125,7 +131,7 @@ func TestBashDefaultsConsistency(t *testing.T) {
 
 			copilotHasShell := false
 			copilotHasGit := false
-			for i := 0; i < len(copilotResult); i++ {
+			for i := range copilotResult {
 				// Check for --allow-all-tools flag
 				if copilotResult[i] == "--allow-all-tools" {
 					copilotHasShell = true // --allow-all-tools includes shell

@@ -44,6 +44,15 @@ func TestValidationError(t *testing.T) {
 	})
 }
 
+func TestFieldLocationAlias(t *testing.T) {
+	loc := FieldLocation{File: "workflow.md", Line: 12, Column: 4}
+
+	pos := loc
+	assert.Equal(t, "workflow.md", pos.File)
+	assert.Equal(t, 12, pos.Line)
+	assert.Equal(t, 4, pos.Column)
+}
+
 func TestOperationError(t *testing.T) {
 	t.Run("basic operation error", func(t *testing.T) {
 		cause := errors.New("API error")
@@ -109,60 +118,5 @@ func TestConfigurationError(t *testing.T) {
 		require.Error(t, err)
 		// Value should be truncated
 		assert.Contains(t, err.Error(), "...")
-	})
-}
-
-func TestEnhanceError(t *testing.T) {
-	t.Run("enhance error with context", func(t *testing.T) {
-		originalErr := errors.New("original message")
-		enhanced := EnhanceError(originalErr, "processing workflow", "Check your configuration")
-
-		require.Error(t, enhanced)
-		assert.Contains(t, enhanced.Error(), "processing workflow")
-		assert.Contains(t, enhanced.Error(), "Original error: original message")
-		assert.Contains(t, enhanced.Error(), "Suggestion: Check your configuration")
-	})
-
-	t.Run("enhance nil error returns nil", func(t *testing.T) {
-		enhanced := EnhanceError(nil, "context", "suggestion")
-		assert.NoError(t, enhanced)
-	})
-
-	t.Run("enhance error includes timestamp", func(t *testing.T) {
-		originalErr := errors.New("test")
-		enhanced := EnhanceError(originalErr, "test context", "")
-
-		require.Error(t, enhanced)
-		assert.Contains(t, enhanced.Error(), "[")
-		assert.Contains(t, enhanced.Error(), "T")
-	})
-}
-
-func TestWrapErrorWithContext(t *testing.T) {
-	t.Run("wrap error with context", func(t *testing.T) {
-		originalErr := errors.New("original")
-		wrapped := WrapErrorWithContext(originalErr, "failed to compile", "Check syntax")
-
-		require.Error(t, wrapped)
-		assert.Contains(t, wrapped.Error(), "failed to compile")
-		assert.Contains(t, wrapped.Error(), "Check syntax")
-
-		// Should be unwrappable
-		unwrapped := errors.Unwrap(wrapped)
-		assert.Equal(t, originalErr, unwrapped)
-	})
-
-	t.Run("wrap nil error returns nil", func(t *testing.T) {
-		wrapped := WrapErrorWithContext(nil, "context", "suggestion")
-		assert.NoError(t, wrapped)
-	})
-
-	t.Run("wrap error without suggestion", func(t *testing.T) {
-		originalErr := errors.New("original")
-		wrapped := WrapErrorWithContext(originalErr, "processing", "")
-
-		require.Error(t, wrapped)
-		assert.Contains(t, wrapped.Error(), "processing")
-		assert.NotContains(t, wrapped.Error(), "suggestion:")
 	})
 }

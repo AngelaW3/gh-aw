@@ -24,11 +24,9 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
+  issues: read
+  pull-requests: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   add-labels:
@@ -86,14 +84,12 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
+  issues: read
+  pull-requests: read
 tools:
   github:
     allowed: [issue_read]
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   add-labels:
@@ -132,8 +128,8 @@ This workflow tests the safe_outputs job generation.
 	}
 
 	// Verify job properties
-	if !strings.Contains(lockContent, "timeout-minutes: 15") {
-		t.Error("Expected 10-minute timeout in safe_outputs job")
+	if !strings.Contains(lockContent, "timeout-minutes: 45") {
+		t.Error("Expected 45-minute timeout in safe_outputs job")
 	}
 
 	if !strings.Contains(lockContent, "permissions:\n      contents: read\n      issues: write\n      pull-requests: write") {
@@ -141,14 +137,14 @@ This workflow tests the safe_outputs job generation.
 	}
 
 	// Verify the job uses github-script
-	if !strings.Contains(lockContent, "uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd") {
+	if !strings.Contains(lockContent, "uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3") {
 		t.Error("Expected github-script action to be used in safe_outputs job")
 	}
 
 	// Verify job has conditional execution with detection
 	expectedConditionParts := []string{
 		"!cancelled()",
-		"needs.detection.outputs.success == 'true'",
+		"needs.detection.result == 'success'",
 	}
 	conditionFound := true
 	for _, part := range expectedConditionParts {
@@ -196,11 +192,9 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   add-labels:
@@ -236,7 +230,7 @@ Write your labels to ${{ env.GH_AW_SAFE_OUTPUTS }}, one per line.
 	// Verify step has conditional execution with detection
 	expectedConditionParts := []string{
 		"!cancelled()",
-		"needs.detection.outputs.success == 'true'",
+		"needs.detection.result == 'success'",
 	}
 	conditionFound := true
 	for _, part := range expectedConditionParts {
@@ -276,11 +270,9 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   add-labels:
@@ -320,7 +312,7 @@ Write your labels to ${{ env.GH_AW_SAFE_OUTPUTS }}, one per line.
 	// Verify job has conditional execution with detection
 	expectedConditionParts := []string{
 		"!cancelled()",
-		"needs.detection.outputs.success == 'true'",
+		"needs.detection.result == 'success'",
 	}
 	conditionFound := true
 	for _, part := range expectedConditionParts {
@@ -360,11 +352,9 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
+  issues: read
+  pull-requests: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   add-labels:
@@ -402,9 +392,9 @@ This workflow tests the output labels null configuration parsing.
 		t.Errorf("Expected 0 allowed labels for null config, got %d", len(workflowData.SafeOutputs.AddLabels.Allowed))
 	}
 
-	// Verify max is 0 (will use default)
-	if workflowData.SafeOutputs.AddLabels.Max != 0 {
-		t.Errorf("Expected max to be 0 for null config, got %d", workflowData.SafeOutputs.AddLabels.Max)
+	// Verify max is nil (will use default)
+	if workflowData.SafeOutputs.AddLabels.Max != nil {
+		t.Errorf("Expected max to be nil for null config, got %v", workflowData.SafeOutputs.AddLabels.Max)
 	}
 }
 
@@ -419,11 +409,9 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
+  issues: read
+  pull-requests: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   add-labels:
@@ -472,8 +460,8 @@ This workflow tests the output labels max configuration parsing.
 
 	// Verify max
 	expectedMaxCount := 5
-	if workflowData.SafeOutputs.AddLabels.Max != expectedMaxCount {
-		t.Errorf("Expected max to be %d, got %d", expectedMaxCount, workflowData.SafeOutputs.AddLabels.Max)
+	if templatableIntValue(workflowData.SafeOutputs.AddLabels.Max) != expectedMaxCount {
+		t.Errorf("Expected max to be %d, got %v", expectedMaxCount, workflowData.SafeOutputs.AddLabels.Max)
 	}
 }
 
@@ -488,11 +476,9 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
+  issues: read
+  pull-requests: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   add-labels:
@@ -517,9 +503,9 @@ This workflow tests the default max behavior.
 		t.Fatalf("Unexpected error parsing workflow without max: %v", err)
 	}
 
-	// Verify max is 0 (will use default in job generation)
-	if workflowData.SafeOutputs.AddLabels.Max != 0 {
-		t.Errorf("Expected max to be 0 (default), got %d", workflowData.SafeOutputs.AddLabels.Max)
+	// Verify max is nil (will use default in job generation)
+	if workflowData.SafeOutputs.AddLabels.Max != nil {
+		t.Errorf("Expected max to be nil (default), got %v", workflowData.SafeOutputs.AddLabels.Max)
 	}
 }
 
@@ -534,14 +520,12 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
+  issues: read
+  pull-requests: read
 tools:
   github:
     allowed: [issue_read]
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   add-labels:
@@ -607,14 +591,12 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
+  issues: read
+  pull-requests: read
 tools:
   github:
     allowed: [issue_read]
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   add-labels:
@@ -673,11 +655,9 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   add-labels:
@@ -718,11 +698,9 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   add-labels: {}
@@ -749,5 +727,162 @@ This workflow tests that missing allowed field is now optional.
 	lockFile := stringutil.MarkdownToLockFile(testFile)
 	if _, err := os.Stat(lockFile); os.IsNotExist(err) {
 		t.Fatal("Expected lock file to be created")
+	}
+}
+
+func TestOutputLabelBlockedPatternsConfig(t *testing.T) {
+	// Create temporary directory for test files
+	tmpDir := testutil.TempDir(t, "output-label-blocked-test")
+
+	// Test case with blocked patterns configuration
+	testContent := `---
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+engine: claude
+strict: false
+safe-outputs:
+  add-labels:
+    blocked: ["~*", "*\\**"]
+    allowed: [triage, bug, enhancement, needs-review]
+---
+
+# Test Blocked Label Patterns
+
+This workflow tests blocked label pattern filtering.
+`
+
+	testFile := filepath.Join(tmpDir, "test-blocked-labels.md")
+	if err := os.WriteFile(testFile, []byte(testContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+
+	// Parse the workflow data
+	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	if err != nil {
+		t.Fatalf("Unexpected error parsing workflow with blocked labels config: %v", err)
+	}
+
+	// Verify output configuration is parsed correctly
+	if workflowData.SafeOutputs == nil {
+		t.Fatal("Expected output configuration to be parsed")
+	}
+
+	if workflowData.SafeOutputs.AddLabels == nil {
+		t.Fatal("Expected labels configuration to be parsed")
+	}
+
+	// Verify blocked patterns
+	expectedBlocked := []string{"~*", "*\\**"}
+	if len(workflowData.SafeOutputs.AddLabels.Blocked) != len(expectedBlocked) {
+		t.Errorf("Expected %d blocked patterns, got %d", len(expectedBlocked), len(workflowData.SafeOutputs.AddLabels.Blocked))
+	}
+
+	for i, expectedPattern := range expectedBlocked {
+		if i >= len(workflowData.SafeOutputs.AddLabels.Blocked) || workflowData.SafeOutputs.AddLabels.Blocked[i] != expectedPattern {
+			t.Errorf("Expected blocked[%d] to be '%s', got '%s'", i, expectedPattern, workflowData.SafeOutputs.AddLabels.Blocked[i])
+		}
+	}
+
+	// Verify allowed labels
+	expectedLabels := []string{"triage", "bug", "enhancement", "needs-review"}
+	if len(workflowData.SafeOutputs.AddLabels.Allowed) != len(expectedLabels) {
+		t.Errorf("Expected %d allowed labels, got %d", len(expectedLabels), len(workflowData.SafeOutputs.AddLabels.Allowed))
+	}
+
+	// Compile to verify env vars are generated
+	if err := compiler.CompileWorkflow(testFile); err != nil {
+		t.Fatalf("Failed to compile workflow: %v", err)
+	}
+
+	// Read the generated lock file
+	lockFile := stringutil.MarkdownToLockFile(testFile)
+	lockBytes, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockContent := string(lockBytes)
+
+	// Verify blocked patterns are in handler config
+	if !strings.Contains(lockContent, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+		t.Error("Expected handler config to be passed as environment variable")
+	}
+	if !strings.Contains(lockContent, `\"blocked\"`) {
+		t.Error("Expected blocked field in handler config")
+	}
+}
+
+func TestOutputLabelRemoveBlockedPatternsConfig(t *testing.T) {
+	// Create temporary directory for test files
+	tmpDir := testutil.TempDir(t, "remove-label-blocked-test")
+
+	// Test case with blocked patterns for remove-labels
+	testContent := `---
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+engine: claude
+strict: false
+safe-outputs:
+  remove-labels:
+    blocked: ["~*", "*\\**"]
+    max: 3
+---
+
+# Test Remove Labels with Blocked Patterns
+
+This workflow tests blocked patterns for remove-labels.
+`
+
+	testFile := filepath.Join(tmpDir, "test-remove-blocked.md")
+	if err := os.WriteFile(testFile, []byte(testContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+
+	// Parse the workflow data
+	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	if err != nil {
+		t.Fatalf("Unexpected error parsing workflow: %v", err)
+	}
+
+	// Verify output configuration
+	if workflowData.SafeOutputs == nil || workflowData.SafeOutputs.RemoveLabels == nil {
+		t.Fatal("Expected remove-labels configuration to be parsed")
+	}
+
+	// Verify blocked patterns
+	expectedBlocked := []string{"~*", "*\\**"}
+	if len(workflowData.SafeOutputs.RemoveLabels.Blocked) != len(expectedBlocked) {
+		t.Errorf("Expected %d blocked patterns, got %d", len(expectedBlocked), len(workflowData.SafeOutputs.RemoveLabels.Blocked))
+	}
+
+	// Compile to verify env vars
+	if err := compiler.CompileWorkflow(testFile); err != nil {
+		t.Fatalf("Failed to compile workflow: %v", err)
+	}
+
+	// Read lock file
+	lockFile := stringutil.MarkdownToLockFile(testFile)
+	lockBytes, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockContent := string(lockBytes)
+
+	// Verify blocked patterns in handler config
+	if !strings.Contains(lockContent, `\"blocked\"`) {
+		t.Error("Expected blocked field in remove-labels handler config")
 	}
 }

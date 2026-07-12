@@ -2,15 +2,34 @@ package workflow
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/workflow/compilerenv"
 )
 
 var codexEngineLog = logger.New("workflow:codex_engine")
+
+// detectionResponseSchema is the JSON Schema for Codex detection runs.
+// It constrains the model output to exactly the threat detection result fields.
+// The schema is written to detectionSchemaFilePath before Codex runs and passed
+// via --output-schema; the structured result is written to detectionResultFilePath
+// via --output-last-message for direct parsing without log scraping.
+const detectionResponseSchema = `{"type":"object","properties":{"prompt_injection":{"type":"boolean"},"secret_leak":{"type":"boolean"},"malicious_patch":{"type":"boolean"},"reasons":{"type":"array","items":{"type":"string"}}},"required":["prompt_injection","secret_leak","malicious_patch","reasons"],"additionalProperties":false}`
+
+// detectionSchemaFilePath is the path where the detection JSON schema is written
+// before Codex runs. It is referenced by --output-schema.
+const detectionSchemaFilePath = "/tmp/gh-aw/threat-detection/detection_schema.json"
+
+// detectionResultFilePath is the path where Codex writes the final structured
+// verdict via --output-last-message. The parser reads this file directly instead
+// of scraping the log stream, eliminating false parse_error warnings from noisy
+// SSE/tracing output.
+const detectionResultFilePath = "/tmp/gh-aw/threat-detection/detection_result.json"
 
 // Pre-compiled regexes for Codex log parsing (performance optimization)
 var (
@@ -31,39 +50,50 @@ type CodexEngine struct {
 func NewCodexEngine() *CodexEngine {
 	return &CodexEngine{
 		BaseEngine: BaseEngine{
-			id:                     "codex",
-			displayName:            "Codex",
-			description:            "Uses OpenAI Codex CLI with MCP server support",
-			experimental:           false,
-			supportsToolsAllowlist: true,
-			supportsHTTPTransport:  true,  // Codex now supports HTTP transport for remote MCP servers
-			supportsMaxTurns:       false, // Codex does not support max-turns feature
-			supportsWebFetch:       false, // Codex does not have built-in web-fetch support
-			supportsWebSearch:      true,  // Codex has built-in web-search support
-			supportsFirewall:       true,  // Codex supports network firewalling via AWF
+			id:           "codex",
+			displayName:  "Codex",
+			description:  "Uses OpenAI Codex CLI with MCP server support",
+			experimental: false,
+			capabilities: EngineCapabilities{
+				ToolsAllowlist:   true,
+				MaxTurns:         true,  // AWF max-turns is supported for Codex runs
+				MaxContinuations: false, // Codex does not support --max-autopilot-continues-style continuation mode
+				WebSearch:        true,  // Codex has built-in web-search support
+				NativeAgentFile:  false, // Codex does not support agent file natively; the compiler prepends the agent file content to prompt.txt
+			},
+			dedicatedLLMGatewayPort: constants.CodexLLMGatewayPort,
 		},
 	}
 }
 
+// GetModelEnvVarName returns an empty string because the Codex CLI does not support
+// selecting the model via a native environment variable. Model selection for Codex
+// is done via the --model flag in the shell command.
+func (e *CodexEngine) GetModelEnvVarName() string {
+	return ""
+}
+
+// ResolveLLMProvider returns the effective provider for Codex inference.
+// Default is openai, overridable via engine.model-provider.
+func (e *CodexEngine) ResolveLLMProvider(workflowData *WorkflowData) string {
+	return resolveEngineLLMProvider(workflowData, LLMProviderOpenAI)
+}
+
 // GetRequiredSecretNames returns the list of secrets required by the Codex engine
-// This includes CODEX_API_KEY, OPENAI_API_KEY, and optionally MCP_GATEWAY_API_KEY
+// This includes CODEX_API_KEY, OPENAI_API_KEY, and optionally MCP_GATEWAY_API_KEY and mcp-scripts secrets
 func (e *CodexEngine) GetRequiredSecretNames(workflowData *WorkflowData) []string {
-	secrets := []string{"CODEX_API_KEY", "OPENAI_API_KEY"}
+	return append([]string{"CODEX_API_KEY", "OPENAI_API_KEY"}, collectCommonMCPSecrets(workflowData)...)
+}
 
-	// Add MCP gateway API key if MCP servers are present (gateway is always started with MCP servers)
-	if HasMCPServers(workflowData) {
-		secrets = append(secrets, "MCP_GATEWAY_API_KEY")
-	}
-
-	// Add safe-inputs secret names
-	if IsSafeInputsEnabled(workflowData.SafeInputs, workflowData) {
-		safeInputsSecrets := collectSafeInputsSecrets(workflowData.SafeInputs)
-		for varName := range safeInputsSecrets {
-			secrets = append(secrets, varName)
-		}
-	}
-
-	return secrets
+// GetSecretValidationStep returns the secret validation step for the Codex engine.
+// Returns an empty step if custom command is specified.
+func (e *CodexEngine) GetSecretValidationStep(workflowData *WorkflowData) GitHubActionStep {
+	return BuildDefaultSecretValidationStep(
+		workflowData,
+		[]string{"CODEX_API_KEY", "OPENAI_API_KEY"},
+		"Codex",
+		"https://github.github.com/gh-aw/reference/engines/#openai-codex",
+	)
 }
 
 func (e *CodexEngine) GetInstallationSteps(workflowData *WorkflowData) []GitHubActionStep {
@@ -75,15 +105,13 @@ func (e *CodexEngine) GetInstallationSteps(workflowData *WorkflowData) []GitHubA
 		return []GitHubActionStep{}
 	}
 
-	// Use base installation steps (secret validation + npm install)
-	steps := GetBaseInstallationSteps(EngineInstallConfig{
-		Secrets:    []string{"CODEX_API_KEY", "OPENAI_API_KEY"},
-		DocsURL:    "https://github.github.com/gh-aw/reference/engines/#openai-codex",
-		NpmPackage: "@openai/codex",
-		Version:    string(constants.DefaultCodexVersion),
-		Name:       "Codex",
-		CliName:    "codex",
-	}, workflowData)
+	steps := BuildStandardNpmEngineInstallStepsNoCooldown(
+		"@openai/codex",
+		string(constants.DefaultCodexVersion),
+		"Install Codex CLI",
+		"codex",
+		workflowData,
+	)
 
 	// Add AWF installation step if firewall is enabled
 	if isFirewallEnabled(workflowData) {
@@ -104,66 +132,120 @@ func (e *CodexEngine) GetInstallationSteps(workflowData *WorkflowData) []GitHubA
 	return steps
 }
 
-// GetDeclaredOutputFiles returns the output files that Codex may produce
-// Codex (written in Rust) writes logs to ~/.codex/log/codex-tui.log
+// GetDeclaredOutputFiles returns the output files that Codex may produce.
+// Use /tmp/gh-aw for Codex runtime logs because ${RUNNER_TEMP}/gh-aw is
+// mounted read-only inside the AWF chroot sandbox.
 func (e *CodexEngine) GetDeclaredOutputFiles() []string {
-	// Return the Codex log directory for artifact collection
-	// Using mcp-config folder structure for consistency with other engines
+	// Return the Codex log directory for artifact collection.
 	return []string{
-		"/tmp/gh-aw/mcp-config/logs/",
+		constants.TmpMcpConfigLogsDir,
 	}
+}
+
+// GetAgentManifestFiles returns Codex-specific instruction files that should be
+// treated as security-sensitive manifests.  AGENTS.md is the primary OpenAI
+// Codex agent-instruction file; modifying it can redirect agent behaviour.
+// CLAUDE.md and GEMINI.md are also listed because repositories often use multiple
+// engines and Codex runs alongside them.
+func (e *CodexEngine) GetAgentManifestFiles() []string {
+	return []string{"AGENTS.md", "CLAUDE.md", "GEMINI.md"}
+}
+
+// GetAgentManifestPathPrefixes returns Codex-specific config directory prefixes.
+// The .codex/ directory can contain agent configuration and task-specific settings.
+func (e *CodexEngine) GetAgentManifestPathPrefixes() []string {
+	return []string{".codex/"}
+}
+
+// GetHarnessScriptName returns the filename of the JavaScript harness script that wraps
+// Codex CLI execution with retry logic for transient OpenAI API errors.
+func (e *CodexEngine) GetHarnessScriptName() string {
+	return "codex_harness.cjs"
 }
 
 // GetExecutionSteps returns the GitHub Actions steps for executing Codex
 func (e *CodexEngine) GetExecutionSteps(workflowData *WorkflowData, logFile string) []GitHubActionStep {
 	modelConfigured := workflowData.EngineConfig != nil && workflowData.EngineConfig.Model != ""
-	model := ""
-	if modelConfigured {
-		model = workflowData.EngineConfig.Model
-	}
 	firewallEnabled := isFirewallEnabled(workflowData)
-	codexEngineLog.Printf("Building Codex execution steps: workflow=%s, model=%s, has_agent_file=%v, firewall=%v",
-		workflowData.Name, model, workflowData.AgentFile != "", firewallEnabled)
+	codexEngineLog.Printf("Building Codex execution steps: workflow=%s, modelConfigured=%v, firewall=%v",
+		workflowData.Name, modelConfigured, firewallEnabled)
 
-	// Handle custom steps if they exist in engine config
-	steps := InjectCustomEngineSteps(workflowData, e.convertStepToYAML)
+	var steps []GitHubActionStep
 
-	// Build model parameter only if specified in engineConfig
-	// Otherwise, model can be set via GH_AW_MODEL_AGENT_CODEX or GH_AW_MODEL_DETECTION_CODEX environment variable
-	var modelParam string
-	if modelConfigured {
-		modelParam = fmt.Sprintf("-c model=%s ", workflowData.EngineConfig.Model)
+	// Codex does not support a native model environment variable, so model selection
+	// always uses GH_AW_MODEL_AGENT_CODEX or GH_AW_MODEL_DETECTION_CODEX with shell expansion
+	// via the --model flag. This also correctly handles GitHub Actions expressions like ${{ inputs.model }}.
+	// Note: Codex also supports config-layer model selection (config key `model`, including `-c model="..."`),
+	// but `--model` is a direct CLI flag and avoids TOML quoting/parsing edge cases in automation.
+	isDetectionJob := workflowData.SafeOutputs == nil
+	var modelEnvVar string
+	if isDetectionJob {
+		modelEnvVar = constants.EnvVarModelDetectionCodex
 	} else {
-		// Check if this is a detection job (has no SafeOutputs config)
-		isDetectionJob := workflowData.SafeOutputs == nil
-		var modelEnvVar string
-		if isDetectionJob {
-			modelEnvVar = constants.EnvVarModelDetectionCodex
-		} else {
-			modelEnvVar = constants.EnvVarModelAgentCodex
-		}
-		// Model will be conditionally added via shell expansion if environment variable is set
-		modelParam = fmt.Sprintf(`${%s:+-c model="$%s" }`, modelEnvVar, modelEnvVar)
+		modelEnvVar = constants.EnvVarModelAgentCodex
+	}
+	modelParam := fmt.Sprintf(`${%s:+ --model "$%s"}`, modelEnvVar, modelEnvVar)
+
+	// Build search parameter: disable web search by default, enable only if web-search tool is present.
+	// Codex enables web search by default, so we must explicitly set web_search="disabled" to disable it.
+	// The --no-search flag does not exist; use the -c web_search="disabled" config option instead.
+	// See https://developers.openai.com/codex/cli/features#web-search
+	// Leading space is intentional: these params are concatenated directly and need their own separator.
+	webSearchParam := ` -c web_search="disabled"`
+	if workflowData.ParsedTools != nil && workflowData.ParsedTools.WebSearch != nil {
+		// Web search is enabled by default in Codex; no extra flag needed.
+		webSearchParam = ""
 	}
 
-	// Build search parameter if web-search tool is present
-	webSearchParam := ""
-	if workflowData.ParsedTools != nil && workflowData.ParsedTools.WebSearch != nil {
-		webSearchParam = "--search "
+	// Build fetch parameter: enforce AWF default-deny for fetch unless web-fetch tool is present.
+	// Codex enables fetch by default, so this code explicitly sets fetch="disabled" unless web-fetch is configured.
+	// Leading space is intentional: these params are concatenated directly and need their own separator.
+	webFetchParam := ` -c fetch="disabled"`
+	if workflowData.ParsedTools != nil && workflowData.ParsedTools.WebFetch != nil {
+		// When web-fetch is configured, omit override so Codex default fetch behavior remains enabled.
+		webFetchParam = ""
 	}
 
 	// See https://github.com/github/gh-aw/issues/892
-	// --dangerously-bypass-approvals-and-sandbox: Skips all confirmation prompts and disables sandboxing
-	// This is safe because AWF already provides a container-level sandbox layer
-	// --skip-git-repo-check: Allows running in directories without a git repo
-	fullAutoParam := " --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check "
+	// In AWF mode we bypass Codex approvals/sandboxing because AWF provides the sandbox layer.
+	// Outside AWF, keep Codex sandboxing enabled and disable approvals for non-interactive execution.
+	executionPolicyParam := ` --sandbox workspace-write --skip-git-repo-check -c approval_policy="never" `
+	if firewallEnabled {
+		executionPolicyParam = " --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check "
+	}
 
 	// Build custom args parameter if specified in engineConfig
 	var customArgsParam string
 	if workflowData.EngineConfig != nil && len(workflowData.EngineConfig.Args) > 0 {
+		var customArgsParamSb strings.Builder
 		for _, arg := range workflowData.EngineConfig.Args {
-			customArgsParam += arg + " "
+			customArgsParamSb.WriteString(arg + " ")
 		}
+		customArgsParam += customArgsParamSb.String()
+	}
+
+	// Build structured output parameter for detection runs.
+	// Use --output-schema to constrain Codex output to the threat detection JSON schema,
+	// and -o (--output-last-message) to write the final structured verdict directly to a
+	// file. The parser (parse_threat_detection_results.cjs) reads detection_result.json
+	// first, bypassing the noisy log stream that caused false parse_error warnings.
+	//
+	// The schema file is written to detectionSchemaFilePath before Codex runs:
+	//   - AWF mode: in PathSetup (runs on host before the AWF container starts)
+	//   - Non-AWF mode: in the command preamble (inline shell command)
+	// Because /tmp/gh-aw/ is the read-write runtime tree mounted in both the host and
+	// the AWF container, the schema file is accessible inside the container and the
+	// result file written inside the container is accessible on the host after exit.
+	var structuredOutputParam string
+	var detectionSchemaWriteCmd string
+	if workflowData.IsDetectionRun {
+		// --output-schema <file>: constrain model output to the threat detection schema
+		// -o <file>: write the final structured verdict to a file for direct parsing
+		structuredOutputParam = fmt.Sprintf(` --output-schema %s -o %s`, detectionSchemaFilePath, detectionResultFilePath)
+		// Shell command to write the schema file before Codex runs.
+		// printf '%s' avoids the need to escape the JSON (no single quotes in schema).
+		detectionSchemaWriteCmd = fmt.Sprintf("mkdir -p /tmp/gh-aw/threat-detection && printf '%%s' '%s' > %s", detectionResponseSchema, detectionSchemaFilePath)
+		codexEngineLog.Printf("Enabling structured outputs for Codex detection run")
 	}
 
 	// Build the Codex command
@@ -177,218 +259,224 @@ func (e *CodexEngine) GetExecutionSteps(workflowData *WorkflowData, logFile stri
 		commandName = "codex"
 	}
 
-	codexCommand := fmt.Sprintf("%s %sexec%s%s%s\"$INSTRUCTION\"",
-		commandName, modelParam, webSearchParam, fullAutoParam, customArgsParam)
+	// Determine harness script to wrap codex execution.
+	// The built-in harness provides retry logic for transient OpenAI API errors
+	// (rate limits, server errors).  A custom engine.harness overrides the built-in one.
+	harnessScriptName := e.GetHarnessScriptName()
+	if workflowData.EngineConfig != nil && workflowData.EngineConfig.HarnessScript != "" {
+		harnessScriptName = workflowData.EngineConfig.HarnessScript
+		codexEngineLog.Printf("Using custom harness script: %s", harnessScriptName)
+	}
+
+	// Build the Codex command.
+	// The default harness (codex_harness.cjs) wraps execution with retry logic and reads the
+	// prompt via --prompt-file.  The else branch is a defensive fallback for the case where
+	// harnessScriptName is empty (e.g. a future code path that does not set a harness).
+	var codexCommand string
+	if harnessScriptName != "" {
+		// Harness-wrapped execution: the harness reads --prompt-file and passes its content
+		// as the last positional arg.  The harness also provides retry logic.
+		execPrefix := fmt.Sprintf(`%s %s/%s %s`, nodeRuntimeResolutionCommand, SetupActionDestinationShell, harnessScriptName, commandName)
+		codexCommand = fmt.Sprintf("%s exec%s%s%s%s%s%s --prompt-file /tmp/gh-aw/aw-prompts/prompt.txt",
+			execPrefix, modelParam, webSearchParam, webFetchParam, executionPolicyParam, structuredOutputParam, customArgsParam)
+	} else {
+		// Without harness: use shell expansion for the prompt (no retry logic).
+		codexCommand = fmt.Sprintf("%s exec%s%s%s%s%s%s \"$INSTRUCTION\"",
+			commandName, modelParam, webSearchParam, webFetchParam, executionPolicyParam, structuredOutputParam, customArgsParam)
+	}
 
 	// Build the full command with agent file handling and AWF wrapping if enabled
 	var command string
 	if firewallEnabled {
-		// Build AWF-wrapped command
-		firewallConfig := getFirewallConfig(workflowData)
-		agentConfig := getAgentConfig(workflowData)
-		var awfLogLevel = "info"
-		if firewallConfig != nil && firewallConfig.LogLevel != "" {
-			awfLogLevel = firewallConfig.LogLevel
-		}
-
-		// Get allowed domains (Codex defaults + network permissions + HTTP MCP server URLs + runtime ecosystem domains)
-		allowedDomains := GetCodexAllowedDomainsWithToolsAndRuntimes(workflowData.NetworkPermissions, workflowData.Tools, workflowData.Runtimes)
-
-		// Build AWF arguments: enable-chroot mode + standard flags + custom args from config
-		// AWF v0.13.1+ chroot mode provides transparent access to host binaries and environment
-		// while maintaining network isolation, eliminating the need for explicit mounts and env flags
-		var awfArgs []string
-		awfArgs = append(awfArgs, "--enable-chroot")
-		codexEngineLog.Print("Enabled chroot mode for transparent host access")
-
-		// Pass all environment variables to the container
-		awfArgs = append(awfArgs, "--env-all")
-
-		// Set container working directory to match GITHUB_WORKSPACE
-		awfArgs = append(awfArgs, "--container-workdir", "\"${GITHUB_WORKSPACE}\"")
-		codexEngineLog.Print("Set container working directory to GITHUB_WORKSPACE")
-
-		// Add custom mounts from agent config if specified
-		if agentConfig != nil && len(agentConfig.Mounts) > 0 {
-			sortedMounts := make([]string, len(agentConfig.Mounts))
-			copy(sortedMounts, agentConfig.Mounts)
-			sort.Strings(sortedMounts)
-
-			for _, mount := range sortedMounts {
-				awfArgs = append(awfArgs, "--mount", mount)
-			}
-			codexEngineLog.Printf("Added %d custom mounts from agent config", len(sortedMounts))
-		}
-
-		awfArgs = append(awfArgs, "--allow-domains", allowedDomains)
-
-		// Add blocked domains if specified
-		blockedDomains := formatBlockedDomains(workflowData.NetworkPermissions)
-		if blockedDomains != "" {
-			awfArgs = append(awfArgs, "--block-domains", blockedDomains)
-			codexEngineLog.Printf("Added blocked domains: %s", blockedDomains)
-		}
-
-		awfArgs = append(awfArgs, "--log-level", awfLogLevel)
-		awfArgs = append(awfArgs, "--proxy-logs-dir", "/tmp/gh-aw/sandbox/firewall/logs")
-
-		// Add --enable-host-access when MCP servers are configured (gateway is used)
-		// This allows awf to access host.docker.internal for MCP gateway communication
-		if HasMCPServers(workflowData) {
-			awfArgs = append(awfArgs, "--enable-host-access")
-			codexEngineLog.Print("Added --enable-host-access for MCP gateway communication")
-		}
-
-		// Pin AWF Docker image version to match the installed binary version
-		awfImageTag := getAWFImageTag(firewallConfig)
-		awfArgs = append(awfArgs, "--image-tag", awfImageTag)
-		codexEngineLog.Printf("Pinned AWF image tag to %s", awfImageTag)
-
-		// Skip pulling images since they are pre-downloaded in the Download container images step
-		awfArgs = append(awfArgs, "--skip-pull")
-		codexEngineLog.Print("Using --skip-pull since images are pre-downloaded")
-
-		// Note: No --tty flag for Codex (it's not a TUI, it outputs to stdout/stderr)
-
-		// Add SSL Bump support for HTTPS content inspection (v0.9.0+)
-		sslBumpArgs := getSSLBumpArgs(firewallConfig)
-		awfArgs = append(awfArgs, sslBumpArgs...)
-
-		// Add custom args if specified in firewall config
-		if firewallConfig != nil && len(firewallConfig.Args) > 0 {
-			awfArgs = append(awfArgs, firewallConfig.Args...)
-		}
-
-		// Add custom args from agent config if specified
-		if agentConfig != nil && len(agentConfig.Args) > 0 {
-			awfArgs = append(awfArgs, agentConfig.Args...)
-			codexEngineLog.Printf("Added %d custom args from agent config", len(agentConfig.Args))
-		}
-
-		// Determine the AWF command to use (custom or standard)
-		var awfCommand string
-		if agentConfig != nil && agentConfig.Command != "" {
-			awfCommand = agentConfig.Command
-			codexEngineLog.Printf("Using custom AWF command: %s", awfCommand)
+		// Build AWF-wrapped command using helper function
+		// Get allowed domains: prefer the pre-warmed cache on WorkflowData to avoid
+		// re-running the expensive map+sort operation.
+		var allowedDomains string
+		if workflowData.CachedAllowedDomainsComputed {
+			allowedDomains = workflowData.CachedAllowedDomainsStr
 		} else {
-			awfCommand = "sudo -E awf"
-			codexEngineLog.Print("Using standard AWF command")
+			allowedDomains = GetAllowedDomainsForEngine(constants.CodexEngine, workflowData.NetworkPermissions, workflowData.Tools, workflowData.Runtimes)
+		}
+		// Add GHES/custom API target domains to the firewall allow-list when engine.api-target is set
+		if workflowData.EngineConfig != nil && workflowData.EngineConfig.APITarget != "" {
+			allowedDomains = mergeAPITargetDomains(allowedDomains, workflowData.EngineConfig.APITarget)
 		}
 
-		// Build the command with agent file handling if specified
-		// INSTRUCTION reading is done inside the AWF command to avoid Docker Compose interpolation
-		// issues with $ characters in the prompt.
-		//
-		// AWF with --enable-chroot and --env-all handles most PATH setup natively:
+		// AWF v0.15.0+ with --env-all handles most PATH setup natively (chroot mode is default):
 		// - GOROOT, JAVA_HOME, etc. are handled via AWF_HOST_PATH and entrypoint.sh
 		// However, npm-installed CLIs (like codex) need hostedtoolcache bin directories in PATH.
 		npmPathSetup := GetNpmBinPathSetup()
 
-		if workflowData.AgentFile != "" {
-			agentPath := ResolveAgentFilePath(workflowData.AgentFile)
-			// Read agent file and prompt inside AWF container, with PATH setup for npm binaries
-			codexCommandWithSetup := fmt.Sprintf(`%s && AGENT_CONTENT="$(awk 'BEGIN{skip=1} /^---$/{if(skip){skip=0;next}else{skip=1;next}} !skip' %s)" && INSTRUCTION="$(printf "%%s\n\n%%s" "$AGENT_CONTENT" "$(cat /tmp/gh-aw/aw-prompts/prompt.txt)")" && %s`, npmPathSetup, agentPath, codexCommand)
-			escapedCodexCommand := strings.ReplaceAll(codexCommandWithSetup, "'", "'\\''")
-			shellWrappedCommand := fmt.Sprintf("/bin/bash -c '%s'", escapedCodexCommand)
-
-			command = fmt.Sprintf(`set -o pipefail
-mkdir -p "$CODEX_HOME/logs"
-%s %s \
-  -- %s \
-  2>&1 | tee %s`, awfCommand, shellJoinArgs(awfArgs), shellWrappedCommand, shellEscapeArg(logFile))
+		// Build the codex command with PATH setup inside the AWF container.
+		// For engines that do not support native agent-file handling (including Codex),
+		// the compiler prepends the agent file content to prompt.txt.
+		// When using the harness, --prompt-file is passed directly; otherwise the prompt
+		// is read via shell variable expansion.
+		var codexCommandWithSetup string
+		if harnessScriptName != "" {
+			// Harness handles prompt reading via --prompt-file; no INSTRUCTION variable needed.
+			codexCommandWithSetup = fmt.Sprintf(`%s && %s`, npmPathSetup, codexCommand)
 		} else {
-			// Read prompt inside AWF container to avoid Docker Compose interpolation issues, with PATH setup
-			codexCommandWithSetup := fmt.Sprintf(`%s && INSTRUCTION="$(cat /tmp/gh-aw/aw-prompts/prompt.txt)" && %s`, npmPathSetup, codexCommand)
-			escapedCodexCommand := strings.ReplaceAll(codexCommandWithSetup, "'", "'\\''")
-			shellWrappedCommand := fmt.Sprintf("/bin/bash -c '%s'", escapedCodexCommand)
-
-			command = fmt.Sprintf(`set -o pipefail
-mkdir -p "$CODEX_HOME/logs"
-%s %s \
-  -- %s \
-  2>&1 | tee %s`, awfCommand, shellJoinArgs(awfArgs), shellWrappedCommand, shellEscapeArg(logFile))
+			codexCommandWithSetup = fmt.Sprintf(`%s && INSTRUCTION="$(cat /tmp/gh-aw/aw-prompts/prompt.txt)" && %s`, npmPathSetup, codexCommand)
 		}
+		// Add MCP CLI bin directory to PATH when cli-proxy is enabled
+		if mcpCLIPath := GetMCPCLIPathSetup(workflowData); mcpCLIPath != "" {
+			codexCommandWithSetup = fmt.Sprintf("%s && %s", mcpCLIPath, codexCommandWithSetup)
+		}
+
+		command = BuildAWFCommand(AWFCommandConfig{
+			EngineName:     "codex",
+			EngineCommand:  codexCommandWithSetup,
+			LogFile:        logFile,
+			WorkflowData:   workflowData,
+			UsesTTY:        false, // Codex is not a TUI, outputs to stdout/stderr
+			AllowedDomains: allowedDomains,
+			// Create logs directory and agent step summary file before AWF.
+			// For detection runs, also write the JSON schema file that --output-schema
+			// references. PathSetup runs on the host before the AWF container starts;
+			// /tmp/gh-aw/ is the read-write runtime tree mounted in both environments,
+			// so the schema file is accessible inside the container.
+			PathSetup: func() string {
+				base := "mkdir -p \"$CODEX_HOME/logs\" && touch " + AgentStepSummaryPath
+				if workflowData.IsDetectionRun {
+					return base + " && " + detectionSchemaWriteCmd
+				}
+				return base
+			}(),
+			// Exclude Codex/OpenAI API key env vars from the AWF container.
+			// AWF's API proxy handles auth, so raw token values should not be
+			// visible to in-container tools (e.g., env/printenv).
+			ExcludeEnvVarNames: ComputeAWFExcludeEnvVarNames(workflowData, []string{"CODEX_API_KEY", "OPENAI_API_KEY"}),
+		})
 	} else {
-		// Build the command without AWF wrapping
-		// Reuse commandName already determined above
-		if workflowData.AgentFile != "" {
-			agentPath := ResolveAgentFilePath(workflowData.AgentFile)
+		// Build the command without AWF wrapping.
+		// For engines that do not support native agent-file handling (including Codex),
+		// the compiler prepends the agent file content to prompt.txt so no special
+		// shell variable juggling is needed here.
+
+		// Optionally prefix the detection schema write command for detection runs.
+		// Keep it chained with "&&" so a schema write failure stops before codex runs.
+		schemaWritePrefix := ""
+		if workflowData.IsDetectionRun {
+			schemaWritePrefix = detectionSchemaWriteCmd + " && "
+		}
+
+		if harnessScriptName != "" {
+			// Harness handles prompt reading via --prompt-file; no INSTRUCTION variable needed.
 			command = fmt.Sprintf(`set -o pipefail
-AGENT_CONTENT="$(awk 'BEGIN{skip=1} /^---$/{if(skip){skip=0;next}else{skip=1;next}} !skip' %s)"
-INSTRUCTION="$(printf "%%s\n\n%%s" "$AGENT_CONTENT" "$(cat "$GH_AW_PROMPT")")"
+printf '%%s' "$(date +%%s%%3N)" > %s
+touch %s
+(umask 177 && touch %s)
 mkdir -p "$CODEX_HOME/logs"
-%s %sexec%s%s%s"$INSTRUCTION" 2>&1 | tee %s`, agentPath, commandName, modelParam, webSearchParam, fullAutoParam, customArgsParam, logFile)
+%s%s 2>&1 | tee %s`, AgentCLIStartMsPath, AgentStepSummaryPath, logFile, schemaWritePrefix, codexCommand, logFile)
 		} else {
 			command = fmt.Sprintf(`set -o pipefail
+printf '%%s' "$(date +%%s%%3N)" > %s
+touch %s
+(umask 177 && touch %s)
 INSTRUCTION="$(cat "$GH_AW_PROMPT")"
 mkdir -p "$CODEX_HOME/logs"
-%s %sexec%s%s%s"$INSTRUCTION" 2>&1 | tee %s`, commandName, modelParam, webSearchParam, fullAutoParam, customArgsParam, logFile)
+%s%s 2>&1 | tee %s`, AgentCLIStartMsPath, AgentStepSummaryPath, logFile, schemaWritePrefix, codexCommand, logFile)
 		}
 	}
 
-	// Get effective GitHub token based on precedence: top-level github-token > default
-	effectiveGitHubToken := getEffectiveGitHubToken("", workflowData.GitHubToken)
+	// Get effective GitHub token based on precedence: custom token > default
+	effectiveGitHubToken := getEffectiveGitHubToken("")
 
 	env := map[string]string{
-		"CODEX_API_KEY":                "${{ secrets.CODEX_API_KEY || secrets.OPENAI_API_KEY }}",
-		"GITHUB_STEP_SUMMARY":          "${{ env.GITHUB_STEP_SUMMARY }}",
-		"GH_AW_PROMPT":                 "/tmp/gh-aw/aw-prompts/prompt.txt",
-		"GH_AW_MCP_CONFIG":             "/tmp/gh-aw/mcp-config/config.toml",
-		"CODEX_HOME":                   "/tmp/gh-aw/mcp-config",
-		"RUST_LOG":                     "trace,hyper_util=info,mio=info,reqwest=info,os_info=info,codex_otel=warn,codex_core=debug,ocodex_exec=debug",
+		"CODEX_API_KEY": "${{ secrets.CODEX_API_KEY || secrets.OPENAI_API_KEY }}",
+		// Override GITHUB_STEP_SUMMARY with a path that exists inside the sandbox.
+		// The runner's original path is unreachable within the AWF isolated filesystem;
+		// we create this file before the agent starts and append it to the real
+		// $GITHUB_STEP_SUMMARY after secret redaction.
+		"GITHUB_STEP_SUMMARY": AgentStepSummaryPath,
+		"GH_AW_PROMPT":        constants.AwPromptsFile,
+		// Tag the step as a GitHub AW agentic execution for discoverability by agents
+		"GITHUB_AW":        "true",
+		"RUNNER_TEMP":      "${{ runner.temp }}",
+		"GH_AW_MCP_CONFIG": constants.CodexMcpConfigTomlPath,
+		// Keep Codex runtime state in /tmp/gh-aw because ${RUNNER_TEMP}/gh-aw is
+		// mounted read-only inside the AWF chroot sandbox.
+		"CODEX_HOME": constants.TmpMcpConfigDir,
+		// Enable verbose RUST_LOG only in debug mode (runner.debug == 1); default to warn to avoid noisy output.
+		"RUST_LOG":                     "${{ runner.debug == 1 && 'trace,hyper_util=info,mio=info,reqwest=info,os_info=info,codex_otel=warn,codex_core=debug,ocodex_exec=debug' || 'warn' }}",
 		"GH_AW_GITHUB_TOKEN":           effectiveGitHubToken,
 		"GITHUB_PERSONAL_ACCESS_TOKEN": effectiveGitHubToken,                                     // Used by GitHub MCP server via env_vars
 		"OPENAI_API_KEY":               "${{ secrets.CODEX_API_KEY || secrets.OPENAI_API_KEY }}", // Fallback for CODEX_API_KEY
+	}
+	injectWorkflowCallNetworkAllowedEnv(env, workflowData)
+	// Indicate the phase: "agent" for the main run, "detection" for threat detection
+	// Include the compiler version so agents can identify which gh-aw version generated the workflow
+	if workflowData.IsDetectionRun {
+		env["GH_AW_PHASE"] = "detection"
+	} else {
+		env["GH_AW_PHASE"] = "agent"
+	}
+	if IsRelease() {
+		env["GH_AW_VERSION"] = GetVersion()
+	} else {
+		env["GH_AW_VERSION"] = "dev"
 	}
 
 	// Add GH_AW_SAFE_OUTPUTS if output is needed
 	applySafeOutputEnvToMap(env, workflowData)
 
+	// Propagate W3C trace context so engine spans nest under the gh-aw.agent.setup span.
+	applyTraceContextEnvToMap(env)
+
+	// In sandbox (AWF) mode, set git identity environment variables so the first git commit
+	// succeeds inside the container. AWF's --env-all forwards these to the container, ensuring
+	// git does not rely on the host-side ~/.gitconfig which is not visible in the sandbox.
+	if firewallEnabled {
+		maps.Copy(env, getGitIdentityEnvVars())
+	}
+
 	// Add GH_AW_STARTUP_TIMEOUT environment variable (in seconds) if startup-timeout is specified
-	if workflowData.ToolsStartupTimeout > 0 {
-		env["GH_AW_STARTUP_TIMEOUT"] = fmt.Sprintf("%d", workflowData.ToolsStartupTimeout)
+	// Supports both literal integers and GitHub Actions expressions (e.g. "${{ inputs.startup-timeout }}")
+	if workflowData.ToolsStartupTimeout != "" {
+		env["GH_AW_STARTUP_TIMEOUT"] = workflowData.ToolsStartupTimeout
 	}
 
 	// Add GH_AW_TOOL_TIMEOUT environment variable (in seconds) if timeout is specified
-	if workflowData.ToolsTimeout > 0 {
-		env["GH_AW_TOOL_TIMEOUT"] = fmt.Sprintf("%d", workflowData.ToolsTimeout)
+	// Supports both literal integers and GitHub Actions expressions (e.g. "${{ inputs.tool-timeout }}")
+	if workflowData.ToolsTimeout != "" {
+		env["GH_AW_TOOL_TIMEOUT"] = workflowData.ToolsTimeout
 	}
 
-	// Add model environment variable if model is not explicitly configured
-	// This allows users to configure the default model via GitHub Actions variables
-	// Use different env vars for agent vs detection jobs
-	if !modelConfigured {
-		// Check if this is a detection job (has no SafeOutputs config)
-		isDetectionJob := workflowData.SafeOutputs == nil
-		if isDetectionJob {
-			// For detection, use detection-specific env var (no default fallback for Codex)
-			env[constants.EnvVarModelDetectionCodex] = fmt.Sprintf("${{ vars.%s || '' }}", constants.EnvVarModelDetectionCodex)
-		} else {
-			// For agent execution, use agent-specific env var
-			env[constants.EnvVarModelAgentCodex] = fmt.Sprintf("${{ vars.%s || '' }}", constants.EnvVarModelAgentCodex)
-		}
+	if workflowData.EngineConfig != nil && workflowData.EngineConfig.MaxTurns != "" {
+		env["GH_AW_MAX_TURNS"] = workflowData.EngineConfig.MaxTurns
+	} else {
+		env["GH_AW_MAX_TURNS"] = compilerenv.BuildDefaultMaxTurnsExpression()
+	}
+
+	// Set the model environment variable.
+	// Codex has no native model env var, so model selection always goes through
+	// GH_AW_MODEL_AGENT_CODEX / GH_AW_MODEL_DETECTION_CODEX with shell expansion.
+	// When model is configured (static or GitHub Actions expression), set the env var directly.
+	// When not configured, use the GitHub variable fallback so users can set a default.
+	if modelConfigured {
+		codexEngineLog.Printf("Setting %s env var for model: %s", modelEnvVar, workflowData.EngineConfig.Model)
+		env[modelEnvVar] = workflowData.EngineConfig.Model
+	} else {
+		env[modelEnvVar] = compilerenv.BuildModelOverrideExpression(modelEnvVar, compilerenv.DefaultModelCodex, constants.CodexDefaultModel)
 	}
 
 	// Add custom environment variables from engine config
 	if workflowData.EngineConfig != nil && len(workflowData.EngineConfig.Env) > 0 {
-		for key, value := range workflowData.EngineConfig.Env {
-			env[key] = value
-		}
+		maps.Copy(env, workflowData.EngineConfig.Env)
 	}
 
 	// Add custom environment variables from agent config
 	agentConfig := getAgentConfig(workflowData)
 	if agentConfig != nil && len(agentConfig.Env) > 0 {
-		for key, value := range agentConfig.Env {
-			env[key] = value
-		}
+		maps.Copy(env, agentConfig.Env)
 		codexEngineLog.Printf("Added %d custom env vars from agent config", len(agentConfig.Env))
 	}
 
-	// Add safe-inputs secrets to env for passthrough to MCP servers
-	if IsSafeInputsEnabled(workflowData.SafeInputs, workflowData) {
-		safeInputsSecrets := collectSafeInputsSecrets(workflowData.SafeInputs)
-		for varName, secretExpr := range safeInputsSecrets {
+	// Add mcp-scripts secrets to env for passthrough to MCP servers
+	if IsMCPScriptsEnabled(workflowData.MCPScripts) {
+		mcpScriptsSecrets := collectMCPScriptsSecrets(workflowData.MCPScripts)
+		for varName, secretExpr := range mcpScriptsSecrets {
 			// Only add if not already in env
 			if _, exists := env[varName]; !exists {
 				env[varName] = secretExpr
@@ -397,15 +485,20 @@ mkdir -p "$CODEX_HOME/logs"
 	}
 
 	// Generate the step for Codex execution
-	stepName := "Run Codex"
+	stepName := "Execute Codex CLI"
 	var stepLines []string
 
-	stepLines = append(stepLines, fmt.Sprintf("      - name: %s", stepName))
+	stepLines = append(stepLines, "      - name: "+stepName)
+	stepLines = append(stepLines, "        id: agentic_execution")
 
 	// Filter environment variables to only include allowed secrets
 	// This is a security measure to prevent exposing unnecessary secrets to the AWF container
 	allowedSecrets := e.GetRequiredSecretNames(workflowData)
 	filteredEnv := FilterEnvForSecrets(env, allowedSecrets)
+
+	// Inject GH_TOKEN for CLI proxy (added after filtering since it uses a special
+	// fallback expression that is always allowed when cli-proxy is enabled)
+	addCliProxyGHTokenToEnv(filteredEnv, workflowData)
 
 	// Format step with command and filtered environment variables using shared helper
 	stepLines = FormatStepWithCommandAndEnv(stepLines, command, filteredEnv)
@@ -415,34 +508,9 @@ mkdir -p "$CODEX_HOME/logs"
 	return steps
 }
 
-// GetFirewallLogsCollectionStep returns the step for collecting firewall logs (before secret redaction).
-// This method is part of the firewall integration interface. It returns an empty slice because
-// firewall logs are written to a known location (/tmp/gh-aw/sandbox/firewall/logs/) and don't need
-// a separate collection step. The method is still called from compiler_yaml_main_job.go to maintain
-// consistent behavior with other engines that may need log collection steps.
-func (e *CodexEngine) GetFirewallLogsCollectionStep(workflowData *WorkflowData) []GitHubActionStep {
-	return []GitHubActionStep{}
-}
-
 // GetSquidLogsSteps returns the steps for uploading and parsing Squid logs (after secret redaction)
 func (e *CodexEngine) GetSquidLogsSteps(workflowData *WorkflowData) []GitHubActionStep {
-	var steps []GitHubActionStep
-
-	// Only add upload and parsing steps if firewall is enabled
-	if isFirewallEnabled(workflowData) {
-		codexEngineLog.Printf("Adding Squid logs upload and parsing steps for workflow: %s", workflowData.Name)
-
-		squidLogsUpload := generateSquidLogsUploadStep(workflowData.Name)
-		steps = append(steps, squidLogsUpload)
-
-		// Add firewall log parsing step to create step summary
-		firewallLogParsing := generateFirewallLogParsingStep(workflowData.Name)
-		steps = append(steps, firewallLogParsing)
-	} else {
-		codexEngineLog.Print("Firewall disabled, skipping Squid logs upload")
-	}
-
-	return steps
+	return defaultGetSquidLogsSteps(workflowData, codexEngineLog)
 }
 
 // expandNeutralToolsToCodexTools converts neutral tools to Codex-specific tools format
@@ -473,42 +541,42 @@ func (e *CodexEngine) expandNeutralToolsToCodexTools(toolsConfig *ToolsConfig) *
 	}
 
 	// Copy custom tools
-	for key, value := range toolsConfig.Custom {
-		result.Custom[key] = value
-	}
+	maps.Copy(result.Custom, toolsConfig.Custom)
 
 	// Copy raw map
-	for key, value := range toolsConfig.raw {
-		result.raw[key] = value
-	}
+	maps.Copy(result.raw, toolsConfig.raw)
 
 	// Handle playwright tool by converting it to an MCP tool configuration with copilot agent tools
 	if toolsConfig.Playwright != nil {
-		// Create an updated Playwright config with the allowed tools
+		// Create an updated Playwright config preserving all fields including Mode
 		playwrightConfig := &PlaywrightToolConfig{
-			Version:        toolsConfig.Playwright.Version,
-			AllowedDomains: toolsConfig.Playwright.AllowedDomains,
-			Args:           toolsConfig.Playwright.Args,
+			Version: toolsConfig.Playwright.Version,
+			Args:    toolsConfig.Playwright.Args,
+			Mode:    toolsConfig.Playwright.Mode,
 		}
 
 		result.Playwright = playwrightConfig
 
-		// Also update the Custom map entry for playwright with allowed tools list
-		playwrightMCP := map[string]any{
-			"allowed": GetCopilotAgentPlaywrightTools(),
-		}
-		if playwrightConfig.Version != "" {
-			playwrightMCP["version"] = playwrightConfig.Version
-		}
-		if len(playwrightConfig.AllowedDomains) > 0 {
-			playwrightMCP["allowed_domains"] = playwrightConfig.AllowedDomains
-		}
-		if len(playwrightConfig.Args) > 0 {
-			playwrightMCP["args"] = playwrightConfig.Args
-		}
+		// In CLI mode, playwright is not an MCP server — remove from raw map and skip MCP config entry.
+		// result.raw is populated by maps.Copy(result.raw, toolsConfig.raw) earlier in this function,
+		// so delete is safe regardless of whether the key was originally present.
+		if playwrightConfig.IsCLIMode() {
+			delete(result.raw, "playwright")
+		} else {
+			// Also update the Custom map entry for playwright with allowed tools list
+			playwrightMCP := map[string]any{
+				"allowed": GetPlaywrightTools(),
+			}
+			if playwrightConfig.Version != "" {
+				playwrightMCP["version"] = playwrightConfig.Version
+			}
+			if len(playwrightConfig.Args) > 0 {
+				playwrightMCP["args"] = playwrightConfig.Args
+			}
 
-		// Update raw map for backward compatibility
-		result.raw["playwright"] = playwrightMCP
+			// Update raw map for backward compatibility
+			result.raw["playwright"] = playwrightMCP
+		}
 	}
 
 	return result
@@ -522,37 +590,43 @@ func (e *CodexEngine) expandNeutralToolsToCodexToolsFromMap(tools map[string]any
 	return result.ToMap()
 }
 
-// renderShellEnvironmentPolicy generates the [shell_environment_policy] section for config.toml
-// This controls which environment variables are passed through to MCP servers for security
-func (e *CodexEngine) renderShellEnvironmentPolicy(yaml *strings.Builder, tools map[string]any, mcpTools []string, workflowData *WorkflowData) {
+func (e *CodexEngine) getShellEnvironmentPolicyVars(tools map[string]any, mcpTools []string) []string {
 	// Collect all environment variables needed by MCP servers
-	envVars := make(map[string]bool)
+	envVars := make(map[string]struct{})
 
 	// Always include core environment variables
-	envVars["PATH"] = true
-	envVars["HOME"] = true
+	envVars["PATH"] = struct{}{}
+	envVars["HOME"] = struct{}{}
 
 	// Add CODEX_API_KEY for authentication
-	envVars["CODEX_API_KEY"] = true
-	envVars["OPENAI_API_KEY"] = true // Fallback for CODEX_API_KEY
+	envVars["CODEX_API_KEY"] = struct{}{}
+	envVars["OPENAI_API_KEY"] = struct{}{} // Fallback for CODEX_API_KEY
 
 	// Check each MCP tool for required environment variables
 	for _, toolName := range mcpTools {
 		switch toolName {
 		case "github":
 			// GitHub MCP server needs GITHUB_PERSONAL_ACCESS_TOKEN
-			envVars["GITHUB_PERSONAL_ACCESS_TOKEN"] = true
+			envVars["GITHUB_PERSONAL_ACCESS_TOKEN"] = struct {
+			}{}
 		case "agentic-workflows":
 			// Agentic workflows MCP server needs GITHUB_TOKEN
-			envVars["GITHUB_TOKEN"] = true
+			envVars["GITHUB_TOKEN"] = struct {
+			}{}
 		case "safe-outputs":
 			// Safe outputs MCP server needs several environment variables
-			envVars["GH_AW_SAFE_OUTPUTS"] = true
-			envVars["GH_AW_ASSETS_BRANCH"] = true
-			envVars["GH_AW_ASSETS_MAX_SIZE_KB"] = true
-			envVars["GH_AW_ASSETS_ALLOWED_EXTS"] = true
-			envVars["GITHUB_REPOSITORY"] = true
-			envVars["GITHUB_SERVER_URL"] = true
+			envVars["GH_AW_SAFE_OUTPUTS"] = struct {
+			}{}
+			envVars["GH_AW_ASSETS_BRANCH"] = struct {
+			}{}
+			envVars["GH_AW_ASSETS_MAX_SIZE_KB"] = struct {
+			}{}
+			envVars["GH_AW_ASSETS_ALLOWED_EXTS"] = struct {
+			}{}
+			envVars["GITHUB_REPOSITORY"] = struct {
+			}{}
+			envVars["GITHUB_SERVER_URL"] = struct {
+			}{}
 		default:
 			// For custom MCP tools, check if they have env configuration
 			if toolValue, ok := tools[toolName]; ok {
@@ -560,7 +634,8 @@ func (e *CodexEngine) renderShellEnvironmentPolicy(yaml *strings.Builder, tools 
 					// Extract environment variable names from env configuration
 					if env, hasEnv := toolConfig["env"].(map[string]any); hasEnv {
 						for envKey := range env {
-							envVars[envKey] = true
+							envVars[envKey] = struct {
+							}{}
 						}
 					}
 				}
@@ -568,18 +643,46 @@ func (e *CodexEngine) renderShellEnvironmentPolicy(yaml *strings.Builder, tools 
 		}
 	}
 
-	// Sort environment variable names for consistent output
 	var sortedEnvVars []string
 	for envVar := range envVars {
 		sortedEnvVars = append(sortedEnvVars, envVar)
 	}
 	sort.Strings(sortedEnvVars)
 
+	// Codex expects regex patterns for shell_environment_policy.include_only, not literal names.
+	// Anchor each variable name to avoid accidental substring matches (for example "PATH" matching "PATH_SUFFIX").
+	var includeOnlyPatterns []string
+	for _, envVar := range sortedEnvVars {
+		includeOnlyPatterns = append(includeOnlyPatterns, "^"+regexp.QuoteMeta(envVar)+"$")
+	}
+	return includeOnlyPatterns
+}
+
+// renderShellEnvironmentPolicy generates the [shell_environment_policy] section for config.toml
+// This controls which environment variables are passed through to MCP servers for security
+func (e *CodexEngine) renderShellEnvironmentPolicy(yaml *strings.Builder, tools map[string]any, mcpTools []string) {
+	sortedEnvVars := e.getShellEnvironmentPolicyVars(tools, mcpTools)
+
 	// Render [shell_environment_policy] section
 	yaml.WriteString("          \n")
 	yaml.WriteString("          [shell_environment_policy]\n")
 	yaml.WriteString("          inherit = \"core\"\n")
 	yaml.WriteString("          include_only = [")
+	for i, envVar := range sortedEnvVars {
+		if i > 0 {
+			yaml.WriteString(", ")
+		}
+		yaml.WriteString("\"" + envVar + "\"")
+	}
+	yaml.WriteString("]\n")
+}
+
+func (e *CodexEngine) renderShellEnvironmentPolicyToml(yaml *strings.Builder, tools map[string]any, mcpTools []string, indent string) {
+	sortedEnvVars := e.getShellEnvironmentPolicyVars(tools, mcpTools)
+
+	yaml.WriteString(indent + "[shell_environment_policy]\n")
+	yaml.WriteString(indent + "inherit = \"core\"\n")
+	yaml.WriteString(indent + "include_only = [")
 	for i, envVar := range sortedEnvVars {
 		if i > 0 {
 			yaml.WriteString(", ")

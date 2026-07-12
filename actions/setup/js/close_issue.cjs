@@ -5,7 +5,11 @@
  * @typedef {import('./types/handler-factory').HandlerFactoryFunction} HandlerFactoryFunction
  */
 
-const { getErrorMessage } = require("./error_helpers.cjs");
+const { resolveTargetRepoConfig, resolveAndValidateRepo } = require("./repo_helpers.cjs");
+const { createAuthenticatedGitHubClient } = require("./handler_auth.cjs");
+const { ERR_NOT_FOUND } = require("./error_codes.cjs");
+const { createCloseEntityHandler, ISSUE_CONFIG } = require("./close_entity_helpers.cjs");
+const { loadTemporaryIdMapFromResolved, resolveRepoIssueTarget } = require("./temporary_id.cjs");
 
 /**
  * Get issue details using REST API
@@ -23,7 +27,7 @@ async function getIssueDetails(github, owner, repo, issueNumber) {
   });
 
   if (!issue) {
-    throw new Error(`Issue #${issueNumber} not found in ${owner}/${repo}`);
+    throw new Error(`${ERR_NOT_FOUND}: Issue #${issueNumber} not found in ${owner}/${repo}`);
   }
 
   return issue;
@@ -55,14 +59,16 @@ async function addIssueComment(github, owner, repo, issueNumber, message) {
  * @param {string} owner - Repository owner
  * @param {string} repo - Repository name
  * @param {number} issueNumber - Issue number
+ * @param {string} [stateReason] - The reason for closing: "COMPLETED", "NOT_PLANNED", or "DUPLICATE"
  * @returns {Promise<{number: number, html_url: string, title: string}>} Issue details
  */
-async function closeIssue(github, owner, repo, issueNumber) {
+async function closeIssue(github, owner, repo, issueNumber, stateReason) {
   const { data: issue } = await github.rest.issues.update({
     owner,
     repo,
     issue_number: issueNumber,
     state: "closed",
+    state_reason: (stateReason || "COMPLETED").toLowerCase(),
   });
 
   return issue;
@@ -74,128 +80,114 @@ async function closeIssue(github, owner, repo, issueNumber) {
  * @type {HandlerFactoryFunction}
  */
 async function main(config = {}) {
-  // Extract configuration
+  const configStateReason = config.state_reason || "COMPLETED";
   const requiredLabels = config.required_labels || [];
   const requiredTitlePrefix = config.required_title_prefix || "";
-  const maxCount = config.max || 10;
-  const comment = config.comment || "";
+  const { defaultTargetRepo, allowedRepos } = resolveTargetRepoConfig(config);
+  const githubClient = await createAuthenticatedGitHubClient(config);
 
-  core.info(`Close issue configuration: max=${maxCount}`);
+  core.info(`Close issue configuration: max=${config.max || 10}, state_reason=${configStateReason}`);
   if (requiredLabels.length > 0) {
     core.info(`Required labels: ${requiredLabels.join(", ")}`);
   }
   if (requiredTitlePrefix) {
     core.info(`Required title prefix: ${requiredTitlePrefix}`);
   }
+  core.info(`Default target repo: ${defaultTargetRepo}`);
+  if (allowedRepos.size > 0) {
+    core.info(`Allowed repos: ${Array.from(allowedRepos).join(", ")}`);
+  }
 
-  // Track how many items we've processed for max limit
-  let processedCount = 0;
+  return createCloseEntityHandler(
+    config,
+    ISSUE_CONFIG,
+    {
+      resolveTarget(item, _config, resolvedTemporaryIds) {
+        // Resolve and validate target repository
+        const repoResult = resolveAndValidateRepo(item, defaultTargetRepo, allowedRepos, "issue");
+        if (!repoResult.success) {
+          return { success: false, error: repoResult.error };
+        }
+        const { repo: entityRepo, repoParts } = repoResult;
 
-  /**
-   * Message handler function that processes a single close_issue message
-   * @param {Object} message - The close_issue message to process
-   * @param {Object} resolvedTemporaryIds - Map of temporary IDs to {repo, number}
-   * @returns {Promise<Object>} Result with success/error status
-   */
-  return async function handleCloseIssue(message, resolvedTemporaryIds) {
-    // Check if we've hit the max limit
-    if (processedCount >= maxCount) {
-      core.warning(`Skipping close_issue: max count of ${maxCount} reached`);
-      return {
-        success: false,
-        error: `Max count of ${maxCount} reached`,
-      };
-    }
+        // Determine issue number - either from explicit field or from context
+        if (item.issue_number !== undefined) {
+          // Try to resolve as temporary ID first, then fall back to integer parsing
+          const tempIdMap = loadTemporaryIdMapFromResolved(resolvedTemporaryIds);
+          const resolvedTarget = resolveRepoIssueTarget(item.issue_number, tempIdMap, repoParts.owner, repoParts.repo);
+          if (resolvedTarget.wasTemporaryId && resolvedTarget.resolved) {
+            const issueNumber = resolvedTarget.resolved.number;
+            core.info(`Resolved temporary ID '${item.issue_number}' to #${issueNumber}`);
+            return { success: true, entityNumber: issueNumber, owner: repoParts.owner, repo: repoParts.repo, entityRepo };
+          } else if (resolvedTarget.wasTemporaryId && !resolvedTarget.resolved) {
+            return {
+              success: false,
+              deferred: true,
+              error: resolvedTarget.errorMessage || `Unresolved temporary ID: ${item.issue_number}`,
+            };
+          }
 
-    processedCount++;
+          // Not a temporary ID - parse as integer
+          const issueNumber = parseInt(String(item.issue_number), 10);
+          if (isNaN(issueNumber)) {
+            return { success: false, error: `Invalid issue number: ${item.issue_number}` };
+          }
+          return { success: true, entityNumber: issueNumber, owner: repoParts.owner, repo: repoParts.repo, entityRepo };
+        }
 
-    const item = message;
+        // Fall back to context issue number
+        const contextIssue = context.payload?.issue?.number;
+        if (!contextIssue) {
+          return { success: false, error: "No issue number available" };
+        }
+        return { success: true, entityNumber: contextIssue, owner: repoParts.owner, repo: repoParts.repo, entityRepo };
+      },
 
-    // Determine issue number
-    let issueNumber;
-    if (item.issue_number !== undefined) {
-      issueNumber = parseInt(String(item.issue_number), 10);
-      if (isNaN(issueNumber)) {
-        core.warning(`Invalid issue number: ${item.issue_number}`);
-        return {
-          success: false,
-          error: `Invalid issue number: ${item.issue_number}`,
-        };
-      }
-    } else {
-      // Use context issue if available
-      const contextIssue = context.payload?.issue?.number;
-      if (!contextIssue) {
-        core.warning("No issue_number provided and not in issue context");
-        return {
-          success: false,
-          error: "No issue number available",
-        };
-      }
-      issueNumber = contextIssue;
-    }
+      getDetails: getIssueDetails,
 
-    try {
-      // Fetch issue details
-      const issue = await getIssueDetails(github, context.repo.owner, context.repo.repo, issueNumber);
+      validateLabels(entity, entityNumber, requiredLabels) {
+        if (requiredLabels.length > 0) {
+          const issueLabels = entity.labels.map(/** @param {any} l */ l => (typeof l === "string" ? l : l.name || ""));
+          const missingLabels = requiredLabels.filter(required => !issueLabels.includes(required));
+          if (missingLabels.length > 0) {
+            return {
+              valid: false,
+              warning: `Issue #${entityNumber} missing required labels: ${missingLabels.join(", ")}`,
+              error: `Missing required labels: ${missingLabels.join(", ")}`,
+            };
+          }
+        }
+        return { valid: true };
+      },
 
-      // Check if already closed
-      if (issue.state === "closed") {
-        core.info(`Issue #${issueNumber} is already closed`);
+      buildCommentBody(sanitizedBody) {
+        // Issues post the sanitized body directly without a workflow footer
+        return sanitizedBody;
+      },
+
+      addComment: addIssueComment,
+
+      closeEntity(github, owner, repo, entityNumber, item) {
+        // Support item-level state_reason override, falling back to config-level default
+        const stateReason = item.state_reason || configStateReason;
+        core.info(`Closing issue #${entityNumber} with state_reason=${stateReason}`);
+        return closeIssue(github, owner, repo, entityNumber, stateReason);
+      },
+
+      continueOnCommentError: false,
+
+      buildSuccessResult(closedEntity, commentResult, wasAlreadyClosed) {
         return {
           success: true,
-          number: issueNumber,
-          alreadyClosed: true,
+          number: closedEntity.number,
+          url: closedEntity.html_url,
+          title: closedEntity.title,
+          alreadyClosed: wasAlreadyClosed,
         };
-      }
-
-      // Validate required labels if configured
-      if (requiredLabels.length > 0) {
-        const issueLabels = issue.labels.map(l => (typeof l === "string" ? l : l.name || ""));
-        const missingLabels = requiredLabels.filter(required => !issueLabels.includes(required));
-        if (missingLabels.length > 0) {
-          core.warning(`Issue #${issueNumber} missing required labels: ${missingLabels.join(", ")}`);
-          return {
-            success: false,
-            error: `Missing required labels: ${missingLabels.join(", ")}`,
-          };
-        }
-      }
-
-      // Validate required title prefix if configured
-      if (requiredTitlePrefix && !issue.title.startsWith(requiredTitlePrefix)) {
-        core.warning(`Issue #${issueNumber} title doesn't start with "${requiredTitlePrefix}"`);
-        return {
-          success: false,
-          error: `Title doesn't start with "${requiredTitlePrefix}"`,
-        };
-      }
-
-      // Add comment if configured
-      if (comment) {
-        await addIssueComment(github, context.repo.owner, context.repo.repo, issueNumber, comment);
-        core.info(`Added comment to issue #${issueNumber}`);
-      }
-
-      // Close the issue
-      const closedIssue = await closeIssue(github, context.repo.owner, context.repo.repo, issueNumber);
-      core.info(`Closed issue #${issueNumber}: ${closedIssue.html_url}`);
-
-      return {
-        success: true,
-        number: issueNumber,
-        url: closedIssue.html_url,
-        title: closedIssue.title,
-      };
-    } catch (error) {
-      const errorMessage = getErrorMessage(error);
-      core.error(`Failed to close issue #${issueNumber}: ${errorMessage}`);
-      return {
-        success: false,
-        error: errorMessage,
-      };
-    }
-  };
+      },
+    },
+    githubClient
+  );
 }
 
 module.exports = { main };

@@ -22,7 +22,7 @@ func TestRepoMemoryConfigDefault(t *testing.T) {
 	}
 
 	compiler := NewCompiler()
-	config, err := compiler.extractRepoMemoryConfig(toolsConfig)
+	config, err := compiler.extractRepoMemoryConfig(toolsConfig, "my-workflow")
 	if err != nil {
 		t.Fatalf("Failed to extract repo-memory config: %v", err)
 	}
@@ -40,12 +40,12 @@ func TestRepoMemoryConfigDefault(t *testing.T) {
 		t.Errorf("Expected ID 'default', got '%s'", memory.ID)
 	}
 
-	if memory.BranchName != "memory/default" {
-		t.Errorf("Expected branch name 'memory/default', got '%s'", memory.BranchName)
+	if memory.BranchName != "memory/my-workflow" {
+		t.Errorf("Expected branch name 'memory/my-workflow', got '%s'", memory.BranchName)
 	}
 
-	if memory.MaxFileSize != 10240 {
-		t.Errorf("Expected max file size 10240, got %d", memory.MaxFileSize)
+	if memory.MaxFileSize != 102400 {
+		t.Errorf("Expected max file size 102400, got %d", memory.MaxFileSize)
 	}
 
 	if memory.MaxFileCount != 100 {
@@ -74,7 +74,7 @@ func TestRepoMemoryConfigObject(t *testing.T) {
 	}
 
 	compiler := NewCompiler()
-	config, err := compiler.extractRepoMemoryConfig(toolsConfig)
+	config, err := compiler.extractRepoMemoryConfig(toolsConfig, "")
 	if err != nil {
 		t.Fatalf("Failed to extract repo-memory config: %v", err)
 	}
@@ -127,7 +127,7 @@ func TestRepoMemoryConfigArray(t *testing.T) {
 	}
 
 	compiler := NewCompiler()
-	config, err := compiler.extractRepoMemoryConfig(toolsConfig)
+	config, err := compiler.extractRepoMemoryConfig(toolsConfig, "")
 	if err != nil {
 		t.Fatalf("Failed to extract repo-memory config: %v", err)
 	}
@@ -183,7 +183,7 @@ func TestRepoMemoryConfigDuplicateIDs(t *testing.T) {
 	}
 
 	compiler := NewCompiler()
-	_, err = compiler.extractRepoMemoryConfig(toolsConfig)
+	_, err = compiler.extractRepoMemoryConfig(toolsConfig, "")
 	if err == nil {
 		t.Fatal("Expected error for duplicate memory IDs, got nil")
 	}
@@ -222,7 +222,7 @@ func TestRepoMemoryStepsGeneration(t *testing.T) {
 	}
 
 	// Check for script call
-	if !strings.Contains(output, "bash /opt/gh-aw/actions/clone_repo_memory_branch.sh") {
+	if !strings.Contains(output, "bash \"${RUNNER_TEMP}/gh-aw/actions/clone_repo_memory_branch.sh\"") {
 		t.Error("Expected clone_repo_memory_branch.sh script call")
 	}
 
@@ -245,60 +245,79 @@ func TestRepoMemoryStepsGeneration(t *testing.T) {
 	}
 }
 
-// TestRepoMemoryPushStepsGeneration tests that push steps are generated correctly
-func TestRepoMemoryPushStepsGeneration(t *testing.T) {
-	config := &RepoMemoryConfig{
-		Memories: []RepoMemoryEntry{
-			{
-				ID:           "default",
-				BranchName:   "memory/default",
-				MaxFileSize:  10240,
-				MaxFileCount: 100,
+// TestGenerateRepoMemoryArtifactUpload tests that the artifact upload steps are generated correctly,
+// including the sanitize step that appears before each upload step.
+func TestGenerateRepoMemoryArtifactUpload(t *testing.T) {
+	tests := []struct {
+		name              string
+		memory            RepoMemoryEntry
+		wantSanitizeLabel string
+	}{
+		{
+			name: "non-wiki memory",
+			memory: RepoMemoryEntry{
+				ID:         "default",
+				BranchName: "memory/default",
+				Wiki:       false,
 			},
+			wantSanitizeLabel: "repo-memory",
+		},
+		{
+			name: "wiki memory",
+			memory: RepoMemoryEntry{
+				ID:         "notes",
+				BranchName: "memory/notes",
+				Wiki:       true,
+			},
+			wantSanitizeLabel: "wiki-memory",
 		},
 	}
 
-	data := &WorkflowData{
-		RepoMemoryConfig: config,
-	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config := &RepoMemoryConfig{
+				Memories: []RepoMemoryEntry{tt.memory},
+			}
+			data := &WorkflowData{
+				RepoMemoryConfig: config,
+			}
 
-	var builder strings.Builder
-	generateRepoMemoryPushSteps(&builder, data)
+			var builder strings.Builder
+			generateRepoMemoryArtifactUpload(&builder, data, getActionPin)
+			output := builder.String()
 
-	output := builder.String()
+			sanitizeName := "Sanitize " + tt.wantSanitizeLabel + " filenames (" + tt.memory.ID + ")"
+			uploadName := "Upload " + tt.wantSanitizeLabel + " artifact (" + tt.memory.ID + ")"
 
-	// Check for push step
-	if !strings.Contains(output, "Push repo-memory changes (default)") {
-		t.Error("Expected push step for repo-memory")
-	}
+			// Both steps must be present
+			assert.Contains(t, output, sanitizeName, "Should contain sanitize step")
+			assert.Contains(t, output, uploadName, "Should contain upload step")
 
-	// Check for if: always()
-	if !strings.Contains(output, "if: always()") {
-		t.Error("Expected always() condition")
-	}
+			// Sanitize step must appear before the upload step
+			sanitizePos := strings.Index(output, sanitizeName)
+			uploadPos := strings.Index(output, uploadName)
+			assert.Less(t, sanitizePos, uploadPos, "Sanitize step should appear before upload step")
 
-	// Check for git commit
-	if !strings.Contains(output, "git commit") {
-		t.Error("Expected git commit command")
-	}
+			// Sanitize step must have continue-on-error: true so a rename failure
+			// does not block the artifact upload. Verify it appears between
+			// "if: always()" and "env:" (correct position in YAML step structure).
+			sanitizeSection := output[sanitizePos:uploadPos]
+			ifPos := strings.Index(sanitizeSection, "if: always()")
+			continuePos := strings.Index(sanitizeSection, "continue-on-error: true")
+			envPos := strings.Index(sanitizeSection, "env:")
+			require.Greater(t, continuePos, -1, "Sanitize step should have continue-on-error: true")
+			assert.Greater(t, continuePos, ifPos,
+				"continue-on-error should appear after if: always()")
+			assert.Less(t, continuePos, envPos,
+				"continue-on-error should appear before env:")
 
-	// Check for git push
-	if !strings.Contains(output, "git push") {
-		t.Error("Expected git push command")
-	}
-
-	// Check for merge strategy
-	if !strings.Contains(output, "-X ours") {
-		t.Error("Expected ours merge strategy")
-	}
-
-	// Check for validation
-	if !strings.Contains(output, "Check file sizes") {
-		t.Error("Expected file size validation")
-	}
-
-	if !strings.Contains(output, "Check file count") {
-		t.Error("Expected file count validation")
+			// Sanitize step must set MEMORY_DIR and call the script
+			expectedDir := "/tmp/gh-aw/repo-memory/" + tt.memory.ID
+			assert.Contains(t, sanitizeSection, "MEMORY_DIR: "+expectedDir,
+				"Sanitize step should set MEMORY_DIR env var")
+			assert.Contains(t, sanitizeSection, "sanitize_repo_memory_filenames.sh",
+				"Sanitize step should call sanitize_repo_memory_filenames.sh")
+		})
 	}
 }
 
@@ -314,38 +333,22 @@ func TestRepoMemoryPromptGeneration(t *testing.T) {
 		},
 	}
 
-	var builder strings.Builder
-	generateRepoMemoryPromptSection(&builder, config)
+	section := buildRepoMemoryPromptSection(config)
 
-	output := builder.String()
+	require.NotNil(t, section, "Expected non-nil prompt section")
+	assert.True(t, section.IsFile, "Should use template file")
+	assert.Equal(t, repoMemoryPromptFile, section.Content, "Should reference repo memory prompt file")
+	require.NotNil(t, section.EnvVars, "Should have environment variables")
 
-	// Check for prompt header
-	if !strings.Contains(output, "## Repo Memory Available") {
-		t.Error("Expected repo memory header")
-	}
+	// Check for prompt header key
+	assert.Equal(t, "/tmp/gh-aw/repo-memory/default/", section.EnvVars["GH_AW_MEMORY_DIR"], "Should have correct memory directory")
 
 	// Check for description
-	if !strings.Contains(output, "Persistent memory for agent state") {
-		t.Error("Expected custom description")
-	}
+	assert.Equal(t, " Persistent memory for agent state", section.EnvVars["GH_AW_MEMORY_DESCRIPTION"], "Expected custom description with leading space")
 
 	// Check for key information
-	if !strings.Contains(output, "Read/Write Access") {
-		t.Error("Expected read/write access information")
-	}
-
-	if !strings.Contains(output, "Git Branch Storage") {
-		t.Error("Expected git branch storage information")
-	}
-
-	if !strings.Contains(output, "Automatic Push") {
-		t.Error("Expected automatic push information")
-	}
-
-	// Check for examples
-	if !strings.Contains(output, "notes.md") {
-		t.Error("Expected example file")
-	}
+	assert.Equal(t, "memory/default", section.EnvVars["GH_AW_MEMORY_BRANCH_NAME"], "Should have correct branch name")
+	assert.Equal(t, " of the current repository", section.EnvVars["GH_AW_MEMORY_TARGET_REPO"], "Should default to current repository")
 }
 
 // TestRepoMemoryMaxFileSizeValidation tests max-file-size boundary validation
@@ -411,7 +414,7 @@ func TestRepoMemoryMaxFileSizeValidation(t *testing.T) {
 			}
 
 			compiler := NewCompiler()
-			config, err := compiler.extractRepoMemoryConfig(toolsConfig)
+			config, err := compiler.extractRepoMemoryConfig(toolsConfig, "")
 
 			if tt.wantError {
 				if err == nil {
@@ -481,7 +484,7 @@ func TestRepoMemoryMaxFileSizeValidationArray(t *testing.T) {
 			}
 
 			compiler := NewCompiler()
-			config, err := compiler.extractRepoMemoryConfig(toolsConfig)
+			config, err := compiler.extractRepoMemoryConfig(toolsConfig, "")
 
 			if tt.wantError {
 				if err == nil {
@@ -570,7 +573,7 @@ func TestRepoMemoryMaxFileCountValidation(t *testing.T) {
 			}
 
 			compiler := NewCompiler()
-			config, err := compiler.extractRepoMemoryConfig(toolsConfig)
+			config, err := compiler.extractRepoMemoryConfig(toolsConfig, "")
 
 			if tt.wantError {
 				if err == nil {
@@ -640,7 +643,7 @@ func TestRepoMemoryMaxFileCountValidationArray(t *testing.T) {
 			}
 
 			compiler := NewCompiler()
-			config, err := compiler.extractRepoMemoryConfig(toolsConfig)
+			config, err := compiler.extractRepoMemoryConfig(toolsConfig, "")
 
 			if tt.wantError {
 				if err == nil {
@@ -660,6 +663,175 @@ func TestRepoMemoryMaxFileCountValidationArray(t *testing.T) {
 				}
 				if config.Memories[0].MaxFileCount != tt.maxFileCount {
 					t.Errorf("Expected max file count %d, got %d", tt.maxFileCount, config.Memories[0].MaxFileCount)
+				}
+			}
+		})
+	}
+}
+
+// TestRepoMemoryMaxPatchSizeDefault tests that max-patch-size defaults to 10KB
+func TestRepoMemoryMaxPatchSizeDefault(t *testing.T) {
+	toolsMap := map[string]any{
+		"repo-memory": true,
+	}
+
+	toolsConfig, err := ParseToolsConfig(toolsMap)
+	require.NoError(t, err, "Should parse tools config")
+
+	compiler := NewCompiler()
+	config, err := compiler.extractRepoMemoryConfig(toolsConfig, "my-workflow")
+	require.NoError(t, err, "Should extract repo-memory config")
+	require.NotNil(t, config, "Config should not be nil")
+	require.Len(t, config.Memories, 1, "Should have 1 memory")
+
+	assert.Equal(t, 10240, config.Memories[0].MaxPatchSize, "Default max patch size should be 10240 bytes (10KB)")
+}
+
+// TestRepoMemoryMaxPatchSizeValidation tests max-patch-size boundary validation
+func TestRepoMemoryMaxPatchSizeValidation(t *testing.T) {
+	tests := []struct {
+		name         string
+		maxPatchSize int
+		wantError    bool
+		errorText    string
+	}{
+		{
+			name:         "valid minimum size (1 byte)",
+			maxPatchSize: 1,
+			wantError:    false,
+		},
+		{
+			name:         "valid maximum size (1048576 bytes = 1MB)",
+			maxPatchSize: 1048576,
+			wantError:    false,
+		},
+		{
+			name:         "valid old maximum size (102400 bytes = 100KB)",
+			maxPatchSize: 102400,
+			wantError:    false,
+		},
+		{
+			name:         "valid default size (10240 bytes)",
+			maxPatchSize: 10240,
+			wantError:    false,
+		},
+		{
+			name:         "valid custom size (51200 bytes = 50KB)",
+			maxPatchSize: 51200,
+			wantError:    false,
+		},
+		{
+			name:         "valid large size (512000 bytes = 500KB)",
+			maxPatchSize: 512000,
+			wantError:    false,
+		},
+		{
+			name:         "invalid zero size",
+			maxPatchSize: 0,
+			wantError:    true,
+			errorText:    "max-patch-size must be between 1 and 1048576, got 0",
+		},
+		{
+			name:         "invalid negative size",
+			maxPatchSize: -1,
+			wantError:    true,
+			errorText:    "max-patch-size must be between 1 and 1048576, got -1",
+		},
+		{
+			name:         "invalid size exceeds maximum",
+			maxPatchSize: 1048577,
+			wantError:    true,
+			errorText:    "max-patch-size must be between 1 and 1048576, got 1048577",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			toolsMap := map[string]any{
+				"repo-memory": map[string]any{
+					"max-patch-size": tt.maxPatchSize,
+				},
+			}
+
+			toolsConfig, err := ParseToolsConfig(toolsMap)
+			require.NoError(t, err, "Should parse tools config")
+
+			compiler := NewCompiler()
+			config, err := compiler.extractRepoMemoryConfig(toolsConfig, "")
+
+			if tt.wantError {
+				require.Error(t, err, "Should return an error")
+				if err != nil {
+					assert.Contains(t, err.Error(), tt.errorText, "Error message should match")
+				}
+			} else {
+				require.NoError(t, err, "Should not return an error")
+				if config != nil && len(config.Memories) > 0 {
+					assert.Equal(t, tt.maxPatchSize, config.Memories[0].MaxPatchSize, "MaxPatchSize should match")
+				}
+			}
+		})
+	}
+}
+
+// TestRepoMemoryMaxPatchSizeValidationArray tests max-patch-size validation in array notation
+func TestRepoMemoryMaxPatchSizeValidationArray(t *testing.T) {
+	tests := []struct {
+		name         string
+		maxPatchSize int
+		wantError    bool
+		errorText    string
+	}{
+		{
+			name:         "valid size in array",
+			maxPatchSize: 10240,
+			wantError:    false,
+		},
+		{
+			name:         "valid large size in array (500KB)",
+			maxPatchSize: 512000,
+			wantError:    false,
+		},
+		{
+			name:         "invalid size in array (zero)",
+			maxPatchSize: 0,
+			wantError:    true,
+			errorText:    "max-patch-size must be between 1 and 1048576, got 0",
+		},
+		{
+			name:         "invalid size in array (exceeds max)",
+			maxPatchSize: 1048577,
+			wantError:    true,
+			errorText:    "max-patch-size must be between 1 and 1048576, got 1048577",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			toolsMap := map[string]any{
+				"repo-memory": []any{
+					map[string]any{
+						"id":             "test",
+						"max-patch-size": tt.maxPatchSize,
+					},
+				},
+			}
+
+			toolsConfig, err := ParseToolsConfig(toolsMap)
+			require.NoError(t, err, "Should parse tools config")
+
+			compiler := NewCompiler()
+			config, err := compiler.extractRepoMemoryConfig(toolsConfig, "")
+
+			if tt.wantError {
+				require.Error(t, err, "Should return an error")
+				if err != nil {
+					assert.Contains(t, err.Error(), tt.errorText, "Error message should match")
+				}
+			} else {
+				require.NoError(t, err, "Should not return an error")
+				if config != nil && len(config.Memories) > 0 {
+					assert.Equal(t, tt.maxPatchSize, config.Memories[0].MaxPatchSize, "MaxPatchSize should match")
 				}
 			}
 		})
@@ -794,7 +966,7 @@ func TestBranchPrefixInConfig(t *testing.T) {
 	require.NoError(t, err, "Failed to parse tools config")
 
 	compiler := NewCompiler()
-	config, err := compiler.extractRepoMemoryConfig(toolsConfig)
+	config, err := compiler.extractRepoMemoryConfig(toolsConfig, "my-workflow")
 	require.NoError(t, err, "Failed to extract repo-memory config")
 	require.NotNil(t, config, "Expected non-nil config")
 
@@ -802,7 +974,7 @@ func TestBranchPrefixInConfig(t *testing.T) {
 	assert.Len(t, config.Memories, 1, "Expected 1 memory")
 
 	memory := config.Memories[0]
-	assert.Equal(t, "campaigns/default", memory.BranchName, "Expected branch name 'campaigns/default'")
+	assert.Equal(t, "campaigns/my-workflow", memory.BranchName, "Expected branch name 'campaigns/my-workflow'")
 }
 
 // TestBranchPrefixInArrayConfig tests branch-prefix in array configuration
@@ -823,7 +995,7 @@ func TestBranchPrefixInArrayConfig(t *testing.T) {
 	require.NoError(t, err, "Failed to parse tools config")
 
 	compiler := NewCompiler()
-	config, err := compiler.extractRepoMemoryConfig(toolsConfig)
+	config, err := compiler.extractRepoMemoryConfig(toolsConfig, "")
 	require.NoError(t, err, "Failed to extract repo-memory config")
 	require.NotNil(t, config, "Expected non-nil config")
 
@@ -848,7 +1020,7 @@ func TestBranchPrefixWithExplicitBranchName(t *testing.T) {
 	require.NoError(t, err, "Failed to parse tools config")
 
 	compiler := NewCompiler()
-	config, err := compiler.extractRepoMemoryConfig(toolsConfig)
+	config, err := compiler.extractRepoMemoryConfig(toolsConfig, "")
 	require.NoError(t, err, "Failed to extract repo-memory config")
 	require.NotNil(t, config, "Expected non-nil config")
 
@@ -882,9 +1054,493 @@ func TestInvalidBranchPrefixRejectsConfig(t *testing.T) {
 			require.NoError(t, err, "Failed to parse tools config")
 
 			compiler := NewCompiler()
-			config, err := compiler.extractRepoMemoryConfig(toolsConfig)
+			config, err := compiler.extractRepoMemoryConfig(toolsConfig, "")
 			require.Error(t, err, "Expected error for invalid branch-prefix: %s", tt.prefix)
 			assert.Nil(t, config, "Expected nil config on error")
 		})
 	}
+}
+
+// TestRepoMemoryWikiObjectConfig tests that wiki:true in object config works correctly
+func TestRepoMemoryWikiObjectConfig(t *testing.T) {
+	toolsMap := map[string]any{
+		"repo-memory": map[string]any{
+			"wiki": true,
+		},
+	}
+
+	toolsConfig, err := ParseToolsConfig(toolsMap)
+	require.NoError(t, err, "Failed to parse tools config")
+
+	compiler := NewCompiler()
+	config, err := compiler.extractRepoMemoryConfig(toolsConfig, "my-workflow")
+	require.NoError(t, err, "Failed to extract repo-memory config")
+	require.NotNil(t, config, "Expected non-nil config")
+	require.Len(t, config.Memories, 1, "Expected 1 memory")
+
+	memory := config.Memories[0]
+	assert.True(t, memory.Wiki, "Expected wiki to be true")
+	assert.Equal(t, "master", memory.BranchName, "Wiki mode should default to master branch")
+	assert.False(t, memory.CreateOrphan, "Wiki mode should disable create-orphan")
+}
+
+// TestRepoMemoryWikiArrayConfig tests that wiki:true in array config works correctly
+func TestRepoMemoryWikiArrayConfig(t *testing.T) {
+	toolsMap := map[string]any{
+		"repo-memory": []any{
+			map[string]any{
+				"id":   "wiki-memory",
+				"wiki": true,
+			},
+		},
+	}
+
+	toolsConfig, err := ParseToolsConfig(toolsMap)
+	require.NoError(t, err, "Failed to parse tools config")
+
+	compiler := NewCompiler()
+	config, err := compiler.extractRepoMemoryConfig(toolsConfig, "my-workflow")
+	require.NoError(t, err, "Failed to extract repo-memory config")
+	require.NotNil(t, config, "Expected non-nil config")
+	require.Len(t, config.Memories, 1, "Expected 1 memory")
+
+	memory := config.Memories[0]
+	assert.Equal(t, "wiki-memory", memory.ID, "Expected correct memory ID")
+	assert.True(t, memory.Wiki, "Expected wiki to be true")
+	assert.Equal(t, "master", memory.BranchName, "Wiki mode should default to master branch")
+	assert.False(t, memory.CreateOrphan, "Wiki mode should disable create-orphan")
+}
+
+// TestRepoMemoryWikiCustomBranchName tests that wiki mode respects an explicit branch-name
+func TestRepoMemoryWikiCustomBranchName(t *testing.T) {
+	toolsMap := map[string]any{
+		"repo-memory": map[string]any{
+			"wiki":        true,
+			"branch-name": "custom-branch",
+		},
+	}
+
+	toolsConfig, err := ParseToolsConfig(toolsMap)
+	require.NoError(t, err, "Failed to parse tools config")
+
+	compiler := NewCompiler()
+	config, err := compiler.extractRepoMemoryConfig(toolsConfig, "")
+	require.NoError(t, err, "Failed to extract repo-memory config")
+	require.NotNil(t, config, "Expected non-nil config")
+
+	memory := config.Memories[0]
+	assert.True(t, memory.Wiki, "Expected wiki to be true")
+	assert.Equal(t, "custom-branch", memory.BranchName, "Wiki mode should respect explicit branch-name")
+}
+
+// TestRepoMemoryWikiStepsGeneration tests that wiki:true appends .wiki to TARGET_REPO
+func TestRepoMemoryWikiStepsGeneration(t *testing.T) {
+	config := &RepoMemoryConfig{
+		Memories: []RepoMemoryEntry{
+			{
+				ID:         "default",
+				BranchName: "master",
+				Wiki:       true,
+			},
+		},
+	}
+
+	data := &WorkflowData{
+		RepoMemoryConfig: config,
+	}
+
+	var builder strings.Builder
+	generateRepoMemorySteps(&builder, data)
+
+	output := builder.String()
+	assert.Contains(t, output, "TARGET_REPO: ${{ github.repository }}.wiki",
+		"Wiki mode should append .wiki to TARGET_REPO")
+	assert.Contains(t, output, "- name: Clone wiki-memory branch (default)",
+		"Wiki mode should use wiki-memory step name")
+}
+
+// TestRepoMemoryWikiStepsWithTargetRepo tests wiki mode with explicit target-repo
+func TestRepoMemoryWikiStepsWithTargetRepo(t *testing.T) {
+	config := &RepoMemoryConfig{
+		Memories: []RepoMemoryEntry{
+			{
+				ID:         "default",
+				BranchName: "master",
+				TargetRepo: "myorg/myrepo",
+				Wiki:       true,
+			},
+		},
+	}
+
+	data := &WorkflowData{
+		RepoMemoryConfig: config,
+	}
+
+	var builder strings.Builder
+	generateRepoMemorySteps(&builder, data)
+
+	output := builder.String()
+	assert.Contains(t, output, "TARGET_REPO: myorg/myrepo.wiki",
+		"Wiki mode should append .wiki to explicit target-repo")
+	assert.Contains(t, output, "- name: Clone wiki-memory branch (default)",
+		"Wiki mode should use wiki-memory step name")
+}
+
+// TestRepoMemoryWikiPromptSection tests that wiki mode injects wiki note into prompt
+func TestRepoMemoryWikiPromptSection(t *testing.T) {
+	config := &RepoMemoryConfig{
+		Memories: []RepoMemoryEntry{
+			{
+				ID:         "default",
+				BranchName: "master",
+				Wiki:       true,
+			},
+		},
+	}
+
+	section := buildRepoMemoryPromptSection(config)
+
+	require.NotNil(t, section, "Expected non-nil prompt section")
+	require.NotNil(t, section.EnvVars, "Expected env vars")
+
+	wikiNote := section.EnvVars["GH_AW_WIKI_NOTE"]
+	assert.NotEmpty(t, wikiNote, "Wiki mode should set GH_AW_WIKI_NOTE")
+	assert.Contains(t, wikiNote, "GitHub Wiki", "Wiki note should mention GitHub Wiki")
+	assert.Contains(t, wikiNote, "Markdown", "Wiki note should mention Markdown syntax")
+}
+
+// TestRepoMemoryNonWikiPromptSection tests that non-wiki mode uses empty string expression for wiki note
+func TestRepoMemoryNonWikiPromptSection(t *testing.T) {
+	config := &RepoMemoryConfig{
+		Memories: []RepoMemoryEntry{
+			{
+				ID:         "default",
+				BranchName: "memory/default",
+			},
+		},
+	}
+
+	section := buildRepoMemoryPromptSection(config)
+
+	require.NotNil(t, section, "Expected non-nil prompt section")
+	require.NotNil(t, section.EnvVars, "Expected env vars")
+
+	wikiNote := section.EnvVars["GH_AW_WIKI_NOTE"]
+	// Non-wiki mode should use a GitHub expression that evaluates to empty string.
+	// This ensures __GH_AW_WIKI_NOTE__ is always substituted via expression interpolation.
+	assert.Equal(t, ghaEmptyStringExpr, wikiNote, "Non-wiki mode should use empty string expression for GH_AW_WIKI_NOTE")
+}
+
+// TestRepoMemoryWikiPushAllowedRepos tests that wiki mode sets REPO_MEMORY_ALLOWED_REPOS
+// in the push step so the push script accepts the .wiki repo as a valid target.
+func TestRepoMemoryWikiPushAllowedRepos(t *testing.T) {
+	config := &RepoMemoryConfig{
+		Memories: []RepoMemoryEntry{
+			{
+				ID:         "default",
+				BranchName: "master",
+				Wiki:       true,
+			},
+		},
+	}
+
+	data := &WorkflowData{
+		RepoMemoryConfig: config,
+	}
+
+	compiler := NewCompiler()
+	pushJob, err := compiler.buildPushRepoMemoryJob(data, false)
+	require.NoError(t, err, "Should build push job without error")
+	require.NotNil(t, pushJob, "Should produce a push job")
+
+	pushJobOutput := strings.Join(pushJob.Steps, "\n")
+	assert.Contains(t, pushJobOutput, "REPO_MEMORY_ALLOWED_REPOS: ${{ github.repository }}.wiki",
+		"Wiki push step should pre-populate allowed repos with the wiki repo")
+}
+
+// TestRepoMemoryNonWikiPushNoAllowedRepos tests that non-wiki mode does NOT set REPO_MEMORY_ALLOWED_REPOS
+func TestRepoMemoryNonWikiPushNoAllowedRepos(t *testing.T) {
+	config := &RepoMemoryConfig{
+		Memories: []RepoMemoryEntry{
+			{
+				ID:         "default",
+				BranchName: "memory/default",
+			},
+		},
+	}
+
+	data := &WorkflowData{
+		RepoMemoryConfig: config,
+	}
+
+	compiler := NewCompiler()
+	pushJob, err := compiler.buildPushRepoMemoryJob(data, false)
+	require.NoError(t, err, "Should build push job without error")
+	require.NotNil(t, pushJob, "Should produce a push job")
+
+	pushJobOutput := strings.Join(pushJob.Steps, "\n")
+	assert.NotContains(t, pushJobOutput, "REPO_MEMORY_ALLOWED_REPOS",
+		"Non-wiki push step should not set REPO_MEMORY_ALLOWED_REPOS")
+}
+
+// TestBuildPushRepoMemoryConcurrencyGroup verifies that the concurrency group key is scoped
+// to the actual branch targets, so workflows pushing to different memory branches do not
+// contend with each other.
+func TestBuildPushRepoMemoryConcurrencyGroup(t *testing.T) {
+	tests := []struct {
+		name     string
+		memories []RepoMemoryEntry
+		expected string
+	}{
+		{
+			name: "single memory uses branch name in key",
+			memories: []RepoMemoryEntry{
+				{ID: "default", BranchName: "memory/daily-news"},
+			},
+			expected: "push-repo-memory-${{ github.repository }}|memory/daily-news",
+		},
+		{
+			name: "multiple memories sorted for deterministic key",
+			memories: []RepoMemoryEntry{
+				{ID: "b", BranchName: "memory/workflow-b"},
+				{ID: "a", BranchName: "memory/workflow-a"},
+			},
+			expected: "push-repo-memory-${{ github.repository }}|memory/workflow-a|memory/workflow-b",
+		},
+		{
+			name: "non-default target repo is prefixed to branch",
+			memories: []RepoMemoryEntry{
+				{ID: "default", BranchName: "memory/shared", TargetRepo: "other-org/other-repo"},
+			},
+			expected: "push-repo-memory-${{ github.repository }}|other-org/other-repo:memory/shared",
+		},
+		{
+			name: "mix of default and custom target repos",
+			memories: []RepoMemoryEntry{
+				{ID: "local", BranchName: "memory/local"},
+				{ID: "remote", BranchName: "memory/remote", TargetRepo: "other-org/other-repo"},
+			},
+			expected: "push-repo-memory-${{ github.repository }}|memory/local|other-org/other-repo:memory/remote",
+		},
+		{
+			name: "branches with hyphens use pipe separator in key",
+			memories: []RepoMemoryEntry{
+				{ID: "a", BranchName: "memory/workflow-a"},
+				{ID: "b", BranchName: "memory/workflow-b"},
+			},
+			// This expectation documents the current use of "|" as the list separator in the key.
+			// If the concurrency key encoding changes (e.g., different delimiter or encoding scheme),
+			// update this test to match the new encoding strategy.
+			expected: "push-repo-memory-${{ github.repository }}|memory/workflow-a|memory/workflow-b",
+		},
+		{
+			name: "pipe in branch name is percent-encoded so the separator stays unambiguous",
+			memories: []RepoMemoryEntry{
+				{ID: "unusual", BranchName: "memory/foo|bar"},
+			},
+			expected: "push-repo-memory-${{ github.repository }}|memory/foo%7Cbar",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := buildPushRepoMemoryConcurrencyGroup(tt.memories)
+			assert.Equal(t, tt.expected, got, "Concurrency group key should match expected value")
+		})
+	}
+}
+
+// TestPushRepoMemoryJobConcurrencyKey verifies that buildPushRepoMemoryJob sets a concurrency
+// key scoped to the actual memory branch rather than a repo-wide key.
+func TestPushRepoMemoryJobConcurrencyKey(t *testing.T) {
+	data := &WorkflowData{
+		RepoMemoryConfig: &RepoMemoryConfig{
+			Memories: []RepoMemoryEntry{
+				{ID: "default", BranchName: "memory/my-workflow"},
+			},
+		},
+	}
+
+	compiler := NewCompiler()
+	pushJob, err := compiler.buildPushRepoMemoryJob(data, false)
+	require.NoError(t, err, "Should build push job without error")
+	require.NotNil(t, pushJob, "Should produce a push job")
+
+	assert.Contains(t, pushJob.Concurrency, "memory/my-workflow",
+		"Concurrency key should include the memory branch name")
+	// Ensure the old repo-wide-only key is not used
+	assert.NotContains(t, pushJob.Concurrency, "push-repo-memory-${{ github.repository }}\"",
+		"Concurrency key should not be the old repo-wide-only key format")
+}
+
+// TestPushRepoMemoryJobConditionGatesOnAgentNotSkipped verifies that the push_repo_memory
+// job condition uses needs.agent.result != 'skipped' and !cancelled() so the job does not
+// run on no-op workflow invocations (e.g. bot comments where pre_activation is skipped)
+// or after workflow cancellation.
+func TestPushRepoMemoryJobConditionGatesOnAgentNotSkipped(t *testing.T) {
+	data := &WorkflowData{
+		RepoMemoryConfig: &RepoMemoryConfig{
+			Memories: []RepoMemoryEntry{
+				{ID: "default", BranchName: "memory/my-workflow"},
+			},
+		},
+	}
+
+	compiler := NewCompiler()
+
+	t.Run("without threat detection", func(t *testing.T) {
+		pushJob, err := compiler.buildPushRepoMemoryJob(data, false)
+		require.NoError(t, err, "Should build push job without error")
+		require.NotNil(t, pushJob, "Should produce a push job")
+
+		assert.Equal(t,
+			"always() && (!cancelled()) && needs.agent.result == 'success'",
+			pushJob.If,
+			"Condition should use always() && (!cancelled()) && agent == 'success'",
+		)
+	})
+
+	t.Run("with threat detection", func(t *testing.T) {
+		pushJob, err := compiler.buildPushRepoMemoryJob(data, true)
+		require.NoError(t, err, "Should build push job without error")
+		require.NotNil(t, pushJob, "Should produce a push job")
+
+		assert.Contains(t, pushJob.If, "always()",
+			"Condition should contain always()")
+		assert.Contains(t, pushJob.If, "!cancelled()",
+			"Condition should contain !cancelled() to prevent running after cancellation")
+		assert.Contains(t, pushJob.If, "needs.agent.result == 'success'",
+			"Condition should check agent result == 'success'")
+		assert.Contains(t, pushJob.If, "needs.detection.result",
+			"Condition should still check detection result when threat detection is enabled")
+		assert.NotContains(t, pushJob.If, "needs.agent.result != 'skipped'",
+			"Condition should NOT use != 'skipped' for agent check")
+	})
+}
+
+// TestRepoMemoryFormatJSONObjectConfig tests that format-json is parsed in object notation
+func TestRepoMemoryFormatJSONObjectConfig(t *testing.T) {
+	toolsMap := map[string]any{
+		"repo-memory": map[string]any{
+			"branch-name": "memory/notes",
+			"format-json": true,
+		},
+	}
+
+	toolsConfig, err := ParseToolsConfig(toolsMap)
+	require.NoError(t, err, "Failed to parse tools config")
+
+	compiler := NewCompiler()
+	config, err := compiler.extractRepoMemoryConfig(toolsConfig, "")
+	require.NoError(t, err, "Failed to extract repo-memory config")
+	require.NotNil(t, config)
+	require.Len(t, config.Memories, 1)
+
+	memory := config.Memories[0]
+	assert.True(t, memory.FormatJSON, "Expected format-json to be true")
+}
+
+// TestRepoMemoryFormatJSONObjectConfigFalse tests that format-json defaults to false in object notation
+func TestRepoMemoryFormatJSONObjectConfigFalse(t *testing.T) {
+	toolsMap := map[string]any{
+		"repo-memory": map[string]any{
+			"branch-name": "memory/notes",
+		},
+	}
+
+	toolsConfig, err := ParseToolsConfig(toolsMap)
+	require.NoError(t, err, "Failed to parse tools config")
+
+	compiler := NewCompiler()
+	config, err := compiler.extractRepoMemoryConfig(toolsConfig, "")
+	require.NoError(t, err, "Failed to extract repo-memory config")
+	require.NotNil(t, config)
+	require.Len(t, config.Memories, 1)
+
+	memory := config.Memories[0]
+	assert.False(t, memory.FormatJSON, "Expected format-json to be false by default")
+}
+
+// TestRepoMemoryFormatJSONArrayConfig tests that format-json is parsed in array notation
+func TestRepoMemoryFormatJSONArrayConfig(t *testing.T) {
+	toolsMap := map[string]any{
+		"repo-memory": []any{
+			map[string]any{
+				"id":          "notes",
+				"branch-name": "memory/notes",
+				"format-json": true,
+			},
+			map[string]any{
+				"id":          "logs",
+				"branch-name": "memory/logs",
+			},
+		},
+	}
+
+	toolsConfig, err := ParseToolsConfig(toolsMap)
+	require.NoError(t, err, "Failed to parse tools config")
+
+	compiler := NewCompiler()
+	config, err := compiler.extractRepoMemoryConfig(toolsConfig, "")
+	require.NoError(t, err, "Failed to extract repo-memory config")
+	require.NotNil(t, config)
+	require.Len(t, config.Memories, 2)
+
+	assert.True(t, config.Memories[0].FormatJSON, "Expected notes memory to have format-json=true")
+	assert.False(t, config.Memories[1].FormatJSON, "Expected logs memory to have format-json=false by default")
+}
+
+// TestRepoMemoryFormatJSONPushStepEnvVar tests that FORMAT_JSON env var is emitted in push steps
+func TestRepoMemoryFormatJSONPushStepEnvVar(t *testing.T) {
+	t.Run("format-json=true emits FORMAT_JSON env var", func(t *testing.T) {
+		config := &RepoMemoryConfig{
+			Memories: []RepoMemoryEntry{
+				{
+					ID:           "default",
+					BranchName:   "memory/default",
+					MaxFileSize:  102400,
+					MaxFileCount: 100,
+					MaxPatchSize: 10240,
+					CreateOrphan: true,
+					FormatJSON:   true,
+				},
+			},
+		}
+		data := &WorkflowData{RepoMemoryConfig: config}
+
+		compiler := NewCompiler()
+		pushJob, err := compiler.buildPushRepoMemoryJob(data, false)
+		require.NoError(t, err)
+		require.NotNil(t, pushJob)
+
+		pushJobOutput := strings.Join(pushJob.Steps, "\n")
+		assert.Contains(t, pushJobOutput, "FORMAT_JSON: 'true'",
+			"Push step should include FORMAT_JSON env var when format-json is true")
+	})
+
+	t.Run("format-json=false omits FORMAT_JSON env var", func(t *testing.T) {
+		config := &RepoMemoryConfig{
+			Memories: []RepoMemoryEntry{
+				{
+					ID:           "default",
+					BranchName:   "memory/default",
+					MaxFileSize:  102400,
+					MaxFileCount: 100,
+					MaxPatchSize: 10240,
+					CreateOrphan: true,
+					FormatJSON:   false,
+				},
+			},
+		}
+		data := &WorkflowData{RepoMemoryConfig: config}
+
+		compiler := NewCompiler()
+		pushJob, err := compiler.buildPushRepoMemoryJob(data, false)
+		require.NoError(t, err)
+		require.NotNil(t, pushJob)
+
+		pushJobOutput := strings.Join(pushJob.Steps, "\n")
+		assert.NotContains(t, pushJobOutput, "FORMAT_JSON",
+			"Push step should NOT include FORMAT_JSON env var when format-json is false")
+	})
 }

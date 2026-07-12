@@ -4,6 +4,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/github/gh-aw/pkg/testutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -52,18 +52,36 @@ func TestMCPServer_ErrorCodes_InvalidParams(t *testing.T) {
 			Arguments: map[string]any{}, // Missing required workflows
 		}
 
-		_, err := session.CallTool(ctx, params)
-		if err == nil {
+		result, err := session.CallTool(ctx, params)
+		if err != nil {
+			// Protocol error (older SDK behavior)
+			errMsg := err.Error()
+			if !strings.Contains(errMsg, "missing required parameter") && !strings.Contains(errMsg, "missing properties") {
+				t.Errorf("Expected error message about missing parameter, got: %s", errMsg)
+			} else {
+				t.Logf("✓ Correct protocol error for missing workflows: %s", errMsg)
+			}
+			return
+		}
+
+		// Tool error (SDK v1.5.0+ behavior - schema validation returns IsError=true)
+		if result == nil || !result.IsError {
 			t.Error("Expected error for missing workflows parameter, got nil")
 			return
 		}
 
-		// The error message should contain the InvalidParams error message
-		errMsg := err.Error()
-		if !strings.Contains(errMsg, "missing required parameter") && !strings.Contains(errMsg, "missing properties") {
-			t.Errorf("Expected error message about missing parameter, got: %s", errMsg)
+		if len(result.Content) > 0 {
+			if tc, ok := result.Content[0].(*mcp.TextContent); ok {
+				if !strings.Contains(tc.Text, "missing required parameter") && !strings.Contains(tc.Text, "missing properties") {
+					t.Errorf("Expected error message about missing parameter, got: %s", tc.Text)
+				} else {
+					t.Logf("✓ Correct tool error for missing workflows: %s", tc.Text)
+				}
+			} else {
+				t.Errorf("Expected text content in tool error, got: %T", result.Content[0])
+			}
 		} else {
-			t.Logf("✓ Correct error for missing workflows: %s", errMsg)
+			t.Error("Expected non-empty content in tool error for missing workflows parameter")
 		}
 	})
 
@@ -92,72 +110,18 @@ func TestMCPServer_ErrorCodes_InvalidParams(t *testing.T) {
 		}
 	})
 
-	// Test 3: invalid jq filter
-	t.Run("status_invalid_jq_filter", func(t *testing.T) {
-		// Create a temporary directory with a workflow file
-		tmpDir := testutil.TempDir(t, "test-*")
-		workflowsDir := filepath.Join(tmpDir, ".github", "workflows")
-		if err := os.MkdirAll(workflowsDir, 0755); err != nil {
-			t.Fatalf("Failed to create workflows directory: %v", err)
-		}
-
-		// Create a test workflow file
-		workflowContent := `---
-on: push
-engine: copilot
----
-# Test Workflow
-
-This is a test workflow.
-`
-		workflowPath := filepath.Join(workflowsDir, "test.md")
-		if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
-			t.Fatalf("Failed to write workflow file: %v", err)
-		}
-
-		// Initialize git repository using shared helper
-		if err := initTestGitRepo(tmpDir); err != nil {
-			t.Fatalf("Failed to initialize git repository: %v", err)
-		}
-
-		// Start new MCP server in the temp directory
-		serverCmd := exec.Command(filepath.Join(originalDir, binaryPath), "mcp-server", "--cmd", filepath.Join(originalDir, binaryPath))
-		serverCmd.Dir = tmpDir
-		transport := &mcp.CommandTransport{Command: serverCmd}
-
-		ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel2()
-
-		session2, err := client.Connect(ctx2, transport, nil)
-		if err != nil {
-			t.Fatalf("Failed to connect to MCP server: %v", err)
-		}
-		defer session2.Close()
-
-		params := &mcp.CallToolParams{
-			Name: "status",
-			Arguments: map[string]any{
-				"jq": ".invalid[syntax", // Invalid jq filter
-			},
-		}
-
-		_, err = session2.CallTool(ctx2, params)
-		if err == nil {
-			t.Error("Expected error for invalid jq filter, got nil")
-			return
-		}
-
-		// The error message should contain the invalid jq filter error
-		errMsg := err.Error()
-		if !strings.Contains(errMsg, "invalid jq filter") {
-			t.Errorf("Expected error message about invalid jq filter, got: %s", errMsg)
-		} else {
-			t.Logf("✓ Correct error for invalid jq filter: %s", errMsg)
-		}
-	})
 }
 
-// TestMCPServer_ErrorCodes_InternalError tests that InternalError code is returned for execution failures
+// isTestEnvPermissionError returns true when the error string indicates a permission or
+// authentication issue expected in CI/test environments without full GitHub credentials.
+func isTestEnvPermissionError(errMsg string) bool {
+	return strings.Contains(errMsg, "could not determine repository") ||
+		strings.Contains(errMsg, "permission denied") ||
+		strings.Contains(errMsg, "failed to get repository")
+}
+
+// TestMCPServer_ErrorCodes_InternalError tests that audit failures return structured JSON
+// content rather than a protocol-level MCP error (-32603).
 func TestMCPServer_ErrorCodes_InternalError(t *testing.T) {
 	// Skip if the binary doesn't exist
 	binaryPath := "../../gh-aw"
@@ -187,27 +151,55 @@ func TestMCPServer_ErrorCodes_InternalError(t *testing.T) {
 	}
 	defer session.Close()
 
-	// Test: audit tool with invalid run_id_or_url (should cause internal error)
-	t.Run("audit_invalid_run_id", func(t *testing.T) {
+	// Test: audit tool with invalid run_id_or_url returns a JSON error envelope, not an MCP error.
+	t.Run("audit_invalid_run_id_returns_json", func(t *testing.T) {
 		params := &mcp.CallToolParams{
 			Name: "audit",
 			Arguments: map[string]any{
-				"run_id_or_url": "1", // Invalid run ID
+				"run_id_or_url": "1", // Invalid / non-existent run ID
 			},
 		}
 
-		_, err := session.CallTool(ctx, params)
-		if err == nil {
-			t.Error("Expected error for invalid run_id_or_url, got nil")
+		result, err := session.CallTool(ctx, params)
+		if err != nil {
+			// A permission-check failure (e.g. no gh auth) is acceptable in CI.
+			if isTestEnvPermissionError(err.Error()) {
+				t.Logf("Skipping assertion: permission check failed as expected in test environment: %s", err.Error())
+				return
+			}
+			t.Errorf("Expected audit to return JSON content, not an MCP error, got: %s", err.Error())
 			return
 		}
 
-		// The error message should contain the failed audit error or validation error
-		errMsg := err.Error()
-		if !strings.Contains(errMsg, "failed to audit") && !strings.Contains(errMsg, "could not determine repository") {
-			t.Errorf("Expected error message about failed audit or invalid parameters, got: %s", errMsg)
-		} else {
-			t.Logf("✓ Correct error for failed audit: %s", errMsg)
+		// The tool must not set IsError=true – that would cause the bridge to exit with code 1.
+		if result.IsError {
+			t.Errorf("Expected IsError=false from audit tool (graceful JSON error), got IsError=true; content: %v", result.Content)
+			return
 		}
+
+		// The tool must return text content that is valid JSON containing an "error" field.
+		if len(result.Content) == 0 {
+			t.Fatal("Expected non-empty content from audit tool")
+		}
+		textContent, ok := result.Content[0].(*mcp.TextContent)
+		if !ok {
+			t.Fatal("Expected text content from audit tool")
+		}
+
+		var envelope map[string]any
+		if jsonErr := json.Unmarshal([]byte(textContent.Text), &envelope); jsonErr != nil {
+			t.Errorf("Audit response is not valid JSON: %v\nContent: %s", jsonErr, textContent.Text)
+			return
+		}
+		if _, hasError := envelope["error"]; !hasError {
+			t.Errorf("Expected 'error' field in audit JSON response, got: %s", textContent.Text)
+		}
+		if _, hasRunID := envelope["run_ids_or_urls"]; !hasRunID {
+			t.Errorf("Expected 'run_ids_or_urls' field in audit JSON response, got: %s", textContent.Text)
+		}
+		if _, hasSuggestions := envelope["suggestions"]; !hasSuggestions {
+			t.Errorf("Expected 'suggestions' field in audit JSON response, got: %s", textContent.Text)
+		}
+		t.Logf("✓ audit returned graceful JSON error envelope (IsError=false): %s", textContent.Text)
 	})
 }

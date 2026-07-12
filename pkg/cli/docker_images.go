@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -15,29 +14,54 @@ import (
 
 var dockerImagesLog = logger.New("cli:docker_images")
 
+// DockerUnavailableError is returned when the Docker daemon is not accessible.
+// This is distinct from transient errors (e.g., images being downloaded) and signals
+// that Docker is not installed or not running on the host system.
+// Callers can use errors.As to check for this type and take appropriate action,
+// such as skipping static analysis but still running the compile step.
+type DockerUnavailableError struct {
+	Message string
+}
+
+func (e *DockerUnavailableError) Error() string {
+	return e.Message
+}
+
 // DockerImages defines the Docker images used by the compile tool's static analysis scanners
 const (
-	ZizmorImage     = "ghcr.io/zizmorcore/zizmor:latest"
-	PoutineImage    = "ghcr.io/boostsecurityio/poutine:latest"
-	ActionlintImage = "rhysd/actionlint:latest"
+	ZizmorImage      = "ghcr.io/zizmorcore/zizmor:latest"
+	PoutineImage     = "ghcr.io/boostsecurityio/poutine:latest"
+	ActionlintImage  = "rhysd/actionlint:latest"
+	RunnerGuardImage = "ghcr.io/vigilant-llc/runner-guard:latest"
 )
 
 // dockerPullState tracks the state of docker pull operations
 type dockerPullState struct {
-	mu                 sync.RWMutex
-	downloading        map[string]bool // image -> is currently downloading
-	mockAvailable      map[string]bool // for testing: override IsDockerImageAvailable
-	mockAvailableInUse bool            // for testing: whether to use mockAvailable
+	mu                  sync.RWMutex
+	downloading         map[string]bool // image -> is currently downloading
+	mockAvailable       map[string]bool // for testing: override IsDockerImageAvailable
+	mockAvailableInUse  bool            // for testing: whether to use mockAvailable
+	mockDockerAvailable bool            // for testing: override IsDockerAvailable (default true)
 }
 
 var pullState = &dockerPullState{
-	downloading:   make(map[string]bool),
-	mockAvailable: make(map[string]bool),
+	downloading:         make(map[string]bool),
+	mockAvailable:       make(map[string]bool),
+	mockDockerAvailable: true,
+}
+
+func normalizeDockerContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.TODO()
+	}
+	return ctx
 }
 
 // isDockerImageAvailableUnlocked checks if a Docker image is available locally
 // This function must be called with pullState.mu held (either RLock or Lock)
-func isDockerImageAvailableUnlocked(image string) bool {
+func isDockerImageAvailableUnlocked(ctx context.Context, image string) bool {
+	ctx = normalizeDockerContext(ctx)
+
 	// Check if we're in mock mode (for testing)
 	if pullState.mockAvailableInUse {
 		available := pullState.mockAvailable[image]
@@ -47,7 +71,7 @@ func isDockerImageAvailableUnlocked(image string) bool {
 
 	// For non-mock mode, we need to execute docker command
 	// This is safe to do under lock since it's just a subprocess call
-	cmd := exec.Command("docker", "image", "inspect", image)
+	cmd := exec.CommandContext(ctx, "docker", "image", "inspect", image)
 	// Suppress output - we only care about exit code
 	cmd.Stdout = nil
 	cmd.Stderr = nil
@@ -58,10 +82,12 @@ func isDockerImageAvailableUnlocked(image string) bool {
 }
 
 // IsDockerImageAvailable checks if a Docker image is available locally
-func IsDockerImageAvailable(image string) bool {
+func IsDockerImageAvailable(ctx context.Context, image string) bool {
+	ctx = normalizeDockerContext(ctx)
+
 	pullState.mu.RLock()
 	defer pullState.mu.RUnlock()
-	return isDockerImageAvailableUnlocked(image)
+	return isDockerImageAvailableUnlocked(ctx, image)
 }
 
 // IsDockerImageDownloading checks if a Docker image is currently being downloaded
@@ -71,16 +97,44 @@ func IsDockerImageDownloading(image string) bool {
 	return pullState.downloading[image]
 }
 
+// IsDockerAvailable checks if the Docker daemon is running and accessible
+func IsDockerAvailable(ctx context.Context) bool {
+	ctx = normalizeDockerContext(ctx)
+
+	mockEnabled, mockAvailable := func() (bool, bool) {
+		pullState.mu.RLock()
+		defer pullState.mu.RUnlock()
+		if pullState.mockAvailableInUse {
+			return true, pullState.mockDockerAvailable
+		}
+		return false, false
+	}()
+	if mockEnabled {
+		dockerImagesLog.Printf("Mock: Docker available: %v", mockAvailable)
+		return mockAvailable
+	}
+
+	cmd := exec.CommandContext(ctx, "docker", "info")
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	err := cmd.Run()
+	available := err == nil
+	dockerImagesLog.Printf("Docker daemon available: %v", available)
+	return available
+}
+
 // StartDockerImageDownload starts downloading a Docker image in the background
 // Returns true if download was started, false if already downloading or available
 // The download can be cancelled by cancelling the provided context
 func StartDockerImageDownload(ctx context.Context, image string) bool {
+	ctx = normalizeDockerContext(ctx)
+
 	// Check availability and downloading status atomically under lock
 	pullState.mu.Lock()
 	defer pullState.mu.Unlock()
 
 	// Check if already available (inside lock for atomicity)
-	if isDockerImageAvailableUnlocked(image) {
+	if isDockerImageAvailableUnlocked(ctx, image) {
 		dockerImagesLog.Printf("Image %s is already available", image)
 		return false
 	}
@@ -95,6 +149,17 @@ func StartDockerImageDownload(ctx context.Context, image string) bool {
 
 	// Start the download in a goroutine with retry logic
 	go func() {
+		defer func() {
+			func() {
+				pullState.mu.Lock()
+				defer pullState.mu.Unlock()
+				delete(pullState.downloading, image)
+			}()
+			if r := recover(); r != nil {
+				dockerImagesLog.Printf("Panic in docker image download for %s (recovered): %v", image, r)
+			}
+		}()
+
 		dockerImagesLog.Printf("Starting download of image %s", image)
 
 		// Retry configuration
@@ -108,9 +173,6 @@ func StartDockerImageDownload(ctx context.Context, image string) bool {
 			// Check if context was cancelled
 			if ctx.Err() != nil {
 				dockerImagesLog.Printf("Download of image %s cancelled: %v", image, ctx.Err())
-				pullState.mu.Lock()
-				delete(pullState.downloading, image)
-				pullState.mu.Unlock()
 				return
 			}
 
@@ -122,9 +184,6 @@ func StartDockerImageDownload(ctx context.Context, image string) bool {
 			if err == nil {
 				// Success
 				dockerImagesLog.Printf("Successfully downloaded image %s", image)
-				pullState.mu.Lock()
-				delete(pullState.downloading, image)
-				pullState.mu.Unlock()
 				return
 			}
 
@@ -136,15 +195,14 @@ func StartDockerImageDownload(ctx context.Context, image string) bool {
 				dockerImagesLog.Printf("Failed to download image %s (attempt %d/%d). Retrying in %ds...", image, attempt, maxAttempts, waitTime)
 
 				// Use context-aware sleep
+				timer := time.NewTimer(time.Duration(waitTime) * time.Second)
 				select {
-				case <-time.After(time.Duration(waitTime) * time.Second):
+				case <-timer.C:
 					// Continue to next retry
 				case <-ctx.Done():
+					timer.Stop()
 					// Context cancelled during sleep
 					dockerImagesLog.Printf("Download of image %s cancelled during retry wait: %v", image, ctx.Err())
-					pullState.mu.Lock()
-					delete(pullState.downloading, image)
-					pullState.mu.Unlock()
 					return
 				}
 
@@ -154,10 +212,6 @@ func StartDockerImageDownload(ctx context.Context, image string) bool {
 
 		// All attempts failed
 		dockerImagesLog.Printf("Failed to download image %s after %d attempts: %v\nOutput: %s", image, maxAttempts, lastErr, string(lastOutput))
-
-		pullState.mu.Lock()
-		delete(pullState.downloading, image)
-		pullState.mu.Unlock()
 	}()
 
 	return true
@@ -169,8 +223,46 @@ func StartDockerImageDownload(ctx context.Context, image string) bool {
 //
 // Returns:
 //   - nil if all required images are available
-//   - error with retry message if any images are downloading or need to be downloaded
-func CheckAndPrepareDockerImages(ctx context.Context, useZizmor, usePoutine, useActionlint bool) error {
+//   - error if Docker is unavailable or images are downloading/need to be downloaded
+func CheckAndPrepareDockerImages(ctx context.Context, useZizmor, usePoutine, useActionlint, useRunnerGuard bool) error {
+	// If no tools requested, nothing to do
+	if !useZizmor && !usePoutine && !useActionlint && !useRunnerGuard {
+		return nil
+	}
+
+	// Check if Docker daemon is available before attempting any image operations
+	if !IsDockerAvailable(ctx) {
+		var requestedTools []string
+		var paramsList []string
+		if useZizmor {
+			tool := "zizmor"
+			requestedTools = append(requestedTools, tool)
+			paramsList = append(paramsList, tool+": false")
+		}
+		if usePoutine {
+			tool := "poutine"
+			requestedTools = append(requestedTools, tool)
+			paramsList = append(paramsList, tool+": false")
+		}
+		if useActionlint {
+			tool := "actionlint"
+			requestedTools = append(requestedTools, tool)
+			paramsList = append(paramsList, tool+": false")
+		}
+		if useRunnerGuard {
+			tool := "runner-guard"
+			requestedTools = append(requestedTools, tool)
+			paramsList = append(paramsList, tool+": false")
+		}
+		verb := "requires"
+		if len(requestedTools) > 1 {
+			verb = "require"
+		}
+		return &DockerUnavailableError{
+			Message: fmt.Sprintf("docker is not available (cannot connect to Docker daemon). %s %s Docker. Please install and start Docker, or set %s to skip static analysis", strings.Join(requestedTools, " and "), verb, strings.Join(paramsList, " and ")),
+		}
+	}
+
 	var missingImages []string
 	var downloadingImages []string
 
@@ -183,6 +275,7 @@ func CheckAndPrepareDockerImages(ctx context.Context, useZizmor, usePoutine, use
 		{useZizmor, ZizmorImage, "zizmor"},
 		{usePoutine, PoutineImage, "poutine"},
 		{useActionlint, ActionlintImage, "actionlint"},
+		{useRunnerGuard, RunnerGuardImage, "runner-guard"},
 	}
 
 	for _, img := range imagesToCheck {
@@ -190,7 +283,7 @@ func CheckAndPrepareDockerImages(ctx context.Context, useZizmor, usePoutine, use
 			continue
 		}
 
-		if IsDockerImageAvailable(img.image) {
+		if IsDockerImageAvailable(ctx, img.image) {
 			continue
 		}
 
@@ -226,58 +319,4 @@ func CheckAndPrepareDockerImages(ctx context.Context, useZizmor, usePoutine, use
 	}
 
 	return nil
-}
-
-// isDockerAvailable checks if Docker is available on the system
-func isDockerAvailable() bool {
-	cmd := exec.Command("docker", "version")
-	cmd.Stdout = nil
-	cmd.Stderr = nil
-	return cmd.Run() == nil
-}
-
-// ResetDockerPullState resets the internal pull state (for testing)
-func ResetDockerPullState() {
-	pullState.mu.Lock()
-	defer pullState.mu.Unlock()
-	pullState.downloading = make(map[string]bool)
-	pullState.mockAvailable = make(map[string]bool)
-	pullState.mockAvailableInUse = false
-}
-
-// ValidateMCPServerDockerAvailability validates that Docker is available for MCP server operations
-// that require static analysis tools
-func ValidateMCPServerDockerAvailability() error {
-	if !isDockerAvailable() {
-		return fmt.Errorf("docker is not available - required for zizmor, poutine, and actionlint static analysis tools")
-	}
-	return nil
-}
-
-// SetDockerImageDownloading sets the downloading state for an image (for testing)
-func SetDockerImageDownloading(image string, downloading bool) {
-	pullState.mu.Lock()
-	defer pullState.mu.Unlock()
-	if downloading {
-		pullState.downloading[image] = true
-	} else {
-		delete(pullState.downloading, image)
-	}
-}
-
-// SetMockImageAvailable sets the mock availability for an image (for testing)
-func SetMockImageAvailable(image string, available bool) {
-	pullState.mu.Lock()
-	defer pullState.mu.Unlock()
-	pullState.mockAvailableInUse = true
-	pullState.mockAvailable[image] = available
-}
-
-// PrintDockerPullStatus prints the current pull status to stderr (for debugging)
-func PrintDockerPullStatus() {
-	pullState.mu.RLock()
-	defer pullState.mu.RUnlock()
-	if len(pullState.downloading) > 0 {
-		fmt.Fprintf(os.Stderr, "Currently downloading images: %v\n", pullState.downloading)
-	}
 }

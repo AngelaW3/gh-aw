@@ -19,10 +19,12 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/github/gh-aw/pkg/cli/fileutil"
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/errorutil"
+	"github.com/github/gh-aw/pkg/fileutil"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/typeutil"
 	"github.com/github/gh-aw/pkg/workflow"
 )
 
@@ -33,26 +35,26 @@ var logsMetricsLog = logger.New("cli:logs_metrics")
 var extractJSONMetrics = workflow.ExtractJSONMetrics
 
 // extractLogMetrics extracts metrics from downloaded log files
-// workflowPath is optional and can be provided to help detect GitHub Copilot agent runs
+// workflowPath is optional and can be provided to help detect GitHub Copilot coding agent runs
 func extractLogMetrics(logDir string, verbose bool, workflowPath ...string) (LogMetrics, error) {
 	logsMetricsLog.Printf("Extracting log metrics from: %s", logDir)
 	var metrics LogMetrics
 	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatVerboseMessage(fmt.Sprintf("Beginning metric extraction in %s", logDir)))
+		fmt.Fprintln(os.Stderr, console.FormatVerboseMessage("Beginning metric extraction in "+logDir))
 	}
 
-	// First check if this is a GitHub Copilot agent run (not Copilot CLI)
-	var detector *CopilotAgentDetector
+	// First check if this is a GitHub Copilot coding agent run (not Copilot CLI)
+	var detector *CopilotCodingAgentDetector
 	if len(workflowPath) > 0 && workflowPath[0] != "" {
-		detector = NewCopilotAgentDetectorWithPath(logDir, verbose, workflowPath[0])
+		detector = NewCopilotCodingAgentDetectorWithPath(logDir, verbose, workflowPath[0])
 	} else {
-		detector = NewCopilotAgentDetector(logDir, verbose)
+		detector = NewCopilotCodingAgentDetector(logDir, verbose)
 	}
-	isGitHubCopilotAgent := detector.IsGitHubCopilotAgent()
-	logsMetricsLog.Printf("GitHub Copilot agent detected: %v", isGitHubCopilotAgent)
+	isGitHubCopilotCodingAgent := detector.IsGitHubCopilotCodingAgent()
+	logsMetricsLog.Printf("GitHub Copilot coding agent detected: %v", isGitHubCopilotCodingAgent)
 
-	if isGitHubCopilotAgent && verbose {
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Detected GitHub Copilot agent run, using specialized parser"))
+	if isGitHubCopilotCodingAgent && verbose {
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Detected GitHub Copilot coding agent run, using specialized parser"))
 	}
 
 	// First check for aw_info.json to determine the engine
@@ -66,7 +68,7 @@ func extractLogMetrics(logDir string, verbose bool, workflowPath ...string) (Log
 			detectedEngine = engine
 			logsMetricsLog.Printf("Detected engine: %s", engine.GetID())
 			if verbose {
-				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Detected engine from aw_info.json: %s", engine.GetID())))
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Detected engine from aw_info.json: "+engine.GetID()))
 			}
 		} else {
 			logsMetricsLog.Print("Failed to extract engine from aw_info.json")
@@ -77,7 +79,7 @@ func extractLogMetrics(logDir string, verbose bool, workflowPath ...string) (Log
 	} else {
 		logsMetricsLog.Printf("No aw_info.json found at %s: %v", infoFilePath, err)
 		if verbose {
-			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("No aw_info.json found at %s", infoFilePath)))
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage("No aw_info.json found at "+infoFilePath))
 		}
 	}
 
@@ -93,14 +95,23 @@ func extractLogMetrics(logDir string, verbose bool, workflowPath ...string) (Log
 		}
 	}
 
-	// Check for aw.patch artifact file
-	awPatchPath := filepath.Join(logDir, "aw.patch")
-	if _, err := os.Stat(awPatchPath); err == nil {
-		if verbose {
-			// Report that the git patch file was found
-			fileInfo, statErr := os.Stat(awPatchPath)
-			if statErr == nil {
-				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Found git patch file: aw.patch (%s)", console.FormatFileSize(fileInfo.Size()))))
+	// Check for aw-*.patch and aw-*.bundle artifact files (branch-named patches/bundles)
+	if dirEntries, err := os.ReadDir(logDir); err == nil {
+		for _, entry := range dirEntries {
+			name := entry.Name()
+			isPatch, _ := filepath.Match("aw-*.patch", name)
+			isBundle, _ := filepath.Match("aw-*.bundle", name)
+			if isPatch || isBundle {
+				if verbose {
+					filePath := filepath.Join(logDir, name)
+					if fileInfo, statErr := os.Stat(filePath); statErr == nil {
+						fileType := "git patch"
+						if isBundle {
+							fileType = "git bundle"
+						}
+						fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Found %s file: %s (%s)", fileType, name, console.FormatFileSize(fileInfo.Size()))))
+					}
+				}
 			}
 		}
 	}
@@ -125,46 +136,84 @@ func extractLogMetrics(logDir string, verbose bool, workflowPath ...string) (Log
 		}
 	}
 
-	// Walk through all files in the log directory
-	err := filepath.Walk(logDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
+	// Try events.jsonl first – it provides a precise, structured event list from the Copilot CLI
+	// session state and is the most reliable source for tool calls, turns, and usage metrics.
+	// Fall back to walking .log files if events.jsonl is not present or cannot be parsed.
+	var err error
+	eventsJSONLParsed := false
+	if eventsJSONLPath := findEventsJSONLFile(logDir); eventsJSONLPath != "" {
+		if verbose {
+			fileInfo, statErr := os.Stat(eventsJSONLPath)
+			if statErr == nil {
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Found events.jsonl (%s), using as primary metrics source", console.FormatFileSize(fileInfo.Size()))))
+			} else {
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Found events.jsonl, using as primary metrics source"))
+			}
 		}
+		eventsMetrics, eventsErr := parseEventsJSONLMetrics(eventsJSONLPath, verbose)
+		if eventsErr == nil {
+			metrics = eventsMetrics
+			eventsJSONLParsed = true
+			logsMetricsLog.Printf("events.jsonl parsed: turns=%d tokens=%d toolCalls=%d",
+				metrics.Turns, metrics.TokenUsage, len(metrics.ToolCalls))
+		} else {
+			logsMetricsLog.Printf("Failed to parse events.jsonl, falling back to log files: %v", eventsErr)
+			if verbose {
+				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to parse events.jsonl: %v", eventsErr)))
+			}
+		}
+	}
 
-		// Skip directories
-		if info.IsDir() {
+	// Walk through all .log files when events.jsonl was not available or failed to parse
+	if !eventsJSONLParsed {
+		err = filepath.Walk(logDir, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+
+			// Skip directories. workflow-logs/ is explicitly excluded because it contains
+			// GitHub Actions runner captures of each job/step's stdout rather than the agent
+			// artifact data. Parsing those files would double-count token usage and turns;
+			// the same agent session output appears in both the agent artifact
+			// (e.g. agent-stdio.log) and the workflow run logs (workflow-logs/).
+			if info.IsDir() {
+				if info.Name() == "workflow-logs" {
+					logsMetricsLog.Printf("Skipping workflow-logs directory (GHA runner logs, not agent metrics): %s", path)
+					return filepath.SkipDir
+				}
+				return nil
+			}
+
+			// Process log files - exclude output artifacts like aw_output.txt and agent_output.json
+			fileName := strings.ToLower(info.Name())
+			if (strings.HasSuffix(fileName, ".log") ||
+				(strings.HasSuffix(fileName, ".txt") && strings.Contains(fileName, "log"))) &&
+				!strings.Contains(fileName, "aw_output") &&
+				fileName != constants.AgentOutputFilename {
+
+				fileMetrics, err := parseLogFileWithEngine(path, detectedEngine, isGitHubCopilotCodingAgent, verbose)
+				if err != nil && verbose {
+					fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to parse log file %s: %v", path, err)))
+					return nil // Continue processing other files
+				}
+
+				// Aggregate metrics
+				metrics.TokenUsage += fileMetrics.TokenUsage
+				metrics.EstimatedCost += fileMetrics.EstimatedCost
+				if fileMetrics.Turns > metrics.Turns {
+					// For turns, take the maximum rather than summing, since turns represent
+					// the total conversation turns for the entire workflow run
+					metrics.Turns = fileMetrics.Turns
+				}
+
+				// Aggregate tool sequences and tool calls
+				metrics.ToolSequences = append(metrics.ToolSequences, fileMetrics.ToolSequences...)
+				metrics.ToolCalls = append(metrics.ToolCalls, fileMetrics.ToolCalls...)
+			}
+
 			return nil
-		}
-
-		// Process log files - exclude output artifacts like aw_output.txt and agent_output.json
-		fileName := strings.ToLower(info.Name())
-		if (strings.HasSuffix(fileName, ".log") ||
-			(strings.HasSuffix(fileName, ".txt") && strings.Contains(fileName, "log"))) &&
-			!strings.Contains(fileName, "aw_output") &&
-			fileName != constants.AgentOutputFilename {
-
-			fileMetrics, err := parseLogFileWithEngine(path, detectedEngine, isGitHubCopilotAgent, verbose)
-			if err != nil && verbose {
-				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to parse log file %s: %v", path, err)))
-				return nil // Continue processing other files
-			}
-
-			// Aggregate metrics
-			metrics.TokenUsage += fileMetrics.TokenUsage
-			metrics.EstimatedCost += fileMetrics.EstimatedCost
-			if fileMetrics.Turns > metrics.Turns {
-				// For turns, take the maximum rather than summing, since turns represent
-				// the total conversation turns for the entire workflow run
-				metrics.Turns = fileMetrics.Turns
-			}
-
-			// Aggregate tool sequences and tool calls
-			metrics.ToolSequences = append(metrics.ToolSequences, fileMetrics.ToolSequences...)
-			metrics.ToolCalls = append(metrics.ToolCalls, fileMetrics.ToolCalls...)
-		}
-
-		return nil
-	})
+		})
+	}
 
 	// Try to parse gateway.jsonl if it exists
 	gatewayMetrics, gatewayErr := parseGatewayLogs(logDir, verbose)
@@ -176,7 +225,7 @@ func extractLogMetrics(logDir string, verbose bool, workflowPath ...string) (Log
 		// structure since they're tracked separately and displayed in their own table
 		logsMetricsLog.Printf("Parsed gateway.jsonl: %d servers, %d requests",
 			len(gatewayMetrics.Servers), gatewayMetrics.TotalRequests)
-	} else if gatewayErr != nil && !strings.Contains(gatewayErr.Error(), "not found") {
+	} else if gatewayErr != nil && !errorutil.IsNotFoundError(gatewayErr) {
 		// Only log if it's an error other than "not found"
 		logsMetricsLog.Printf("Failed to parse gateway.jsonl: %v", gatewayErr)
 		if verbose {
@@ -238,7 +287,7 @@ func extractMissingToolsFromRun(runDir string, run WorkflowRun, verbose bool) ([
 				if _, nestedErr := os.Stat(nested); nestedErr == nil {
 					resolvedAgentOutputFile = nested
 					if verbose {
-						fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("agent_output.json is a directory; using nested file %s", nested)))
+						fmt.Fprintln(os.Stderr, console.FormatInfoMessage("agent_output.json is a directory; using nested file "+nested))
 					}
 				} else if verbose {
 					fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("agent_output.json directory present but nested file missing: %v", nestedErr)))
@@ -252,7 +301,7 @@ func extractMissingToolsFromRun(runDir string, run WorkflowRun, verbose bool) ([
 			if found, ok := findAgentOutputFile(runDir); ok {
 				resolvedAgentOutputFile = found
 				if verbose && found != agentOutputPath {
-					fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Found agent_output.json at %s", found)))
+					fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Found agent_output.json at "+found))
 				}
 			}
 		}
@@ -307,9 +356,11 @@ func extractMissingToolsFromRun(runDir string, run WorkflowRun, verbose bool) ([
 					Tool:         item.Tool,
 					Reason:       item.Reason,
 					Alternatives: item.Alternatives,
-					Timestamp:    item.Timestamp,
-					WorkflowName: run.WorkflowName,
-					RunID:        run.DatabaseID,
+					ReportProvenance: ReportProvenance{
+						Timestamp:    item.Timestamp,
+						WorkflowName: run.WorkflowName,
+						RunID:        run.DatabaseID,
+					},
 				}
 				missingTools = append(missingTools, missingTool)
 
@@ -364,7 +415,7 @@ func extractNoopsFromRun(runDir string, run WorkflowRun, verbose bool) ([]NoopRe
 				if _, nestedErr := os.Stat(nested); nestedErr == nil {
 					resolvedAgentOutputFile = nested
 					if verbose {
-						fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("agent_output.json is a directory; using nested file %s", nested)))
+						fmt.Fprintln(os.Stderr, console.FormatInfoMessage("agent_output.json is a directory; using nested file "+nested))
 					}
 				} else if verbose {
 					fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("agent_output.json directory present but nested file missing: %v", nestedErr)))
@@ -378,7 +429,7 @@ func extractNoopsFromRun(runDir string, run WorkflowRun, verbose bool) ([]NoopRe
 			if found, ok := findAgentOutputFile(runDir); ok {
 				resolvedAgentOutputFile = found
 				if verbose && found != agentOutputPath {
-					fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Found agent_output.json at %s", found)))
+					fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Found agent_output.json at "+found))
 				}
 			}
 		}
@@ -428,15 +479,17 @@ func extractNoopsFromRun(runDir string, run WorkflowRun, verbose bool) ([]NoopRe
 			// Check if this is a noop entry
 			if item.Type == "noop" {
 				noop := NoopReport{
-					Message:      item.Message,
-					Timestamp:    item.Timestamp,
-					WorkflowName: run.WorkflowName,
-					RunID:        run.DatabaseID,
+					Message: item.Message,
+					ReportProvenance: ReportProvenance{
+						Timestamp:    item.Timestamp,
+						WorkflowName: run.WorkflowName,
+						RunID:        run.DatabaseID,
+					},
 				}
 				noops = append(noops, noop)
 
 				if verbose {
-					fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Found noop entry: %s", item.Message)))
+					fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Found noop entry: "+item.Message))
 				}
 			}
 		}
@@ -486,7 +539,7 @@ func extractMissingDataFromRun(runDir string, run WorkflowRun, verbose bool) ([]
 				if _, nestedErr := os.Stat(nested); nestedErr == nil {
 					resolvedAgentOutputFile = nested
 					if verbose {
-						fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("agent_output.json is a directory; using nested file %s", nested)))
+						fmt.Fprintln(os.Stderr, console.FormatInfoMessage("agent_output.json is a directory; using nested file "+nested))
 					}
 				} else if verbose {
 					fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("agent_output.json directory present but nested file missing: %v", nestedErr)))
@@ -500,7 +553,7 @@ func extractMissingDataFromRun(runDir string, run WorkflowRun, verbose bool) ([]
 			if found, ok := findAgentOutputFile(runDir); ok {
 				resolvedAgentOutputFile = found
 				if verbose && found != agentOutputPath {
-					fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Found agent_output.json at %s", found)))
+					fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Found agent_output.json at "+found))
 				}
 			}
 		}
@@ -557,9 +610,11 @@ func extractMissingDataFromRun(runDir string, run WorkflowRun, verbose bool) ([]
 					Reason:       item.Reason,
 					Context:      item.Context,
 					Alternatives: item.Alternatives,
-					Timestamp:    item.Timestamp,
-					WorkflowName: run.WorkflowName,
-					RunID:        run.DatabaseID,
+					ReportProvenance: ReportProvenance{
+						Timestamp:    item.Timestamp,
+						WorkflowName: run.WorkflowName,
+						RunID:        run.DatabaseID,
+					},
 				}
 				missingData = append(missingData, missingDataItem)
 
@@ -649,43 +704,12 @@ func extractMCPFailuresFromLogFile(logPath string, run WorkflowRun, verbose bool
 	if err := json.Unmarshal(content, &logEntries); err == nil {
 		// Successfully parsed as JSON array, process entries
 		for _, entry := range logEntries {
-			if entryType, ok := entry["type"].(string); ok && entryType == "system" {
-				if subtype, ok := entry["subtype"].(string); ok && subtype == "init" {
-					if mcpServers, ok := entry["mcp_servers"].([]any); ok {
-						for _, serverInterface := range mcpServers {
-							if server, ok := serverInterface.(map[string]any); ok {
-								serverName, hasName := server["name"].(string)
-								status, hasStatus := server["status"].(string)
-
-								if hasName && hasStatus && status == "failed" {
-									failure := MCPFailureReport{
-										ServerName:   serverName,
-										Status:       status,
-										WorkflowName: run.WorkflowName,
-										RunID:        run.DatabaseID,
-									}
-
-									// Try to extract timestamp if available
-									if timestamp, hasTimestamp := entry["timestamp"].(string); hasTimestamp {
-										failure.Timestamp = timestamp
-									}
-
-									mcpFailures = append(mcpFailures, failure)
-
-									if verbose {
-										fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Found MCP server failure: %s (status: %s)", serverName, status)))
-									}
-								}
-							}
-						}
-					}
-				}
-			}
+			processMCPFailureEntry(entry, run, verbose, &mcpFailures)
 		}
 	} else {
 		// Fallback: Try to parse as JSON lines (Claude logs are typically NDJSON format)
-		lines := strings.Split(logContent, "\n")
-		for _, line := range lines {
+		lines := strings.SplitSeq(logContent, "\n")
+		for line := range lines {
 			line = strings.TrimSpace(line)
 			if line == "" || !strings.HasPrefix(line, "{") {
 				continue
@@ -698,40 +722,57 @@ func extractMCPFailuresFromLogFile(logPath string, run WorkflowRun, verbose bool
 			}
 
 			// Look for system init entries that contain MCP server information
-			if entryType, ok := entry["type"].(string); ok && entryType == "system" {
-				if subtype, ok := entry["subtype"].(string); ok && subtype == "init" {
-					if mcpServers, ok := entry["mcp_servers"].([]any); ok {
-						for _, serverInterface := range mcpServers {
-							if server, ok := serverInterface.(map[string]any); ok {
-								serverName, hasName := server["name"].(string)
-								status, hasStatus := server["status"].(string)
-
-								if hasName && hasStatus && status == "failed" {
-									failure := MCPFailureReport{
-										ServerName:   serverName,
-										Status:       status,
-										WorkflowName: run.WorkflowName,
-										RunID:        run.DatabaseID,
-									}
-
-									// Try to extract timestamp if available
-									if timestamp, hasTimestamp := entry["timestamp"].(string); hasTimestamp {
-										failure.Timestamp = timestamp
-									}
-
-									mcpFailures = append(mcpFailures, failure)
-
-									if verbose {
-										fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Found MCP server failure: %s (status: %s)", serverName, status)))
-									}
-								}
-							}
-						}
-					}
-				}
-			}
+			processMCPFailureEntry(entry, run, verbose, &mcpFailures)
 		}
 	}
 
 	return mcpFailures, nil
+}
+
+func processMCPFailureEntry(entry map[string]any, run WorkflowRun, verbose bool, mcpFailures *[]MCPFailureReport) {
+	entryType, ok := typeutil.LookupString(entry, "type")
+	if !ok || entryType != "system" {
+		return
+	}
+
+	subtype, ok := typeutil.LookupString(entry, "subtype")
+	if !ok || subtype != "init" {
+		return
+	}
+
+	mcpServers, ok := entry["mcp_servers"].([]any)
+	if !ok {
+		return
+	}
+
+	timestamp, _ := typeutil.LookupString(entry, "timestamp") // Optional field, ignore if missing.
+
+	for _, serverInterface := range mcpServers {
+		server, ok := serverInterface.(map[string]any)
+		if !ok {
+			continue
+		}
+
+		serverName, hasName := typeutil.LookupString(server, "name")
+		status, hasStatus := typeutil.LookupString(server, "status")
+		if !hasName || !hasStatus || status != "failed" {
+			continue
+		}
+
+		failure := MCPFailureReport{
+			ServerName: serverName,
+			Status:     status,
+			ReportProvenance: ReportProvenance{
+				Timestamp:    timestamp,
+				WorkflowName: run.WorkflowName,
+				RunID:        run.DatabaseID,
+			},
+		}
+
+		*mcpFailures = append(*mcpFailures, failure)
+
+		if verbose {
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Found MCP server failure: %s (status: %s)", serverName, status)))
+		}
+	}
 }

@@ -76,7 +76,7 @@ make build  # Includes sync-templates and sync-action-pins (~1.5s)
 
 **Note**: The build automatically syncs:
 - Templates from `.github/` to `pkg/cli/templates/`
-- Action pins from `.github/aw/actions-lock.json` to `pkg/workflow/data/action_pins.json`
+- Action pins from `.github/aw/actions-lock.json` to `pkg/actionpins/data/action_pins.json` and `pkg/workflow/data/action_pins.json`
 
 #### Validate everything before committing
 ```bash
@@ -110,6 +110,71 @@ make golint-incremental BASE_REF=origin/main  # 50-75% faster on PRs
 ```
 **When to use**: Testing individual workflow compilation.
 
+#### Compile against a different actions repository
+
+When developing changes to `github/gh-aw-actions`, compile workflows against your fork or branch before the changes are released:
+
+```bash
+# Compile against a fork with a specific branch or SHA
+./gh-aw compile --action-mode action \
+  --actions-repo myorg/my-aw-actions \
+  --action-tag my-feature-branch \
+  .github/workflows/my-workflow.md
+
+# Compile against the default repo pinned to a specific SHA
+./gh-aw compile --action-mode action \
+  --action-tag abc123def456 \
+  .github/workflows/my-workflow.md
+```
+
+Flags:
+- `--action-mode action` — Required when using `--actions-repo`. References actions as GitHub Actions from the external repository instead of inlining scripts locally.
+- `--actions-repo <owner/repo>` — Override the default `github/gh-aw-actions` repository (e.g., a personal fork).
+- `--action-tag <tag-or-sha>` — Pin action references to a specific tag, branch, or commit SHA.
+
+**When to use**: Validating workflow compilation against a feature branch in `github/gh-aw-actions` before a release.
+
+#### Compile against a specific gh-aw branch, tag, or SHA
+
+When developing changes to `github/gh-aw` itself, you can E2E-test the compiled workflows produced by an external repo against a specific revision of `gh-aw` using the `--gh-aw-ref` convenience flag.
+
+> [!IMPORTANT]
+> The `gh-aw` binary you invoke should come from a **parallel checkout of `github/gh-aw` at the same ref** you pass to `--gh-aw-ref`. The flag only controls the refs emitted into the compiled `.lock.yml` files — it does *not* fetch a different compiler. Compiling with one version of `gh-aw` while emitting refs to a different version will silently mix incompatible compiler output and action scripts.
+
+Typical end-to-end loop:
+
+```bash
+# 1. Check out github/gh-aw at the target ref in a sibling directory and build
+git clone -b <REF> https://github.com/github/gh-aw.git ~/gh-aw && make -C ~/gh-aw build
+
+# 2. From your downstream repo, compile workflows using that binary + ref
+cd ~/my-repo
+~/gh-aw/gh-aw compile --gh-aw-ref <REF> .github/workflows/*.md
+
+# 3. Commit the regenerated .lock.yml files and push so GitHub Actions runs them
+git commit -am "Pin workflows to gh-aw@<REF> for latest fix"
+git push
+```
+
+Examples of valid `<REF>` values:
+
+```bash
+# Main branch
+~/gh-aw/gh-aw compile --gh-aw-ref main .github/workflows/my-workflow.md
+
+# Feature branch
+~/gh-aw/gh-aw compile --gh-aw-ref my-feature-branch .github/workflows/my-workflow.md
+
+# Specific commit SHA
+~/gh-aw/gh-aw compile --gh-aw-ref abc123def456 .github/workflows/my-workflow.md
+```
+
+When a branch or tag name is supplied, the compiler resolves it to its commit SHA at compile time using the GitHub API, so the baked-in ref is immutable. Passing a full 40-character SHA skips the resolution call.
+
+This emits action references of the form `github/gh-aw/actions/setup@<SHA>` in the compiled `.lock.yml` files. It is exactly equivalent to passing `--action-mode release --action-tag <sha>` and exists as a single, mnemonic flag for the `gh-aw`-developer workflow.
+
+**When to use**: Running a downstream workflow against an unreleased branch of `gh-aw` to validate changes before merging. This flag is for developers of `gh-aw` itself; end users should rely on released versions instead.
+
 #### Watch and auto-compile workflows on changes
 ```bash
 make watch  # Or: ./gh-aw compile --watch
@@ -139,7 +204,7 @@ make clean  # Remove binaries, coverage files, security reports, etc.
 
 #### Run security scans
 ```bash
-make security-scan  # Run gosec, govulncheck, and trivy
+make security-scan  # Run gosec and govulncheck
 ```
 **When to use**: Before releases or when checking for vulnerabilities.
 
@@ -259,7 +324,7 @@ The project has several test targets optimized for different scenarios:
 **Solution**: Run `make deps-dev` to install development dependencies.
 
 #### "Node.js version X is not supported"
-**Solution**: Install Node.js 20+ (see [CONTRIBUTING.md](CONTRIBUTING.md#prerequisites)).
+**Solution**: Use the Dev Container or GitHub Codespace — generic dev environments are not supported (see [CONTRIBUTING.md](CONTRIBUTING.md#prerequisites)).
 
 #### Test failures after `git pull`
 **Solution**: Rebuild dependencies and binary:
@@ -815,20 +880,18 @@ The project includes automated security scanning to detect vulnerabilities, code
 ### Running Security Scans Locally
 
 ```bash
-# Run all security scans (gosec, govulncheck, trivy)
+# Run all security scans (gosec, govulncheck)
 make security-scan
 
 # Run individual scans
 make security-gosec      # Go security linter
 make security-govulncheck # Go vulnerability database check
-make security-trivy       # Filesystem/dependency scanner (requires trivy)
 ```
 
 ### Security Scan Tools
 
 - **gosec**: Static analysis tool for Go that detects security issues in source code
 - **govulncheck**: Official Go tool that checks for known vulnerabilities in dependencies
-- **trivy**: Comprehensive scanner for filesystem vulnerabilities, misconfigurations, and secrets
 
 ### Interpreting Results
 
@@ -841,11 +904,6 @@ make security-trivy       # Filesystem/dependency scanner (requires trivy)
 - Shows vulnerabilities in direct and indirect dependencies
 - Indicates if vulnerable code paths are actually called
 - Update affected dependencies to resolve issues
-
-#### Trivy Results
-- Displays HIGH and CRITICAL severity findings
-- Covers Go dependencies, npm packages, and configuration files
-- Shows CVE details and available fix versions
 
 ### Suppressing False Positives
 
@@ -863,13 +921,6 @@ secret := "example" // Known test value
 #### Govulncheck
 - No inline suppression available
 - Update dependencies or document accepted risks in security review
-
-#### Trivy
-- Use `.trivyignore` file to exclude specific CVEs:
-```text
-# .trivyignore
-CVE-2023-XXXXX  # False positive: not exploitable in our usage
-```
 
 ### CI/CD Integration
 
@@ -896,6 +947,12 @@ This documentation provides:
 2. **Run tests frequently**: Ensure changes don't break existing functionality
 3. **Check formatting**: Run `make fmt` before committing
 4. **Validate thoroughly**: Use `go run test_validation.go` before pull requests
+5. **Follow PR lifecycle discipline**:
+   - Open PRs as **draft**
+   - Move to **Ready for review** and approve required CI workflows
+   - Run the `pr-finisher` skill (automates final review/check/mergeability hardening) to get to green
+   - For features that deeply impact the engine, add the `smoke` label and approve workflows
+   - If no smoke run is queued after setting `smoke`, or additional changes require another smoke run, toggle the `smoke` label (remove and re-add), then approve workflows again
 
 ## Release Process
 
@@ -917,7 +974,7 @@ The codebase uses a consistent pattern for GitHub API operations:
 ```go
 // In create_issue.go
 type CreateIssuesConfig struct { ... }
-func (c *Compiler) parseIssuesConfig(...) *CreateIssuesConfig
+func (c *Compiler) parseCreateIssuesConfig(...) *CreateIssuesConfig
 func (c *Compiler) generateCreateIssuesJob(...) map[string]any
 ```
 
@@ -1180,4 +1237,3 @@ git commit -m "docs: update installation instructions"
 - **Current version** comes from git tags (`git describe --tags`)
 - **No manual version files** need to be updated
 - **Build metadata** includes commit hash and build date
-

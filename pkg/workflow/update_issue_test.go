@@ -21,11 +21,9 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   update-issue:
@@ -59,7 +57,7 @@ This workflow tests the update-issue configuration parsing.
 	}
 
 	// Check defaults
-	if workflowData.SafeOutputs.UpdateIssues.Max != 1 {
+	if templatableIntValue(workflowData.SafeOutputs.UpdateIssues.Max) != 1 {
 		t.Fatalf("Expected max to be 1, got %d", workflowData.SafeOutputs.UpdateIssues.Max)
 	}
 
@@ -91,11 +89,9 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   update-issue:
@@ -103,7 +99,7 @@ safe-outputs:
     target: "*"
     status:
     title:
-    body:
+    body: true
 ---
 
 # Test Update Issue Full Configuration
@@ -134,7 +130,7 @@ This workflow tests the update-issue configuration with all options.
 	}
 
 	// Check all options
-	if workflowData.SafeOutputs.UpdateIssues.Max != 3 {
+	if templatableIntValue(workflowData.SafeOutputs.UpdateIssues.Max) != 3 {
 		t.Fatalf("Expected max to be 3, got %d", workflowData.SafeOutputs.UpdateIssues.Max)
 	}
 
@@ -153,6 +149,11 @@ This workflow tests the update-issue configuration with all options.
 	if workflowData.SafeOutputs.UpdateIssues.Body == nil {
 		t.Fatal("Expected body to be non-nil (updatable)")
 	}
+
+	// Verify body is set to true
+	if !*workflowData.SafeOutputs.UpdateIssues.Body {
+		t.Fatal("Expected body to be true")
+	}
 }
 
 func TestUpdateIssueConfigTargetParsing(t *testing.T) {
@@ -166,11 +167,9 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   update-issue:
@@ -211,5 +210,200 @@ This workflow tests the update-issue target configuration parsing.
 
 	if workflowData.SafeOutputs.UpdateIssues.Title == nil {
 		t.Fatal("Expected title to be non-nil (updatable)")
+	}
+}
+
+func TestUpdateIssueBodyBooleanTrue(t *testing.T) {
+	// Test that body: true explicitly enables body updates
+	tmpDir := testutil.TempDir(t, "output-update-issue-body-true-test")
+
+	testContent := `---
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+engine: claude
+strict: false
+safe-outputs:
+  update-issue:
+    body: true
+---
+
+# Test Update Issue Body True
+
+This workflow tests body: true configuration.
+`
+
+	testFile := filepath.Join(tmpDir, "test-update-issue-body-true.md")
+	if err := os.WriteFile(testFile, []byte(testContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	if err != nil {
+		t.Fatalf("Unexpected error parsing workflow: %v", err)
+	}
+
+	if workflowData.SafeOutputs.UpdateIssues == nil {
+		t.Fatal("Expected update-issue configuration to be parsed")
+	}
+
+	if workflowData.SafeOutputs.UpdateIssues.Body == nil {
+		t.Fatal("Expected body to be non-nil")
+	}
+
+	if !*workflowData.SafeOutputs.UpdateIssues.Body {
+		t.Fatal("Expected body to be true")
+	}
+}
+
+func TestUpdateIssueBodyBooleanFalse(t *testing.T) {
+	// Test that body: false explicitly disables body updates
+	tmpDir := testutil.TempDir(t, "output-update-issue-body-false-test")
+
+	testContent := `---
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+engine: claude
+strict: false
+safe-outputs:
+  update-issue:
+    body: false
+---
+
+# Test Update Issue Body False
+
+This workflow tests body: false configuration.
+`
+
+	testFile := filepath.Join(tmpDir, "test-update-issue-body-false.md")
+	if err := os.WriteFile(testFile, []byte(testContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	if err != nil {
+		t.Fatalf("Unexpected error parsing workflow: %v", err)
+	}
+
+	if workflowData.SafeOutputs.UpdateIssues == nil {
+		t.Fatal("Expected update-issue configuration to be parsed")
+	}
+
+	if workflowData.SafeOutputs.UpdateIssues.Body == nil {
+		t.Fatal("Expected body to be non-nil")
+	}
+
+	if *workflowData.SafeOutputs.UpdateIssues.Body {
+		t.Fatal("Expected body to be false")
+	}
+}
+
+func TestUpdateIssueBodyNullBackwardCompatibility(t *testing.T) {
+	// Test that body: (null) maintains backward compatibility and defaults to true
+	tmpDir := testutil.TempDir(t, "output-update-issue-body-null-test")
+
+	testContent := `---
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+engine: claude
+strict: false
+safe-outputs:
+  update-issue:
+    body:
+---
+
+# Test Update Issue Body Null
+
+This workflow tests body: (null) for backward compatibility.
+`
+
+	testFile := filepath.Join(tmpDir, "test-update-issue-body-null.md")
+	if err := os.WriteFile(testFile, []byte(testContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	if err != nil {
+		t.Fatalf("Unexpected error parsing workflow: %v", err)
+	}
+
+	if workflowData.SafeOutputs.UpdateIssues == nil {
+		t.Fatal("Expected update-issue configuration to be parsed")
+	}
+
+	// With FieldParsingBoolValue mode, null values are treated as true (explicit enablement)
+	// This maintains backward compatibility where body: enables body updates
+	if workflowData.SafeOutputs.UpdateIssues.Body == nil {
+		t.Fatal("Expected body to be non-nil when set to null")
+	}
+
+	if !*workflowData.SafeOutputs.UpdateIssues.Body {
+		t.Fatal("Expected body to be true when set to null (backward compatibility)")
+	}
+}
+
+func TestUpdateIssueTitlePrefix(t *testing.T) {
+	// Test that title-prefix is parsed correctly
+	tmpDir := testutil.TempDir(t, "output-update-issue-title-prefix-test")
+
+	testContent := `---
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+engine: claude
+strict: false
+safe-outputs:
+  update-issue:
+    title-prefix: "[bot] "
+    body: true
+---
+
+# Test Update Issue Title Prefix
+
+This workflow tests the update-issue title-prefix configuration.
+`
+
+	testFile := filepath.Join(tmpDir, "test-update-issue-title-prefix.md")
+	if err := os.WriteFile(testFile, []byte(testContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	if err != nil {
+		t.Fatalf("Unexpected error parsing workflow with title-prefix: %v", err)
+	}
+
+	if workflowData.SafeOutputs == nil {
+		t.Fatal("Expected output configuration to be parsed")
+	}
+
+	if workflowData.SafeOutputs.UpdateIssues == nil {
+		t.Fatal("Expected update-issue configuration to be parsed")
+	}
+
+	if workflowData.SafeOutputs.UpdateIssues.TitlePrefix != "[bot] " {
+		t.Fatalf("Expected title-prefix to be '[bot] ', got '%s'", workflowData.SafeOutputs.UpdateIssues.TitlePrefix)
 	}
 }

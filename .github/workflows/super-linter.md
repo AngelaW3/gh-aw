@@ -1,9 +1,11 @@
 ---
+private: true
+emoji: "🔍"
 description: Runs Markdown quality checks using Super Linter and creates issues for violations
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 14 * * 1-5" # 2 PM UTC, weekdays only
+    - cron: "daily around 14:00 on weekdays" # ~2 PM UTC, weekdays only
 permissions:
   contents: read
   actions: read
@@ -18,8 +20,8 @@ engine: copilot
 name: Super Linter Report
 timeout-minutes: 15
 imports:
-  - shared/mood.md
   - shared/reporting.md
+  - shared/otlp.md
 jobs:
   super_linter:
     runs-on: ubuntu-latest
@@ -30,15 +32,15 @@ jobs:
       statuses: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7.0.0
         with:
           # super-linter needs the full git history to get the
           # list of files that changed across commits
           fetch-depth: 0
           persist-credentials: false
       
-      - name: Super-linter
-        uses: super-linter/super-linter@v8.2.1 # x-release-please-version
+      - name: Run super-linter
+        uses: super-linter/super-linter@v8.6.0 # x-release-please-version
         id: super-linter
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -64,25 +66,34 @@ jobs:
           else
             echo "needs-linting=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Fix super-linter log permissions
+        if: always()
+        run: |
+          if [ -f "super-linter.log" ]; then
+            chmod 644 super-linter.log
+          fi
       
       - name: Upload super-linter log
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7.0.1
         with:
           name: super-linter-log
           path: super-linter.log
           retention-days: 7
 steps:
   - name: Download super-linter log
-    uses: actions/download-artifact@v6
+    uses: actions/download-artifact@v8.0.1
     with:
       name: super-linter-log
-      path: /tmp/gh-aw/
+      path: /tmp/gh-aw/agent/
 tools:
+  cli-proxy: true
   cache-memory: true
   edit:
   bash:
     - "*"
+
 ---
 
 # Super Linter Analysis Report
@@ -98,7 +109,7 @@ You are an expert code quality analyst for a Go-based GitHub CLI extension proje
 
 ## Your Task
 
-1. **Read the linter output** from `/tmp/gh-aw/super-linter.log` using the bash tool
+1. **Read the linter output** from `/tmp/gh-aw/agent/super-linter.log` using the bash tool
 2. **Analyze the findings**:
    - Categorize errors by severity (critical, high, medium, low)
    - Identify patterns in the errors
@@ -184,7 +195,7 @@ docker run --rm \
   -e RUN_LOCAL=true \
   -e VALIDATE_MARKDOWN=true \
   -v $(pwd):/tmp/lint \
-  ghcr.io/super-linter/super-linter:slim-v8
+  ghcr.io/super-linter/super-linter:slim-v8.6.0
 
 # Run super-linter on specific file types only
 # For example, to validate only Markdown files:
@@ -192,7 +203,7 @@ docker run --rm \
   -e RUN_LOCAL=true \
   -e VALIDATE_MARKDOWN=true \
   -v $(pwd):/tmp/lint \
-  ghcr.io/super-linter/super-linter:slim-v8
+  ghcr.io/super-linter/super-linter:slim-v8.6.0
 ```
 
 **Note**: The Docker command uses the same super-linter configuration as this workflow. Files are mounted from your current directory to `/tmp/lint` in the container.
@@ -200,3 +211,5 @@ docker run --rm \
 ## Security Note
 
 Treat linter output as potentially sensitive. Do not expose credentials, API keys, or other secrets that might appear in file paths or error messages.
+
+{{#runtime-import shared/noop-reminder.md}}

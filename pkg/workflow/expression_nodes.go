@@ -1,7 +1,6 @@
 package workflow
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
@@ -29,8 +28,29 @@ type AndNode struct {
 	Left, Right ConditionNode
 }
 
+// needsParensAsAndOperand returns true when child must be wrapped in parentheses
+// when it appears as an operand of an && expression.  Or-level nodes and opaque
+// ExpressionNodes must be wrapped to preserve operator precedence.
+// NotNode is also wrapped to prevent the leading ! from becoming a YAML type-tag
+// indicator when the full expression is placed in an `if:` YAML value.
+func needsParensAsAndOperand(child ConditionNode) bool {
+	switch child.(type) {
+	case *OrNode, *DisjunctionNode, *ExpressionNode, *NotNode:
+		return true
+	}
+	return false
+}
+
 func (a *AndNode) Render() string {
-	return fmt.Sprintf("(%s) && (%s)", a.Left.Render(), a.Right.Render())
+	leftStr := a.Left.Render()
+	if needsParensAsAndOperand(a.Left) {
+		leftStr = "(" + leftStr + ")"
+	}
+	rightStr := a.Right.Render()
+	if needsParensAsAndOperand(a.Right) {
+		rightStr = "(" + rightStr + ")"
+	}
+	return leftStr + " && " + rightStr
 }
 
 // OrNode represents an OR operation between two conditions
@@ -38,8 +58,10 @@ type OrNode struct {
 	Left, Right ConditionNode
 }
 
+// || has the lowest precedence of any boolean operator, so no child of an OR
+// expression ever needs explicit parentheses to preserve evaluation order.
 func (o *OrNode) Render() string {
-	return fmt.Sprintf("(%s) || (%s)", o.Left.Render(), o.Right.Render())
+	return o.Left.Render() + " || " + o.Right.Render()
 }
 
 // NotNode represents a NOT operation on a condition
@@ -51,18 +73,9 @@ func (n *NotNode) Render() string {
 	// For simple function calls like cancelled(), render as !cancelled() instead of !(cancelled())
 	// This prevents GitHub Actions from interpreting the extra parentheses as an object structure
 	if _, isFunctionCall := n.Child.(*FunctionCallNode); isFunctionCall {
-		return fmt.Sprintf("!%s", n.Child.Render())
+		return "!" + n.Child.Render()
 	}
-	return fmt.Sprintf("!(%s)", n.Child.Render())
-}
-
-// ParenthesesNode wraps a condition in parentheses for proper YAML interpretation
-type ParenthesesNode struct {
-	Child ConditionNode
-}
-
-func (p *ParenthesesNode) Render() string {
-	return fmt.Sprintf("(%s)", p.Child.Render())
+	return "!(" + n.Child.Render() + ")"
 }
 
 // DisjunctionNode represents an OR operation with multiple terms to avoid deep nesting
@@ -84,6 +97,7 @@ func (d *DisjunctionNode) Render() string {
 		return d.RenderMultiline()
 	}
 
+	expressionNodesLog.Printf("Rendering inline disjunction with %d terms", len(d.Terms))
 	var parts []string
 	for _, term := range d.Terms {
 		parts = append(parts, term.Render())
@@ -136,7 +150,7 @@ func (f *FunctionCallNode) Render() string {
 	for _, arg := range f.Arguments {
 		args = append(args, arg.Render())
 	}
-	return fmt.Sprintf("%s(%s)", f.FunctionName, strings.Join(args, ", "))
+	return f.FunctionName + "(" + strings.Join(args, ", ") + ")"
 }
 
 // PropertyAccessNode represents property access like github.event.action
@@ -154,7 +168,9 @@ type StringLiteralNode struct {
 }
 
 func (s *StringLiteralNode) Render() string {
-	return fmt.Sprintf("'%s'", s.Value)
+	// GitHub Actions single-quoted strings escape embedded single quotes by doubling them.
+	escaped := strings.ReplaceAll(s.Value, "'", "''")
+	return "'" + escaped + "'"
 }
 
 // BooleanLiteralNode represents a boolean literal value
@@ -169,15 +185,6 @@ func (b *BooleanLiteralNode) Render() string {
 	return "false"
 }
 
-// NumberLiteralNode represents a numeric literal value
-type NumberLiteralNode struct {
-	Value string
-}
-
-func (n *NumberLiteralNode) Render() string {
-	return n.Value
-}
-
 // ComparisonNode represents comparison operations like ==, !=, <, >, <=, >=
 type ComparisonNode struct {
 	Left     ConditionNode
@@ -186,26 +193,5 @@ type ComparisonNode struct {
 }
 
 func (c *ComparisonNode) Render() string {
-	return fmt.Sprintf("%s %s %s", c.Left.Render(), c.Operator, c.Right.Render())
-}
-
-// TernaryNode represents ternary conditional expressions like condition ? true_value : false_value
-type TernaryNode struct {
-	Condition  ConditionNode
-	TrueValue  ConditionNode
-	FalseValue ConditionNode
-}
-
-func (t *TernaryNode) Render() string {
-	return fmt.Sprintf("%s ? %s : %s", t.Condition.Render(), t.TrueValue.Render(), t.FalseValue.Render())
-}
-
-// ContainsNode represents array membership checks using contains() function
-type ContainsNode struct {
-	Array ConditionNode
-	Value ConditionNode
-}
-
-func (c *ContainsNode) Render() string {
-	return fmt.Sprintf("contains(%s, %s)", c.Array.Render(), c.Value.Render())
+	return c.Left.Render() + " " + c.Operator + " " + c.Right.Render()
 }

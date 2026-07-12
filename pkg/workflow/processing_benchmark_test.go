@@ -41,8 +41,7 @@ Simple tool processing test.
 
 	compiler := NewCompiler()
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = compiler.ParseWorkflowFile(testFile)
 	}
 }
@@ -59,11 +58,9 @@ func BenchmarkProcessToolsComplex(b *testing.B) {
 on: push
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
+  issues: read
+  pull-requests: read
 engine: copilot
-features:
-  dangerous-permissions-write: true
 strict: false
 tools:
   github:
@@ -95,8 +92,7 @@ Complex tool configuration processing.
 
 	compiler := NewCompiler()
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = compiler.ParseWorkflowFile(testFile)
 	}
 }
@@ -135,8 +131,7 @@ Simple safe outputs configuration.
 
 	compiler := NewCompiler()
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = compiler.ParseWorkflowFile(testFile)
 	}
 }
@@ -190,8 +185,7 @@ Complex safe outputs configuration.
 
 	compiler := NewCompiler()
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = compiler.ParseWorkflowFile(testFile)
 	}
 }
@@ -232,8 +226,7 @@ Network permissions processing.
 
 	compiler := NewCompiler()
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = compiler.ParseWorkflowFile(testFile)
 	}
 }
@@ -250,14 +243,12 @@ func BenchmarkProcessPermissions(b *testing.B) {
 on: push
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
+  issues: read
+  pull-requests: read
   actions: read
-  discussions: write
-  deployments: write
+  discussions: read
+  deployments: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 ---
 
@@ -273,8 +264,7 @@ Permission processing test.
 
 	compiler := NewCompiler()
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = compiler.ParseWorkflowFile(testFile)
 	}
 }
@@ -288,14 +278,13 @@ func BenchmarkProcessRoles(b *testing.B) {
 	defer os.RemoveAll(tmpDir)
 
 	testContent := `---
-on: issues
-roles: [admin, maintainer, write, read]
+on:
+  issues: null
+  roles: [admin, maintainer, write, read]
 permissions:
   contents: read
-  issues: write
+  issues: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 ---
 
@@ -311,8 +300,7 @@ Role processing test.
 
 	compiler := NewCompiler()
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = compiler.ParseWorkflowFile(testFile)
 	}
 }

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { globPatternToRegex } from "./glob_pattern_helpers.cjs";
 
 describe("push_repo_memory.cjs - globPatternToRegex helper", () => {
@@ -130,7 +130,7 @@ describe("push_repo_memory.cjs - globPatternToRegex helper", () => {
     });
 
     it("should match multiple file extensions", () => {
-      const patterns = ["*.json", "*.jsonl", "*.csv", "*.md"].map(globPatternToRegex);
+      const patterns = ["*.json", "*.jsonl", "*.csv", "*.md"].map(p => globPatternToRegex(p));
 
       const testCases = [
         { file: "data.json", shouldMatch: true },
@@ -1008,8 +1008,8 @@ describe("push_repo_memory.cjs - shell injection security tests", () => {
       const scriptPath = path.join(import.meta.dirname, "push_repo_memory.cjs");
       const scriptContent = fs.readFileSync(scriptPath, "utf8");
 
-      // Should import execGitSync from git_helpers, not use execSync or spawnSync directly
-      expect(scriptContent).toContain('const { execGitSync } = require("./git_helpers.cjs")');
+      // Should import execGitSync (and getGitAuthEnv) from git_helpers, not use execSync or spawnSync directly
+      expect(scriptContent).toContain('require("./git_helpers.cjs")');
       expect(scriptContent).not.toContain('const { execSync } = require("child_process")');
       expect(scriptContent).not.toContain('const { spawnSync } = require("child_process")');
 
@@ -1018,6 +1018,66 @@ describe("push_repo_memory.cjs - shell injection security tests", () => {
 
       // Should use execGitSync function calls
       expect(scriptContent).toContain("execGitSync([");
+    });
+
+    it("should not use git rm -rf to clear orphan branch (ENOBUFS fix for large repos)", () => {
+      // Regression test for: push_repo_memory fails with ENOBUFS on large repos
+      // after disabling sparse checkout.
+      //
+      // Root cause: "git rm -r -f --ignore-unmatch ." with stdio:pipe pipes a
+      // "rm 'path'" line for every file in the index. On repos with 10K+ files
+      // this exhausts spawnSync's pipe buffer and throws ENOBUFS.
+      //
+      // Fix: use "git read-tree --empty" (zero output, O(1)) to clear the index,
+      // then remove the working-tree files with Node.js fs.rmSync instead of git.
+      // Sparse-checkout must NOT be disabled before the branch switch, because
+      // "git sparse-checkout disable" forces git to materialise the entire working
+      // tree from the source branch, which also risks ENOBUFS on large repos.
+
+      const fs = require("fs");
+      const path = require("path");
+
+      const scriptPath = path.join(import.meta.dirname, "push_repo_memory.cjs");
+      const scriptContent = fs.readFileSync(scriptPath, "utf8");
+
+      // Must NOT call "git sparse-checkout disable" – this triggers a full
+      // working-tree expansion and is not needed for the orphan/memory branch.
+      expect(scriptContent).not.toContain('"sparse-checkout", "disable"');
+
+      // Must NOT use "git rm -r -f" to clear the orphan branch index – this
+      // outputs one line per file and causes ENOBUFS on large repos with
+      // stdio: "pipe".
+      expect(scriptContent).not.toContain('"rm", "-r", "-f"');
+      expect(scriptContent).not.toContain('execGitSync(["rm"');
+
+      // Must use "git read-tree --empty" to reset the index (zero output).
+      expect(scriptContent).toContain('"read-tree", "--empty"');
+
+      // Must use Node.js fs.rmSync for working-directory cleanup (no pipes).
+      expect(scriptContent).toContain("fs.rmSync(");
+    });
+
+    it("should use git add --sparse to handle sparse-checkout on orphan branch creation", () => {
+      // Regression test for: push_repo_memory fails with sparse-checkout error on first run.
+      //
+      // Root cause: "git checkout --orphan" can re-activate sparse-checkout behaviour.
+      // A plain "git add ." then fails because the files fall outside the sparse-checkout
+      // definition.
+      //
+      // Fix: use "git add --sparse ." so files are staged regardless of whether
+      // sparse-checkout is active.
+
+      const fs = require("fs");
+      const path = require("path");
+
+      const scriptPath = path.join(import.meta.dirname, "push_repo_memory.cjs");
+      const scriptContent = fs.readFileSync(scriptPath, "utf8");
+
+      // Must use "git add --sparse ." to stage files regardless of sparse-checkout state.
+      expect(scriptContent).toContain('"add", "--sparse", "."');
+
+      // Must NOT use plain "git add ." which breaks under sparse-checkout.
+      expect(scriptContent).not.toContain('"add", "."');
     });
 
     it("should safely handle malicious branch names", () => {
@@ -1114,5 +1174,470 @@ describe("push_repo_memory.cjs - shell injection security tests", () => {
       // Should use safe execGitSync with args array
       expect(scriptContent).toContain("execGitSync([");
     });
+  });
+
+  describe("Cross-repository allowlist validation", () => {
+    let mockCore, mockContext, mockExecGitSync, mockFs;
+
+    beforeEach(() => {
+      // Reset mocks
+      mockCore = {
+        info: vi.fn(),
+        warning: vi.fn(),
+        error: vi.fn(),
+        debug: vi.fn(),
+        setFailed: vi.fn(),
+        setOutput: vi.fn(),
+      };
+
+      mockContext = {
+        repo: {
+          owner: "test-owner",
+          repo: "test-repo",
+        },
+      };
+
+      mockExecGitSync = vi.fn();
+      mockFs = {
+        existsSync: vi.fn(),
+        readFileSync: vi.fn(),
+        writeFileSync: vi.fn(),
+        mkdirSync: vi.fn(),
+        readdirSync: vi.fn(),
+        statSync: vi.fn(),
+        copyFileSync: vi.fn(),
+      };
+
+      // Set up global mocks
+      global.core = mockCore;
+      global.context = mockContext;
+
+      // Set required env vars for main() to run
+      process.env.ARTIFACT_DIR = "/tmp/test-artifact";
+      process.env.MEMORY_ID = "test-memory";
+      process.env.BRANCH_NAME = "memory/test";
+      process.env.GH_TOKEN = "test-token";
+      process.env.GITHUB_RUN_ID = "123456";
+      process.env.GITHUB_WORKSPACE = "/tmp/workspace";
+    });
+
+    afterEach(() => {
+      delete global.core;
+      delete global.context;
+      delete process.env.TARGET_REPO;
+      delete process.env.REPO_MEMORY_ALLOWED_REPOS;
+      delete process.env.ARTIFACT_DIR;
+      delete process.env.MEMORY_ID;
+      delete process.env.BRANCH_NAME;
+      delete process.env.GH_TOKEN;
+      delete process.env.GITHUB_RUN_ID;
+      delete process.env.GITHUB_WORKSPACE;
+      vi.resetModules();
+    });
+
+    it("should reject target repository not in allowlist", async () => {
+      process.env.TARGET_REPO = "other-owner/other-repo";
+      process.env.REPO_MEMORY_ALLOWED_REPOS = "allowed-owner/allowed-repo";
+
+      // Mock fs to make artifact dir exist
+      mockFs.existsSync.mockReturnValue(true);
+
+      // Import and run with mocked dependencies
+      const mockRequire = moduleName => {
+        if (moduleName === "fs") return mockFs;
+        if (moduleName === "./git_helpers.cjs") return { execGitSync: mockExecGitSync };
+        return vi.requireActual(moduleName);
+      };
+
+      // Load module with mocks
+      vi.doMock("fs", () => mockFs);
+      vi.doMock("./git_helpers.cjs", () => ({ execGitSync: mockExecGitSync }));
+
+      const { main } = await import("./push_repo_memory.cjs");
+      await main();
+
+      expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("E004:"));
+      expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("not in the allowed-repos list"));
+    });
+
+    it("should allow target repository in allowlist", async () => {
+      process.env.TARGET_REPO = "allowed-owner/allowed-repo";
+      process.env.REPO_MEMORY_ALLOWED_REPOS = "allowed-owner/allowed-repo,other-owner/other-repo";
+
+      // Mock fs to make artifact dir exist with no files (to avoid git operations)
+      mockFs.existsSync.mockReturnValue(true);
+      mockFs.readdirSync.mockReturnValue([]);
+
+      vi.doMock("fs", () => mockFs);
+      vi.doMock("./git_helpers.cjs", () => ({ execGitSync: mockExecGitSync }));
+
+      const { main } = await import("./push_repo_memory.cjs");
+      await main();
+
+      expect(mockCore.setFailed).not.toHaveBeenCalled();
+      expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Memory directory not found"));
+    });
+
+    it("should allow default repository without allowlist", async () => {
+      // Default repo is test-owner/test-repo (from mockContext)
+      process.env.TARGET_REPO = "test-owner/test-repo";
+      // No REPO_MEMORY_ALLOWED_REPOS set
+
+      // Mock fs to make artifact dir not exist (quick exit without error)
+      mockFs.existsSync.mockReturnValue(false);
+
+      vi.doMock("fs", () => mockFs);
+      vi.doMock("./git_helpers.cjs", () => ({ execGitSync: mockExecGitSync }));
+
+      const { main } = await import("./push_repo_memory.cjs");
+      await main();
+
+      expect(mockCore.setFailed).not.toHaveBeenCalled();
+      expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Memory directory not found"));
+    });
+
+    it("should reject branch name that does not start with memory/", async () => {
+      // "invalid-branch" has no "/" separator and is not a known wiki branch name
+      process.env.BRANCH_NAME = "invalid-branch";
+      process.env.TARGET_REPO = "test-owner/test-repo";
+
+      mockFs.existsSync.mockReturnValue(false);
+
+      vi.doMock("fs", () => mockFs);
+      vi.doMock("./git_helpers.cjs", () => ({ execGitSync: mockExecGitSync }));
+
+      const { main } = await import("./push_repo_memory.cjs");
+      await main();
+
+      expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("ERR_VALIDATION"));
+      expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("must be namespaced"));
+      // No git operations should have been attempted
+      expect(mockExecGitSync).not.toHaveBeenCalled();
+    });
+
+    it("should reject branch name memory/ with no suffix", async () => {
+      // "memory/" has a slash but nothing after it – not a valid namespaced branch
+      process.env.BRANCH_NAME = "memory/";
+      process.env.TARGET_REPO = "test-owner/test-repo";
+
+      mockFs.existsSync.mockReturnValue(false);
+
+      vi.doMock("fs", () => mockFs);
+      vi.doMock("./git_helpers.cjs", () => ({ execGitSync: mockExecGitSync }));
+
+      const { main } = await import("./push_repo_memory.cjs");
+      await main();
+
+      expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("ERR_VALIDATION"));
+      expect(mockExecGitSync).not.toHaveBeenCalled();
+    });
+
+    it("should accept custom branch-prefix branches like campaigns/metrics", () => {
+      // The Go compiler supports custom branch-prefix values (e.g. "campaigns") so
+      // generated branch names like "campaigns/metrics" must pass validation.
+      const nodeFs = require("fs");
+      const nodePath = require("path");
+
+      const scriptPath = nodePath.join(import.meta.dirname, "push_repo_memory.cjs");
+      const scriptContent = nodeFs.readFileSync(scriptPath, "utf8");
+
+      // Must use a general namespacing check, not a hard-coded "memory/" prefix
+      expect(scriptContent).toContain("isNamespaced");
+      expect(scriptContent).toContain("isKnownWikiBranch");
+      // Must NOT hard-code "memory/" as the only valid prefix
+      expect(scriptContent).not.toContain('must start with "memory/"');
+    });
+
+    it("should accept wiki branch names (master, main, gh-pages) only for wiki repos", () => {
+      // Wiki memory uses bare branch names ("master" by default). The compiler always
+      // appends ".wiki" to TARGET_REPO for wiki memory, so the cross-validation check
+      // must confirm that known wiki branch names are rejected for non-wiki repos.
+      const nodeFs = require("fs");
+      const nodePath = require("path");
+
+      const scriptPath = nodePath.join(import.meta.dirname, "push_repo_memory.cjs");
+      const scriptContent = nodeFs.readFileSync(scriptPath, "utf8");
+
+      expect(scriptContent).toContain('"master"');
+      expect(scriptContent).toContain('"main"');
+      expect(scriptContent).toContain('"gh-pages"');
+      // Must perform the wiki-repo cross-check
+      expect(scriptContent).toContain("isWikiRepo");
+      expect(scriptContent).toContain('.endsWith(".wiki")');
+      expect(scriptContent).toContain("isKnownWikiBranch && !isWikiRepo");
+    });
+
+    it("should reject known wiki branch name for a non-wiki target repo", async () => {
+      // The compiler only generates wiki branch names when wiki: true, in which case
+      // TARGET_REPO is appended with ".wiki".  If someone passes TARGET_REPO without
+      // ".wiki" but uses "master" as the branch, that would push to the default branch
+      // of the main repository – this must be blocked.
+      process.env.BRANCH_NAME = "master";
+      process.env.TARGET_REPO = "test-owner/test-repo"; // no ".wiki" suffix
+
+      mockFs.existsSync.mockReturnValue(false);
+
+      vi.doMock("fs", () => mockFs);
+      vi.doMock("./git_helpers.cjs", () => ({ execGitSync: mockExecGitSync }));
+
+      const { main } = await import("./push_repo_memory.cjs");
+      await main();
+
+      expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("ERR_VALIDATION"));
+      expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining('must end with ".wiki"'));
+      // No git operations should have been attempted
+      expect(mockExecGitSync).not.toHaveBeenCalled();
+    });
+
+    it("should propagate git fetch authentication failure instead of silently creating orphan branch", async () => {
+      // Regression: a transient network / auth error during fetch must NOT fall
+      // through to orphan-branch creation – it must surface as a workflow failure.
+      //
+      // Since vi.doMock cannot intercept CJS require() calls for git_helpers.cjs
+      // in this test environment, we rely on real git (which will fail with an
+      // auth/network error for a non-existent repo/token) to exercise the path.
+      const nodeFs = require("fs");
+      const nodePath = require("path");
+      const os = require("os");
+
+      // Create a real artifact directory so fs.existsSync passes
+      const tmpArtifactDir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), "gh-aw-art-"));
+      process.env.ARTIFACT_DIR = tmpArtifactDir;
+      process.env.TARGET_REPO = "test-owner/test-repo";
+
+      try {
+        vi.doMock("./git_helpers.cjs", () => ({ execGitSync: mockExecGitSync }));
+
+        const { main } = await import("./push_repo_memory.cjs");
+        await main();
+
+        // Real git fetch with an invalid token returns an auth / network error,
+        // not "couldn't find remote ref". The discrimination logic must rethrow
+        // that error so the outer catch calls core.setFailed.
+        expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("Failed to checkout branch"));
+        // Must NOT have proceeded to orphan-branch creation
+        const orphanCallMade = mockExecGitSync.mock.calls.some(([args]) => Array.isArray(args) && args.includes("--orphan"));
+        expect(orphanCallMade).toBe(false);
+      } finally {
+        nodeFs.rmSync(tmpArtifactDir, { recursive: true, force: true });
+      }
+    }, 60_000);
+
+    it("should discriminate between missing-branch and auth/network fetch failures (source check)", () => {
+      // Verifies that the fetch-error handler inspects the error message and
+      // only falls through to orphan-branch creation when git reports a
+      // "missing ref" – not on auth or network failures.
+      const nodeFs = require("fs");
+      const nodePath = require("path");
+
+      const scriptPath = nodePath.join(import.meta.dirname, "push_repo_memory.cjs");
+      const scriptContent = nodeFs.readFileSync(scriptPath, "utf8");
+
+      // Must define an isMissingBranch guard in the fetch-error handler
+      expect(scriptContent).toContain("isMissingBranch");
+      // Must detect git's canonical "missing branch" message
+      expect(scriptContent).toContain("couldn't find remote ref");
+      expect(scriptContent).toContain("remote branch .* not found");
+      // Must rethrow non-missing-branch errors rather than silently creating an
+      // orphan branch
+      expect(scriptContent).toContain("if (!isMissingBranch)");
+      expect(scriptContent).toContain("throw fetchError");
+    });
+  });
+});
+
+describe("push_repo_memory.cjs - changed-file limit checks", () => {
+  it("should enforce MAX_FILE_COUNT against changed files, not scanned wiki file count (source check)", () => {
+    const nodeFs = require("fs");
+    const nodePath = require("path");
+    const scriptPath = nodePath.join(import.meta.dirname, "push_repo_memory.cjs");
+    const scriptContent = nodeFs.readFileSync(scriptPath, "utf8");
+
+    expect(scriptContent).toContain("changedFileCount");
+    expect(scriptContent).toContain('execGitSync(["status", "--porcelain"])');
+    expect(scriptContent).toContain("Too many changed files");
+    expect(scriptContent).not.toContain("if (filesToCopy.length > maxFileCount)");
+    expect(scriptContent).toContain("if (changedFileCount > maxFileCount)");
+  });
+
+  it("should fail when formatting expands a JSON file beyond MAX_FILE_SIZE (source check)", () => {
+    const nodeFs = require("fs");
+    const nodePath = require("path");
+    const scriptPath = nodePath.join(import.meta.dirname, "push_repo_memory.cjs");
+    const scriptContent = nodeFs.readFileSync(scriptPath, "utf8");
+
+    expect(scriptContent).toContain('Buffer.byteLength(formatted, "utf8")');
+    expect(scriptContent).toContain("Formatted JSON exceeds MAX_FILE_SIZE");
+    expect(scriptContent).toContain("FormatJSONSizeLimitError");
+  });
+});
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Signed-commit push tests
+// Verifies that push_repo_memory delegates to pushSignedCommits (GraphQL-based
+// signed commits) instead of plain git push.
+// ──────────────────────────────────────────────────────────────────────────────
+
+describe("push_repo_memory.cjs - signed commit push (pushSignedCommits delegation)", () => {
+  it("should import and call pushSignedCommits instead of plain git push (source check)", () => {
+    const nodeFs = require("fs");
+    const nodePath = require("path");
+
+    const scriptPath = nodePath.join(import.meta.dirname, "push_repo_memory.cjs");
+    const scriptContent = nodeFs.readFileSync(scriptPath, "utf8");
+
+    // Must require the shared signed-commit helper
+    expect(scriptContent).toContain('require("./push_signed_commits.cjs")');
+    expect(scriptContent).toContain("pushSignedCommits");
+
+    // Must capture remote HEAD SHA before making the local commit
+    expect(scriptContent).toContain("baseRef");
+    expect(scriptContent).toContain('rev-parse", "HEAD"');
+
+    // Must configure origin remote so pushSignedCommits can resolve the remote branch
+    expect(scriptContent).toContain('"remote", "set-url"');
+    expect(scriptContent).toContain("getGitAuthEnv");
+
+    // Must use GitHub client (global `github`) from @actions/github-script
+    expect(scriptContent).toContain("githubClient: github");
+
+    // Must NOT use a plain git push as the primary push mechanism
+    // (only the retry-pull helper uses repoUrlWithToken)
+    expect(scriptContent).not.toContain('"push", repoUrlWithToken');
+
+    // Must include a GH013 detection message
+    expect(scriptContent).toContain("GH013");
+    expect(scriptContent).toContain("verified (signed) commits");
+  });
+
+  describe("pushSignedCommits integration - source checks", () => {
+    it("should capture baseRef from rev-parse HEAD after checkout and pass it to pushSignedCommits", () => {
+      const nodeFs = require("fs");
+      const nodePath = require("path");
+      const scriptPath = nodePath.join(import.meta.dirname, "push_repo_memory.cjs");
+      const scriptContent = nodeFs.readFileSync(scriptPath, "utf8");
+
+      // Must capture remote HEAD SHA after checkout for the rev-list base
+      expect(scriptContent).toContain('"rev-parse", "HEAD"');
+      // baseRef variable must be assigned the result and trimmed
+      expect(scriptContent).toContain("baseRef =");
+      expect(scriptContent).toContain(".trim()");
+      // Must be threaded through to pushSignedCommits
+      expect(scriptContent).toContain("baseRef: currentBaseRef");
+    });
+
+    it("should configure origin remote URL to target repo (without embedded token) before calling pushSignedCommits", () => {
+      const nodeFs = require("fs");
+      const nodePath = require("path");
+      const scriptPath = nodePath.join(import.meta.dirname, "push_repo_memory.cjs");
+      const scriptContent = nodeFs.readFileSync(scriptPath, "utf8");
+
+      // Must update origin via execGitSync args array (not shell string)
+      expect(scriptContent).toContain('"remote", "set-url"');
+      // Must pass owner and repo separately to pushSignedCommits
+      expect(scriptContent).toContain("owner: targetOwner");
+      expect(scriptContent).toContain("repo: targetRepoName");
+      // Must pass the global github client
+      expect(scriptContent).toContain("githubClient: github");
+      // Must pass gitAuthEnv for the git-push fallback
+      expect(scriptContent).toContain("gitAuthEnv: getGitAuthEnv(ghToken)");
+    });
+
+    it("should refresh baseRef via ls-remote on retry when pushSignedCommits fails", () => {
+      const nodeFs = require("fs");
+      const nodePath = require("path");
+      const scriptPath = nodePath.join(import.meta.dirname, "push_repo_memory.cjs");
+      const scriptContent = nodeFs.readFileSync(scriptPath, "utf8");
+
+      // Must query ls-remote on retry to get the latest remote HEAD
+      expect(scriptContent).toContain('"ls-remote"');
+      expect(scriptContent).toContain("currentBaseRef");
+      // Must assign the fresh remote HEAD to currentBaseRef before retrying
+      expect(scriptContent).toContain("currentBaseRef = remoteHead");
+      // Must keep the retry loop with exponential backoff
+      expect(scriptContent).toContain("BASE_DELAY_MS * Math.pow(2, attempt)");
+    });
+
+    it("should surface a clear GH013 error message when signed-commit push is rejected (regression guard)", () => {
+      const nodeFs = require("fs");
+      const nodePath = require("path");
+      const scriptPath = nodePath.join(import.meta.dirname, "push_repo_memory.cjs");
+      const scriptContent = nodeFs.readFileSync(scriptPath, "utf8");
+
+      // Must detect GH013 / "Commits must have verified signatures" rejection
+      expect(scriptContent).toContain("GH013");
+      expect(scriptContent).toContain("must have verified signatures");
+      // Must emit an actionable error message that mentions the cause and fix
+      expect(scriptContent).toContain("verified (signed) commits");
+      expect(scriptContent).toContain("repo-memory:");
+      // Must include guidance about unsupported file types in the fallback message
+      expect(scriptContent).toContain("symlinks");
+    });
+  });
+});
+
+// ──────────────────────────────────────────────────────────────────────────────
+// API branch seeding tests
+// Verifies that push_repo_memory seeds new memory branches via the GitHub REST
+// API (server-signed commits) before falling back to the orphan-branch path.
+// ──────────────────────────────────────────────────────────────────────────────
+
+describe("push_repo_memory.cjs - API branch seeding for signed commits", () => {
+  it("should use EMPTY_TREE_SHA and parents:[] to create a root seed commit (source check)", () => {
+    const nodeFs = require("fs");
+    const nodePath = require("path");
+    const scriptPath = nodePath.join(import.meta.dirname, "push_repo_memory.cjs");
+    const scriptContent = nodeFs.readFileSync(scriptPath, "utf8");
+
+    // Must define the well-known empty-tree SHA as the seed tree
+    expect(scriptContent).toContain("4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+    // Must call createCommit with an empty parents array (root/orphan commit)
+    expect(scriptContent).toContain("github.rest.git.createCommit");
+    expect(scriptContent).toContain("parents: []");
+    // Must create the branch ref pointing at the seed commit
+    expect(scriptContent).toContain("github.rest.git.createRef");
+    // Must set baseRef to the seed commit SHA so pushSignedCommits can use the
+    // GraphQL signed-commit path instead of the unsigned git push fallback
+    expect(scriptContent).toContain("seedCommit.sha");
+  });
+
+  it("should fall back to orphan branch with core.warning when API seeding fails (source check)", () => {
+    const nodeFs = require("fs");
+    const nodePath = require("path");
+    const scriptPath = nodePath.join(import.meta.dirname, "push_repo_memory.cjs");
+    const scriptContent = nodeFs.readFileSync(scriptPath, "utf8");
+
+    // Must emit a warning identifying the API seeding failure and fallback
+    expect(scriptContent).toContain("falling back to orphan branch");
+    // The fallback must still create an orphan branch (original path preserved)
+    expect(scriptContent).toContain('"--orphan"');
+    expect(scriptContent).toContain('"read-tree", "--empty"');
+  });
+
+  it("should treat 422 Reference-already-exists as success during concurrent branch creation (source check)", () => {
+    const nodeFs = require("fs");
+    const nodePath = require("path");
+    const scriptPath = nodePath.join(import.meta.dirname, "push_repo_memory.cjs");
+    const scriptContent = nodeFs.readFileSync(scriptPath, "utf8");
+
+    // Must detect the 422 status code or the GitHub "Reference already exists" message
+    expect(scriptContent).toContain("422|Reference already exists");
+    // Must not rethrow a 422 error – branch is used as-is after concurrent creation
+    expect(scriptContent).toContain("Reference already exists");
+  });
+
+  it("should split targetOwner/targetRepoName before the checkout block (source check)", () => {
+    const nodeFs = require("fs");
+    const nodePath = require("path");
+    const scriptPath = nodePath.join(import.meta.dirname, "push_repo_memory.cjs");
+    const scriptContent = nodeFs.readFileSync(scriptPath, "utf8");
+
+    // targetOwner/targetRepoName must be declared before the checkout section
+    // so they are available for the GitHub REST API seeding calls
+    const splitIdx = scriptContent.indexOf('targetRepo.split("/")');
+    const checkoutIdx = scriptContent.indexOf("Checking out branch:");
+    expect(splitIdx).toBeGreaterThan(-1);
+    expect(checkoutIdx).toBeGreaterThan(-1);
+    expect(splitIdx).toBeLessThan(checkoutIdx);
   });
 });

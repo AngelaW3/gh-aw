@@ -13,9 +13,11 @@ interface SafeOutputConfig {
  */
 interface CreateIssueConfig extends SafeOutputConfig {
   "title-prefix"?: string;
+  "deduplicate-by-title"?: boolean | number;
   labels?: string[];
   "target-repo"?: string;
   "allowed-repos"?: string[];
+  footer?: boolean;
 }
 
 /**
@@ -26,6 +28,7 @@ interface CreateDiscussionConfig extends SafeOutputConfig {
   "category-id"?: string;
   "target-repo"?: string;
   "allowed-repos"?: string[];
+  footer?: boolean;
 }
 
 /**
@@ -36,6 +39,8 @@ interface CloseDiscussionConfig extends SafeOutputConfig {
   "required-title-prefix"?: string;
   "required-category"?: string;
   target?: string;
+  /** When false, any body provided by the agent is silently dropped and the discussion is closed without a comment. Default: true. */
+  "allow-body"?: boolean;
 }
 
 /**
@@ -45,6 +50,8 @@ interface CloseIssueConfig extends SafeOutputConfig {
   "required-labels"?: string[];
   "required-title-prefix"?: string;
   target?: string;
+  /** When false, any body provided by the agent is silently dropped and the issue is closed without a comment. Default: true. */
+  "allow-body"?: boolean;
 }
 
 /**
@@ -79,8 +86,14 @@ interface AddCommentConfig extends SafeOutputConfig {
 interface CreatePullRequestConfig extends SafeOutputConfig {
   "title-prefix"?: string;
   labels?: string[];
+  reviewers?: string | string[];
+  "team-reviewers"?: string | string[];
+  assignees?: string | string[];
   draft?: boolean;
   "if-no-changes"?: string;
+  "allowed-branches"?: string[];
+  footer?: boolean;
+  "auto-close-issue"?: boolean | string;
 }
 
 /**
@@ -89,6 +102,44 @@ interface CreatePullRequestConfig extends SafeOutputConfig {
 interface CreatePullRequestReviewCommentConfig extends SafeOutputConfig {
   side?: string;
   target?: string;
+}
+
+/**
+ * Configuration for submitting a consolidated PR review.
+ * The footer field controls when AI-generated footer is added to the review body:
+ * - "always" (default): Always include footer
+ * - "none": Never include footer
+ * - "if-body": Only include footer when review has body text
+ * Boolean values are also supported: true maps to "always", false maps to "none".
+ */
+interface SubmitPullRequestReviewConfig extends SafeOutputConfig {
+  target?: string;
+  "target-repo"?: string;
+  "allowed-repos"?: string[];
+  "allowed-events"?: Array<"APPROVE" | "COMMENT" | "REQUEST_CHANGES">;
+  footer?: boolean | "always" | "none" | "if-body";
+}
+
+/**
+ * Configuration for replying to pull request review comments.
+ * Inherits common fields (e.g. "github-token") from SafeOutputConfig.
+ */
+interface ReplyToPullRequestReviewCommentConfig extends SafeOutputConfig {
+  target?: string;
+  "target-repo"?: string;
+  "allowed-repos"?: string[];
+  footer?: boolean;
+}
+
+/**
+ * Configuration for resolving pull request review threads.
+ * Resolution is scoped to the triggering PR only.
+ *
+ * Inherits common fields (e.g. "github-token") from SafeOutputConfig.
+ * The only new field explicitly supported on this interface is "max".
+ */
+interface ResolvePullRequestReviewThreadConfig extends SafeOutputConfig {
+  // "max" is the only field added beyond those inherited from SafeOutputConfig
 }
 
 /**
@@ -117,6 +168,7 @@ interface AddLabelsConfig extends SafeOutputConfig {
  */
 interface AddReviewerConfig extends SafeOutputConfig {
   reviewers?: string[];
+  "team-reviewers"?: string[];
   target?: string;
 }
 
@@ -128,6 +180,7 @@ interface UpdateIssueConfig extends SafeOutputConfig {
   target?: string;
   title?: boolean;
   body?: boolean;
+  footer?: boolean;
 }
 
 /**
@@ -137,6 +190,7 @@ interface UpdateDiscussionConfig extends SafeOutputConfig {
   target?: string;
   title?: boolean;
   body?: boolean;
+  footer?: boolean;
 }
 
 /**
@@ -153,9 +207,22 @@ interface UpdatePullRequestConfig extends SafeOutputConfig {
  */
 interface PushToPullRequestBranchConfig extends SafeOutputConfig {
   target?: string;
+  "required-title-prefix"?: string;
   "title-prefix"?: string;
+  "required-labels"?: string[];
   labels?: string[];
   "if-no-changes"?: string;
+}
+
+/**
+ * Configuration for merging pull requests with policy checks.
+ */
+interface MergePullRequestConfig extends SafeOutputConfig {
+  "required-labels"?: string[];
+  "allowed-labels"?: string[];
+  "allowed-branches"?: string[];
+  "allowed-files"?: string[];
+  "protected-files"?: string[];
 }
 
 /**
@@ -173,15 +240,32 @@ interface UploadAssetConfig extends SafeOutputConfig {
 interface AssignMilestoneConfig extends SafeOutputConfig {
   allowed?: string[];
   target?: string;
+  /** When true, missing milestones from the allowed list are created automatically before assignment */
+  auto_create?: boolean;
+}
+
+/**
+ * Configuration for setting the type of an issue
+ */
+interface SetIssueTypeConfig extends SafeOutputConfig {
+  allowed?: string[];
+  target?: string;
 }
 
 /**
  * Configuration for assigning agents to issues
  */
 interface AssignToAgentConfig extends SafeOutputConfig {
-  "default-agent"?: string;
+  name?: string;
+  model?: string;
+  "custom-agent"?: string;
+  "custom-instructions"?: string;
+  allowed?: string[];
   target?: string;
   "target-repo"?: string;
+  "pull-request-repo"?: string;
+  "allowed-pull-request-repos"?: string[];
+  "base-branch"?: string;
   "ignore-if-error"?: boolean;
 }
 
@@ -190,6 +274,7 @@ interface AssignToAgentConfig extends SafeOutputConfig {
  */
 interface UpdateReleaseConfig extends SafeOutputConfig {
   target?: string;
+  footer?: boolean;
 }
 
 /**
@@ -262,21 +347,26 @@ type SpecificSafeOutputConfig =
   | AddCommentConfig
   | CreatePullRequestConfig
   | CreatePullRequestReviewCommentConfig
+  | SubmitPullRequestReviewConfig
   | CreateCodeScanningAlertConfig
   | AutofixCodeScanningAlertConfig
   | AddLabelsConfig
   | AddReviewerConfig
   | UpdateIssueConfig
   | UpdatePullRequestConfig
+  | MergePullRequestConfig
   | PushToPullRequestBranchConfig
   | UploadAssetConfig
   | AssignMilestoneConfig
+  | SetIssueTypeConfig
   | AssignToAgentConfig
   | UpdateReleaseConfig
   | NoOpConfig
   | MissingToolConfig
   | LinkSubIssueConfig
-  | ThreatDetectionConfig;
+  | ReplyToPullRequestReviewCommentConfig
+  | ThreatDetectionConfig
+  | ResolvePullRequestReviewThreadConfig;
 
 type SafeOutputConfigs = Record<string, SafeOutputConfig | SpecificSafeOutputConfig>;
 
@@ -294,21 +384,26 @@ export {
   AddCommentConfig,
   CreatePullRequestConfig,
   CreatePullRequestReviewCommentConfig,
+  SubmitPullRequestReviewConfig,
   CreateCodeScanningAlertConfig,
   AutofixCodeScanningAlertConfig,
   AddLabelsConfig,
   AddReviewerConfig,
   UpdateIssueConfig,
   UpdatePullRequestConfig,
+  MergePullRequestConfig,
   PushToPullRequestBranchConfig,
   UploadAssetConfig,
   AssignMilestoneConfig,
+  SetIssueTypeConfig,
   AssignToAgentConfig,
   UpdateReleaseConfig,
   NoOpConfig,
   MissingToolConfig,
   LinkSubIssueConfig,
+  ReplyToPullRequestReviewCommentConfig,
   ThreatDetectionConfig,
+  ResolvePullRequestReviewThreadConfig,
   SpecificSafeOutputConfig,
   // Safe job configuration types
   SafeJobInput,

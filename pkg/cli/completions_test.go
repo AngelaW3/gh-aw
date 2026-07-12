@@ -5,6 +5,7 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -207,13 +208,7 @@ No description workflow
 
 					// Verify the name part matches expected names
 					name := parts[0]
-					found := false
-					for _, expectedName := range tt.wantNames {
-						if name == expectedName {
-							found = true
-							break
-						}
-					}
+					found := slices.Contains(tt.wantNames, name)
 					assert.True(t, found, "Expected name %s to be in %v", name, tt.wantNames)
 				}
 			}
@@ -228,7 +223,7 @@ func TestValidEngineNames(t *testing.T) {
 	assert.NotEmpty(t, engines, "Engine names list should not be empty")
 
 	// Verify expected engines are present
-	expectedEngines := []string{"copilot", "claude", "codex", "custom"}
+	expectedEngines := []string{"copilot", "claude", "codex", "gemini", "antigravity", "opencode", "crush"}
 	for _, expected := range expectedEngines {
 		assert.Contains(t, engines, expected, "Expected engine '%s' to be in the list", expected)
 	}
@@ -245,10 +240,10 @@ func TestCompleteEngineNames(t *testing.T) {
 		{
 			name:       "empty prefix returns all engines",
 			toComplete: "",
-			wantLen:    4, // copilot, claude, codex, custom
+			wantLen:    8, // antigravity, copilot, claude, codex, gemini, opencode, crush, pi
 		},
 		{
-			name:       "c prefix returns claude, codex, copilot, custom",
+			name:       "c prefix returns claude, codex, copilot, crush",
 			toComplete: "c",
 			wantLen:    4,
 		},
@@ -702,7 +697,7 @@ func TestCompleteEngineNamesExactMatch(t *testing.T) {
 	// Test exact match - should still return the matching engine
 	completions, directive := CompleteEngineNames(cmd, nil, "copilot")
 	assert.Equal(t, cobra.ShellCompDirectiveNoFileComp, directive)
-	assert.Len(t, completions, 1)
+	assert.Len(t, completions, 1, "Should return copilot")
 	assert.Contains(t, completions, "copilot")
 }
 
@@ -718,7 +713,7 @@ func TestCompleteEngineNamesCaseSensitivity(t *testing.T) {
 		{
 			name:       "lowercase copilot",
 			toComplete: "copilot",
-			wantLen:    1,
+			wantLen:    1, // copilot
 		},
 		{
 			name:       "uppercase COPILOT should not match",
@@ -753,7 +748,7 @@ func TestValidEngineNamesConsistency(t *testing.T) {
 	assert.Len(t, thirdCall, len(secondCall), "Engine names list length should be consistent")
 
 	// Verify all expected engines are present in all calls
-	expectedEngines := []string{"copilot", "claude", "codex", "custom"}
+	expectedEngines := []string{"copilot", "claude", "codex", "gemini"}
 	for _, engine := range expectedEngines {
 		assert.Contains(t, firstCall, engine, "Expected engine '%s' in first call", engine)
 		assert.Contains(t, secondCall, engine, "Expected engine '%s' in second call", engine)

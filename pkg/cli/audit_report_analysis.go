@@ -6,22 +6,70 @@ import (
 	"time"
 
 	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/sliceutil"
+	"github.com/github/gh-aw/pkg/stringutil"
 	"github.com/github/gh-aw/pkg/timeutil"
 )
 
+// filterActionableDomains removes placeholder values from a domain list.
+// "-" and unknownDomain ("(unknown)") can appear when iptables drops traffic
+// before Squid identifies the destination; they are not real domains and should
+// not appear in allow-list recommendations.
+func filterActionableDomains(domains []string) []string {
+	result := make([]string, 0, len(domains))
+	for _, d := range domains {
+		if d != "-" && d != unknownDomain {
+			result = append(result, d)
+		}
+	}
+	return result
+}
+
 // generateFindings creates key findings from workflow run data
-func generateFindings(processedRun ProcessedRun, metrics MetricsData, errors []ErrorInfo, warnings []ErrorInfo) []Finding {
-	auditReportLog.Printf("Generating findings: errors=%d, warnings=%d, conclusion=%s", len(errors), len(warnings), processedRun.Run.Conclusion)
+func generateFindings(processedRun ProcessedRun, metrics MetricsData, errors []ErrorInfo) []Finding {
+	auditReportLog.Printf("Generating findings: errors=%d, conclusion=%s", len(errors), processedRun.Run.Conclusion)
 	var findings []Finding
 	run := processedRun.Run
 
 	// Failure findings
 	if run.Conclusion == "failure" {
+		var desc string
+		if metrics.ErrorCount == 0 && len(errors) == 0 {
+			if agentJob, ok := findFailedAgentJob(processedRun.JobDetails); ok {
+				// The agent job ran and failed, but telemetry/error artifacts were not exported.
+				// Surface this explicitly rather than misclassifying as pre-activation failure.
+				desc = fmt.Sprintf("Workflow '%s' failed after agent activation — agent job ran for %s before failing and no agent telemetry was available to analyze", run.WorkflowName, timeutil.FormatDuration(agentJob.Duration))
+			} else {
+				// No log data available — run likely failed before agent activation (e.g. cancelled,
+				// infrastructure failure, or no downloadable artifacts).  Saying "failed with 0 error(s)"
+				// is logically contradictory, so surface a clearer message instead.
+				desc = fmt.Sprintf("Workflow '%s' failed before agent activation — no error logs were available to analyze", run.WorkflowName)
+			}
+		} else {
+			// Prefer the length of the actual errors slice as the count, since it is the
+			// ground-truth list that is included in the audit output.  Fall back to
+			// metrics.ErrorCount only when no individual error details were collected
+			// (e.g. the log was unavailable but a count was extracted from a summary).
+			errorCount := len(errors)
+			if errorCount == 0 {
+				errorCount = metrics.ErrorCount
+			}
+
+			desc = fmt.Sprintf("Workflow '%s' failed with %d error(s)", run.WorkflowName, errorCount)
+			if len(errors) > 0 {
+				// Append a truncated first error message to help quickly identify the root cause.
+				// Keep descriptions short enough to be useful in a key findings summary.
+				const maxErrMsgLen = 200
+				msg := stringutil.Truncate(errors[0].Message, maxErrMsgLen)
+				desc += ": " + msg
+			}
+
+		}
 		findings = append(findings, Finding{
 			Category:    "error",
 			Severity:    "critical",
 			Title:       "Workflow Failed",
-			Description: fmt.Sprintf("Workflow '%s' failed with %d error(s)", run.WorkflowName, metrics.ErrorCount),
+			Description: desc,
 			Impact:      "Workflow did not complete successfully and may need intervention",
 		})
 	}
@@ -33,25 +81,6 @@ func generateFindings(processedRun ProcessedRun, metrics MetricsData, errors []E
 			Title:       "Workflow Timeout",
 			Description: "Workflow exceeded time limit and was terminated",
 			Impact:      "Tasks may be incomplete, consider optimizing workflow or increasing timeout",
-		})
-	}
-
-	// Cost findings
-	if metrics.EstimatedCost > 1.0 {
-		findings = append(findings, Finding{
-			Category:    "cost",
-			Severity:    "high",
-			Title:       "High Cost Detected",
-			Description: fmt.Sprintf("Estimated cost of $%.2f exceeds typical threshold", metrics.EstimatedCost),
-			Impact:      "Review token usage and consider optimization opportunities",
-		})
-	} else if metrics.EstimatedCost > 0.5 {
-		findings = append(findings, Finding{
-			Category:    "cost",
-			Severity:    "medium",
-			Title:       "Moderate Cost",
-			Description: fmt.Sprintf("Estimated cost of $%.2f is moderate", metrics.EstimatedCost),
-			Impact:      "Monitor costs if this workflow runs frequently",
 		})
 	}
 
@@ -90,26 +119,25 @@ func generateFindings(processedRun ProcessedRun, metrics MetricsData, errors []E
 
 	// MCP failure findings
 	if len(processedRun.MCPFailures) > 0 {
-		serverNames := make([]string, len(processedRun.MCPFailures))
-		for i, failure := range processedRun.MCPFailures {
-			serverNames[i] = failure.ServerName
-		}
+		serverNames := sliceutil.Map(processedRun.MCPFailures, func(failure MCPFailureReport) string {
+			return failure.ServerName
+		})
 		findings = append(findings, Finding{
 			Category:    "tooling",
 			Severity:    "high",
 			Title:       "MCP Server Failures",
-			Description: fmt.Sprintf("Failed MCP servers: %s", strings.Join(serverNames, ", ")),
+			Description: "Failed MCP servers: " + strings.Join(serverNames, ", "),
 			Impact:      "Missing tools may limit workflow capabilities",
 		})
 	}
 
 	// Missing tool findings
 	if len(processedRun.MissingTools) > 0 {
-		toolNames := make([]string, 0, min(3, len(processedRun.MissingTools)))
-		for i := 0; i < len(processedRun.MissingTools) && i < 3; i++ {
-			toolNames = append(toolNames, processedRun.MissingTools[i].Tool)
-		}
-		desc := fmt.Sprintf("Missing tools: %s", strings.Join(toolNames, ", "))
+		toolNames := sliceutil.Map(
+			processedRun.MissingTools[:min(3, len(processedRun.MissingTools))],
+			func(t MissingToolReport) string { return t.Tool },
+		)
+		desc := "Missing tools: " + strings.Join(toolNames, ", ")
 		if len(processedRun.MissingTools) > 3 {
 			desc += fmt.Sprintf(" (and %d more)", len(processedRun.MissingTools)-3)
 		}
@@ -124,11 +152,23 @@ func generateFindings(processedRun ProcessedRun, metrics MetricsData, errors []E
 
 	// Firewall findings
 	if processedRun.FirewallAnalysis != nil && processedRun.FirewallAnalysis.BlockedRequests > 0 {
+		blockedDomains := filterActionableDomains(processedRun.FirewallAnalysis.GetBlockedDomains())
+		var desc string
+		switch {
+		case len(blockedDomains) == 1:
+			desc = "Agent attempted to access blocked domain: " + blockedDomains[0]
+		case len(blockedDomains) > 1 && len(blockedDomains) <= 3:
+			desc = "Agent attempted to access blocked domains: " + strings.Join(blockedDomains, ", ")
+		case len(blockedDomains) > 3:
+			desc = fmt.Sprintf("Agent attempted to access %d blocked domains, including: %s", len(blockedDomains), strings.Join(blockedDomains[:3], ", "))
+		default:
+			desc = fmt.Sprintf("%d network request(s) were blocked by firewall", processedRun.FirewallAnalysis.BlockedRequests)
+		}
 		findings = append(findings, Finding{
 			Category:    "network",
 			Severity:    "medium",
 			Title:       "Blocked Network Requests",
-			Description: fmt.Sprintf("%d network requests were blocked by firewall", processedRun.FirewallAnalysis.BlockedRequests),
+			Description: desc,
 			Impact:      "Blocked requests may indicate missing network permissions or unexpected behavior",
 		})
 	}
@@ -145,6 +185,16 @@ func generateFindings(processedRun ProcessedRun, metrics MetricsData, errors []E
 	}
 
 	return findings
+}
+
+func findFailedAgentJob(jobDetails []JobInfoWithDuration) (JobInfoWithDuration, bool) {
+	for _, job := range jobDetails {
+		if strings.EqualFold(strings.TrimSpace(job.Name), "agent") && strings.EqualFold(job.Conclusion, "failure") {
+			return job, true
+		}
+	}
+
+	return JobInfoWithDuration{}, false
 }
 
 // generateRecommendations creates actionable recommendations based on findings
@@ -175,7 +225,7 @@ func generateRecommendations(processedRun ProcessedRun, metrics MetricsData, fin
 			Priority: "high",
 			Action:   "Review error logs to identify root cause of failure",
 			Reason:   "Understanding failure causes helps prevent recurrence",
-			Example:  "Check the Errors section below for specific error messages and file locations",
+			Example:  "Check the errors field for specific error messages, or inspect the log files in logs_path",
 		})
 	}
 
@@ -205,7 +255,7 @@ func generateRecommendations(processedRun ProcessedRun, metrics MetricsData, fin
 			Priority: "medium",
 			Action:   "Add missing tools to workflow configuration",
 			Reason:   "Missing tools limit agent capabilities and may cause failures",
-			Example:  fmt.Sprintf("Add tools configuration for: %s", processedRun.MissingTools[0].Tool),
+			Example:  "Add tools configuration for: " + processedRun.MissingTools[0].Tool,
 		})
 	}
 
@@ -219,13 +269,24 @@ func generateRecommendations(processedRun ProcessedRun, metrics MetricsData, fin
 		})
 	}
 
-	// Recommendations for firewall blocks
-	if processedRun.FirewallAnalysis != nil && processedRun.FirewallAnalysis.BlockedRequests > 10 {
+	// Recommendations for firewall blocks – trigger on any block so even a single
+	// domain denial (e.g. Codex CLI reporting one blocked domain) surfaces an action.
+	if processedRun.FirewallAnalysis != nil && processedRun.FirewallAnalysis.BlockedRequests > 0 {
+		blockedDomains := filterActionableDomains(processedRun.FirewallAnalysis.GetBlockedDomains())
+		var example string
+		if len(blockedDomains) > 0 {
+			example = fmt.Sprintf(
+				"Add the blocked domain(s) to your workflow frontmatter:\n\n```yaml\nnetwork:\n  allowed:\n    - %s\n```",
+				strings.Join(blockedDomains, "\n    - "),
+			)
+		} else {
+			example = "Add allowed domains to network configuration or review firewall rules"
+		}
 		recommendations = append(recommendations, Recommendation{
 			Priority: "medium",
-			Action:   "Review network access configuration",
-			Reason:   "Many blocked requests suggest missing network permissions",
-			Example:  "Add allowed domains to network configuration or review firewall rules",
+			Action:   "Add blocked domains to the workflow network allow-list",
+			Reason:   "Firewall-blocked domains prevent the agent from completing its tasks",
+			Example:  example,
 		})
 	}
 
@@ -242,88 +303,17 @@ func generateRecommendations(processedRun ProcessedRun, metrics MetricsData, fin
 	return recommendations
 }
 
-// generateFailureAnalysis creates structured analysis for failed workflows
-func generateFailureAnalysis(processedRun ProcessedRun, errors []ErrorInfo) *FailureAnalysis {
-	run := processedRun.Run
-	auditReportLog.Printf("Generating failure analysis: conclusion=%s, error_count=%d", run.Conclusion, len(errors))
-
-	// Determine primary failure reason
-	primaryFailure := run.Conclusion
-	if primaryFailure == "" {
-		primaryFailure = "unknown"
-	}
-
-	// Collect failed job names
-	var failedJobs []string
-	for _, job := range processedRun.JobDetails {
-		if job.Conclusion == "failure" || job.Conclusion == "timed_out" || job.Conclusion == "cancelled" {
-			failedJobs = append(failedJobs, job.Name)
-		}
-	}
-
-	// Generate error summary
-	errorSummary := "No specific errors identified"
-	if len(errors) > 0 {
-		if len(errors) == 1 {
-			errorSummary = errors[0].Message
-		} else {
-			errorSummary = fmt.Sprintf("%d errors: %s (and %d more)", len(errors), errors[0].Message, len(errors)-1)
-		}
-	}
-
-	// Attempt to identify root cause
-	rootCause := ""
-	if len(processedRun.MCPFailures) > 0 {
-		rootCause = fmt.Sprintf("MCP server failure: %s", processedRun.MCPFailures[0].ServerName)
-	} else if len(errors) > 0 {
-		// Look for common error patterns
-		firstError := errors[0].Message
-		if strings.Contains(strings.ToLower(firstError), "timeout") {
-			rootCause = "Operation timeout"
-		} else if strings.Contains(strings.ToLower(firstError), "permission") {
-			rootCause = "Permission denied"
-		} else if strings.Contains(strings.ToLower(firstError), "not found") {
-			rootCause = "Resource not found"
-		} else if strings.Contains(strings.ToLower(firstError), "authentication") {
-			rootCause = "Authentication failure"
-		}
-	}
-
-	return &FailureAnalysis{
-		PrimaryFailure: primaryFailure,
-		FailedJobs:     failedJobs,
-		ErrorSummary:   errorSummary,
-		RootCause:      rootCause,
-	}
-}
-
 // generatePerformanceMetrics calculates aggregated performance statistics
 func generatePerformanceMetrics(processedRun ProcessedRun, metrics MetricsData, toolUsage []ToolUsageInfo) *PerformanceMetrics {
 	run := processedRun.Run
 	auditReportLog.Printf("Generating performance metrics: token_usage=%d, tool_count=%d, duration=%v", metrics.TokenUsage, len(toolUsage), run.Duration)
 	pm := &PerformanceMetrics{}
 
-	auditReportLog.Printf("Calculating cost efficiency: estimated_cost=$%.2f", metrics.EstimatedCost)
-
 	// Calculate tokens per minute
 	if run.Duration > 0 && metrics.TokenUsage > 0 {
 		minutes := run.Duration.Minutes()
 		if minutes > 0 {
 			pm.TokensPerMinute = float64(metrics.TokenUsage) / minutes
-		}
-	}
-
-	// Determine cost efficiency
-	if metrics.EstimatedCost > 0 && run.Duration > 0 {
-		costPerMinute := metrics.EstimatedCost / run.Duration.Minutes()
-		if costPerMinute < 0.01 {
-			pm.CostEfficiency = "excellent"
-		} else if costPerMinute < 0.05 {
-			pm.CostEfficiency = "good"
-		} else if costPerMinute < 0.10 {
-			pm.CostEfficiency = "moderate"
-		} else {
-			pm.CostEfficiency = "poor"
 		}
 	}
 

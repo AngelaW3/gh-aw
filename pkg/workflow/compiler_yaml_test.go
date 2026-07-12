@@ -3,6 +3,7 @@
 package workflow
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/goccy/go-yaml"
 )
 
 func TestCompileWorkflowWithInvalidYAML(t *testing.T) {
@@ -30,21 +32,19 @@ func TestCompileWorkflowWithInvalidYAML(t *testing.T) {
 on: push
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 tools:
   github:
     allowed: [list_issues
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 ---
 
 # Test Workflow
 
 Invalid YAML with unclosed bracket.`,
-			expectedErrorLine:   9, // Error detected at 'engine: claude' line in YAML (line 9 after opening ---)
+			expectedErrorLine:   10, // Error detected at 'engine: claude' line (line 10 in file, line 9 in YAML content after opening ---)
 			expectedErrorColumn: 1,
 			expectedMessagePart: "',' or ']' must be specified",
 			description:         "unclosed bracket in array should be detected",
@@ -55,22 +55,20 @@ Invalid YAML with unclosed bracket.`,
 on: push
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 invalid: yaml: syntax
   more: bad
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 ---
 
 # Test Workflow
 
 Invalid YAML with bad mapping.`,
-			expectedErrorLine:   6, // Line 6 in YAML content (after opening ---)
+			expectedErrorLine:   7, // Line 7 in file (line 6 in YAML content after opening ---)
 			expectedErrorColumn: 10,
-			expectedMessagePart: "mapping value is not allowed in this context",
+			expectedMessagePart: "unexpected ':'",
 			description:         "invalid mapping context should be detected",
 		},
 		{
@@ -79,19 +77,17 @@ Invalid YAML with bad mapping.`,
 on: push
 permissions:
 contents: read
-  issues: write
+  issues: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 ---
 
 # Test Workflow
 
 Invalid YAML with bad indentation.`,
-			expectedErrorLine:   3, // Line 3 in YAML content
+			expectedErrorLine:   4, // Line 4 in file (line 3 in YAML content after opening ---)
 			expectedErrorColumn: 11,
-			expectedMessagePart: "mapping value is not allowed in this context",
+			expectedMessagePart: "unexpected ':'",
 			description:         "bad indentation should be detected",
 		},
 		{
@@ -100,21 +96,19 @@ Invalid YAML with bad indentation.`,
 on: push
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 tools:
   github:
     allowed: ["list_issues]
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 ---
 
 # Test Workflow
 
 Invalid YAML with unclosed quote.`,
-			expectedErrorLine:   8, // Line 8 in YAML content
+			expectedErrorLine:   9, // Line 9 in file (line 8 in YAML content after opening ---)
 			expectedErrorColumn: 15,
 			expectedMessagePart: "could not find end character of double-quoted text",
 			description:         "unclosed quote should be detected",
@@ -128,17 +122,15 @@ permissions:
   issues: read
   pull-requests: read
 permissions:
-  issues: write
+  issues: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 ---
 
 # Test Workflow
 
 Invalid YAML with duplicate keys.`,
-			expectedErrorLine:   6, // Line 6 in YAML content (second permissions:)
+			expectedErrorLine:   7, // Line 7 in file (line 6 in YAML content - second permissions:)
 			expectedErrorColumn: 1,
 			expectedMessagePart: "mapping key \"permissions\" already defined",
 			description:         "duplicate keys should be detected",
@@ -169,19 +161,17 @@ Invalid YAML with non-boolean value for permissions.`,
 on: push
 permissions
   contents: read
-  issues: write
+  issues: read
 engine: claude
 strict: false
-features:
-  dangerous-permissions-write: true
 ---
 
 # Test Workflow
 
 Invalid YAML with missing colon.`,
-			expectedErrorLine:   2, // Line 2 in YAML content (permissions without colon)
+			expectedErrorLine:   3, // Line 3 in file (line 2 in YAML content - permissions without colon)
 			expectedErrorColumn: 1,
-			expectedMessagePart: "unexpected key name",
+			expectedMessagePart: "missing ':' after key",
 			description:         "missing colon in mapping should be detected",
 		},
 		{
@@ -198,7 +188,7 @@ strict: false
 # Test Workflow
 
 Invalid YAML with missing comma in array.`,
-			expectedErrorLine:   4, // Line 4 in YAML content (the allowed line)
+			expectedErrorLine:   5, // Line 5 in file (line 4 in YAML content - the allowed line)
 			expectedErrorColumn: 29,
 			expectedMessagePart: "',' or ']' must be specified",
 			description:         "missing comma in array should be detected",
@@ -206,7 +196,7 @@ Invalid YAML with missing comma in array.`,
 		{
 			name:                "mixed_tabs_and_spaces",
 			content:             "---\non: push\npermissions:\n  contents: read\n\tissues: write\nengine: claude\n---\n\n# Test Workflow\n\nInvalid YAML with mixed tabs and spaces.",
-			expectedErrorLine:   4, // Line 4 in YAML content (the line with tab)
+			expectedErrorLine:   5, // Line 5 in file (line 4 in YAML content - the line with tab)
 			expectedErrorColumn: 1,
 			expectedMessagePart: "found character '\t' that cannot start any token",
 			description:         "mixed tabs and spaces should be detected",
@@ -229,7 +219,7 @@ strict: false
 Invalid YAML with invalid number format.`,
 			expectedErrorLine:   3, // The timeout-minutes field is on line 3
 			expectedErrorColumn: 17,
-			expectedMessagePart: "got number, want integer", // Schema validation catches this
+			expectedMessagePart: "expected integer or string, got number", // Synthesized from oneOf type conflicts
 			description:         "invalid number format should trigger schema validation error",
 		},
 		{
@@ -252,7 +242,7 @@ strict: false
 # Test Workflow
 
 Invalid YAML with malformed nested structure.`,
-			expectedErrorLine:   6, // Line 6 in YAML content (claude: [)
+			expectedErrorLine:   7, // Line 7 in file (line 6 in YAML content - claude: [)
 			expectedErrorColumn: 11,
 			expectedMessagePart: "sequence end token ']' not found",
 			description:         "invalid nested structure should be detected",
@@ -263,15 +253,13 @@ Invalid YAML with malformed nested structure.`,
 on: push
 permissions: {contents: read, issues: write
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 ---
 
 # Test Workflow
 
 Invalid YAML with unclosed flow mapping.`,
-			expectedErrorLine:   3, // Line 3 in YAML content (engine: claude - where error is detected)
+			expectedErrorLine:   4, // Line 4 in file (line 3 in YAML content - engine: claude where error is detected)
 			expectedErrorColumn: 1,
 			expectedMessagePart: "',' or '}' must be specified",
 			description:         "unclosed flow mapping should be detected",
@@ -298,7 +286,7 @@ YAML error that demonstrates column position handling.`,
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// Create test file
-			testFile := filepath.Join(tmpDir, fmt.Sprintf("%s.md", tt.name))
+			testFile := filepath.Join(tmpDir, tt.name+".md")
 			if err := os.WriteFile(testFile, []byte(tt.content), 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -378,8 +366,8 @@ engine: copilot
 # Test
 
 Test content.`,
-			expectedLineCol: "[2:10]",
-			expectedInError: []string{"mapping value is not allowed"},
+			expectedLineCol: "[3:10]", // Line 3 in file (line 2 in YAML content)
+			expectedInError: []string{"unexpected ':'"},
 			expectPointer:   true,
 			description:     "simple syntax error shows formatted output",
 		},
@@ -398,7 +386,7 @@ engine: copilot
 # Test
 
 Test content.`,
-			expectedLineCol: "[5:1]",
+			expectedLineCol: "[6:1]", // Line 6 in file (second tools: key)
 			expectedInError: []string{"mapping key \"tools\" already defined"},
 			expectPointer:   true,
 			description:     "duplicate key error shows formatted output with both locations",
@@ -415,8 +403,8 @@ engine: copilot
 # Test
 
 Test content.`,
-			expectedLineCol: "[2:1]",
-			expectedInError: []string{"unexpected key name", "permissions"},
+			expectedLineCol: "[3:1]", // Line 3 in file (permissions without colon)
+			expectedInError: []string{"missing ':' after key", "permissions"},
 			expectPointer:   true,
 			description:     "missing colon shows formatted output",
 		},
@@ -424,7 +412,7 @@ Test content.`,
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			testFile := filepath.Join(tmpDir, fmt.Sprintf("%s.md", tt.name))
+			testFile := filepath.Join(tmpDir, tt.name+".md")
 			if err := os.WriteFile(testFile, []byte(tt.content), 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -438,9 +426,25 @@ Test content.`,
 
 			errorStr := err.Error()
 
-			// Check for [line:col] format from yaml.FormatError()
-			if !strings.Contains(errorStr, tt.expectedLineCol) {
-				t.Errorf("%s: error should contain line:col format '%s', got: %s", tt.description, tt.expectedLineCol, errorStr)
+			// Check for VSCode-compatible format on the first line: filename:line:column: error: message
+			// This should NOT include a duplicate [line:col] line
+			vscodeFormatPattern := tt.expectedLineCol[1:len(tt.expectedLineCol)-1] + ": error:"
+			if !strings.Contains(errorStr, vscodeFormatPattern) {
+				t.Errorf("%s: error should contain VSCode format '%s', got: %s", tt.description, vscodeFormatPattern, errorStr)
+			}
+
+			// The error should NOT contain the duplicate [line:col] line (we only want source context)
+			// Check that we don't have the standalone [line:col] message line
+			lines := strings.Split(errorStr, "\n")
+			for i, line := range lines {
+				// Skip the first line (VSCode format)
+				if i == 0 {
+					continue
+				}
+				// Check if any subsequent line is just [line:col] message without source context markers
+				if strings.HasPrefix(strings.TrimSpace(line), "[") && !strings.Contains(line, "|") && !strings.Contains(line, "already defined at") {
+					t.Errorf("%s: error should not contain duplicate [line:col] message line (line %d: %q), got: %s", tt.description, i+1, line, errorStr)
+				}
 			}
 
 			// Check that expected strings are in the error
@@ -460,9 +464,88 @@ Test content.`,
 				t.Errorf("%s: error should contain visual pointer '>' from yaml.FormatError(), got: %s", tt.description, errorStr)
 			}
 
-			// Check that it's a YAML parsing error (not schema validation)
-			if !strings.Contains(errorStr, "failed to parse frontmatter:") {
-				t.Errorf("%s: error should be a frontmatter parsing error, got: %s", tt.description, errorStr)
+			// Check that it's a YAML parsing error with VSCode-compatible format
+			// Format: filename:line:column: error: message
+			if !strings.Contains(errorStr, ": error: ") {
+				t.Errorf("%s: error should have VSCode-compatible format (filename:line:column: error: message), got: %s", tt.description, errorStr)
+			}
+		})
+	}
+}
+
+// TestEngineValidationErrorHasFileLocation verifies that invalid engine errors include
+// the file:line:column: prefix pointing to the "engine:" field in the source file.
+func TestEngineValidationErrorHasFileLocation(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "engine-location-test")
+
+	tests := []struct {
+		name              string
+		content           string
+		expectedErrorLine int
+		description       string
+	}{
+		{
+			name: "invalid_engine_line3",
+			content: `---
+on: push
+engine: openai_gpt
+---
+
+# Test Workflow
+
+Content.`,
+			expectedErrorLine: 3, // "engine: openai_gpt" is on line 3 in the file
+			description:       "invalid engine on line 3 should produce error at line 3",
+		},
+		{
+			name: "invalid_engine_with_other_fields",
+			content: `---
+on: push
+permissions:
+  contents: read
+engine: badengine_xyz
+strict: false
+---
+
+# Test Workflow
+
+Content.`,
+			expectedErrorLine: 5, // "engine: badengine_xyz" is on line 5 in the file
+			description:       "invalid engine after permissions block should produce error at correct line",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			testFile := filepath.Join(tmpDir, tt.name+".md")
+			if err := os.WriteFile(testFile, []byte(tt.content), 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			compiler := NewCompiler()
+			err := compiler.CompileWorkflow(testFile)
+			if err == nil {
+				t.Errorf("%s: expected compilation to fail for invalid engine", tt.description)
+				return
+			}
+
+			errorStr := err.Error()
+
+			// Verify error contains filename:line:col: format pointing to the engine field
+			expectedPattern := fmt.Sprintf(".md:%d:1:", tt.expectedErrorLine)
+			if !strings.Contains(errorStr, expectedPattern) {
+				t.Errorf("%s: error should contain '%s' pointing to the engine: field, got: %s",
+					tt.description, expectedPattern, errorStr)
+			}
+
+			// Verify the error contains the invalid engine name
+			if !strings.Contains(errorStr, "invalid engine:") {
+				t.Errorf("%s: error should contain 'invalid engine:', got: %s", tt.description, errorStr)
+			}
+
+			// Verify the error type indicator is present
+			if !strings.Contains(errorStr, "error:") {
+				t.Errorf("%s: error should contain 'error:' type indicator, got: %s", tt.description, errorStr)
 			}
 		})
 	}
@@ -470,57 +553,7 @@ Test content.`,
 
 // TestCommentOutProcessedFieldsInOnSection tests the commentOutProcessedFieldsInOnSection function directly
 
-// ========================================
-// convertGoPatternToJavaScript Tests
-// ========================================
-
-// TestConvertGoPatternToJavaScript tests the convertGoPatternToJavaScript method
-func TestConvertGoPatternToJavaScript(t *testing.T) {
-	compiler := NewCompiler()
-
-	tests := []struct {
-		name      string
-		goPattern string
-		expected  string
-	}{
-		{
-			name:      "case insensitive flag removed",
-			goPattern: "(?i)error.*pattern",
-			expected:  "error.*pattern",
-		},
-		{
-			name:      "no flag to remove",
-			goPattern: "error.*pattern",
-			expected:  "error.*pattern",
-		},
-		{
-			name:      "empty pattern",
-			goPattern: "",
-			expected:  "",
-		},
-		{
-			name:      "flag at start only",
-			goPattern: "(?i)",
-			expected:  "",
-		},
-		{
-			name:      "complex pattern with flag",
-			goPattern: "(?i)^(ERROR|WARN|FATAL):.*$",
-			expected:  "^(ERROR|WARN|FATAL):.*$",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := compiler.convertGoPatternToJavaScript(tt.goPattern)
-			if result != tt.expected {
-				t.Errorf("convertGoPatternToJavaScript(%q) = %q, want %q",
-					tt.goPattern, result, tt.expected)
-			}
-		})
-	}
-}
-
+// TestAddCustomStepsAsIsBasic tests adding custom steps as-is
 func TestAddCustomStepsAsIsBasic(t *testing.T) {
 	compiler := NewCompiler()
 
@@ -756,6 +789,52 @@ Test content.`
 	// Check for environment in output
 	if !strings.Contains(yamlStr, "environment:") {
 		t.Error("Expected environment in generated YAML")
+	}
+}
+
+func TestGenerateYAMLWithEnvironmentValueContainingColonSpace(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "yaml-env-colon-space-test")
+
+	frontmatter := `---
+name: Test Workflow
+on: push
+permissions:
+  contents: read
+engine:
+  id: copilot
+  env:
+    ANTHROPIC_CUSTOM_HEADERS: "x-aw-gw-github-repo: ${{ github.repository }}"
+strict: false
+---
+
+# Test Workflow
+
+Test content.`
+
+	testFile := filepath.Join(tmpDir, "test.md")
+	if err := os.WriteFile(testFile, []byte(frontmatter), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+	if err := compiler.CompileWorkflow(testFile); err != nil {
+		t.Fatalf("CompileWorkflow() error: %v", err)
+	}
+
+	lockFile := filepath.Join(tmpDir, "test.lock.yml")
+	content, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+	yamlStr := string(content)
+
+	if !strings.Contains(yamlStr, `ANTHROPIC_CUSTOM_HEADERS: "x-aw-gw-github-repo: ${{ github.repository }}"`) {
+		t.Fatalf("Expected quoted env value in generated YAML, got:\n%s", yamlStr)
+	}
+
+	var parsed map[string]any
+	if err := yaml.Unmarshal(content, &parsed); err != nil {
+		t.Fatalf("Generated lock file should be valid YAML: %v\nYAML:\n%s", err, yamlStr)
 	}
 }
 
@@ -1109,5 +1188,394 @@ Test content.`
 	// Verify no ANSI escape sequences remain
 	if strings.Contains(yamlStr, "\x1b[") {
 		t.Error("Found ANSI escape sequences in generated YAML file")
+	}
+}
+
+// TestRuntimeImportPathGitHubIO tests that repositories ending with .github.io
+// generate correct runtime-import paths without duplicating the .github.io suffix
+func TestRuntimeImportPathGitHubIO(t *testing.T) {
+	tests := []struct {
+		name        string
+		repoName    string // simulated repo name in path
+		expected    string
+		description string
+	}{
+		{
+			name:        "github_pages_repo",
+			repoName:    "testuser.github.io",
+			expected:    "{{#runtime-import .github/workflows/translate-to-ptbr.md}}",
+			description: "GitHub Pages repo should not duplicate .github.io in runtime-import path",
+		},
+		{
+			name:        "another_github_pages_repo",
+			repoName:    "anotheruser.github.io",
+			expected:    "{{#runtime-import .github/workflows/test.md}}",
+			description: "Another GitHub Pages repo should work correctly",
+		},
+		{
+			name:        "normal_repo",
+			repoName:    "myrepo",
+			expected:    "{{#runtime-import .github/workflows/workflow.md}}",
+			description: "Normal repo without .github.io should work as before",
+		},
+		{
+			name:        "repo_named_dot_github",
+			repoName:    ".github",
+			expected:    "{{#runtime-import .github/workflows/test.md}}",
+			description: "Repo named '.github' should not duplicate .github in runtime-import path",
+		},
+		{
+			name:        "repo_with_github_in_name",
+			repoName:    "my-github-project",
+			expected:    "{{#runtime-import .github/workflows/test.md}}",
+			description: "Repo with 'github' in name should only match .github directory",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Create a temporary directory that simulates the repo structure
+			// with repo name in the path
+			tmpBase := testutil.TempDir(t, "runtime-import-path-test")
+			tmpDir := filepath.Join(tmpBase, tt.repoName)
+
+			// Create .github/workflows directory
+			workflowDir := filepath.Join(tmpDir, ".github", "workflows")
+			if err := os.MkdirAll(workflowDir, 0755); err != nil {
+				t.Fatalf("Failed to create workflow directory: %v", err)
+			}
+
+			// Determine workflow filename from expected path
+			expectedParts := strings.Split(tt.expected, " ")
+			if len(expectedParts) < 2 {
+				t.Fatalf("Invalid expected format: %s", tt.expected)
+			}
+			workflowFilePath := strings.TrimSuffix(expectedParts[1], "}}")
+			workflowBasename := filepath.Base(workflowFilePath)
+
+			// Create a simple workflow file
+			workflowPath := filepath.Join(workflowDir, workflowBasename)
+			workflowContent := `---
+on: push
+engine: copilot
+---
+
+# Test Workflow
+
+This is a test workflow.`
+
+			if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
+				t.Fatalf("Failed to write workflow file: %v", err)
+			}
+
+			// Compile the workflow
+			compiler := NewCompiler()
+			if err := compiler.CompileWorkflow(workflowPath); err != nil {
+				t.Fatalf("%s: Compilation failed: %v", tt.description, err)
+			}
+
+			// Calculate lock file path
+			lockFile := strings.TrimSuffix(workflowPath, ".md") + ".lock.yml"
+
+			// Read the generated lock file
+			lockContent, err := os.ReadFile(lockFile)
+			if err != nil {
+				t.Fatalf("Failed to read lock file: %v", err)
+			}
+
+			lockContentStr := string(lockContent)
+
+			// Check that the runtime-import path is correct
+			if !strings.Contains(lockContentStr, tt.expected) {
+				t.Errorf("%s: Expected to find '%s' in lock file", tt.description, tt.expected)
+
+				// Find what runtime-import was actually generated
+				lines := strings.SplitSeq(lockContentStr, "\n")
+				for line := range lines {
+					if strings.Contains(line, "{{#runtime-import") {
+						t.Logf("Found runtime-import: %s", strings.TrimSpace(line))
+					}
+				}
+			}
+
+			// Also verify that .github.io is NOT duplicated in the path
+			if strings.Contains(lockContentStr, ".github.io/.github/workflows") {
+				t.Errorf("%s: Found incorrect path with duplicated .github.io prefix", tt.description)
+			}
+		})
+	}
+}
+
+// TestRuntimeImportPathRelative tests that relative markdown paths (e.g. ".github/workflows/test.md")
+// produce the same runtime-import path as absolute paths.  This simulates the difference between
+// `gh aw upgrade` (relative CWD-based paths) and `gh aw compile` (absolute git-root-based paths).
+func TestRuntimeImportPathRelative(t *testing.T) {
+	// Create a temporary directory that acts as the repo root.
+	repoRoot := testutil.TempDir(t, "runtime-import-relative-test")
+
+	// Create .github/workflows directory
+	workflowDir := filepath.Join(repoRoot, ".github", "workflows")
+	if err := os.MkdirAll(workflowDir, 0755); err != nil {
+		t.Fatalf("Failed to create workflow directory: %v", err)
+	}
+
+	// Write a simple workflow
+	workflowContent := `---
+on: push
+engine: copilot
+---
+
+# Test Workflow
+
+This is a test workflow.`
+
+	workflowPath := filepath.Join(workflowDir, "my-workflow.md")
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	// Change CWD to repo root so that relative paths resolve correctly
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Failed to get working directory: %v", err)
+	}
+	defer func() {
+		if err := os.Chdir(origWD); err != nil {
+			t.Logf("Warning: failed to restore working directory: %v", err)
+		}
+	}()
+	if err := os.Chdir(repoRoot); err != nil {
+		t.Fatalf("Failed to change to repo root: %v", err)
+	}
+
+	// Compile using a relative path (simulates gh aw upgrade behaviour)
+	relPath := filepath.Join(".github", "workflows", "my-workflow.md")
+	compiler := NewCompiler()
+	if err := compiler.CompileWorkflow(relPath); err != nil {
+		t.Fatalf("Compilation failed with relative path: %v", err)
+	}
+
+	lockContent, err := os.ReadFile(strings.TrimSuffix(relPath, ".md") + ".lock.yml")
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	// The runtime-import path must start with ".github/" regardless of whether the
+	// caller passed a relative or absolute markdown path.
+	const expected = "{{#runtime-import .github/workflows/my-workflow.md}}"
+	if !strings.Contains(string(lockContent), expected) {
+		t.Errorf("Expected to find %q in lock file but it was not present.\nLock file content excerpt:\n%s",
+			expected, extractRuntimeImportLines(string(lockContent)))
+	}
+}
+
+// extractRuntimeImportLines returns all runtime-import lines from a string for diagnostic output.
+func extractRuntimeImportLines(content string) string {
+	var lines []string
+	for line := range strings.SplitSeq(content, "\n") {
+		if strings.Contains(line, "runtime-import") {
+			lines = append(lines, strings.TrimSpace(line))
+		}
+	}
+	if len(lines) == 0 {
+		return "(no runtime-import lines found)"
+	}
+	return strings.Join(lines, "\n")
+}
+
+func TestLockMetadataVersionInReleaseBuilds(t *testing.T) {
+	// Save and restore original values
+	originalIsRelease := isReleaseBuild
+	originalVersion := compilerVersion
+	defer func() {
+		isReleaseBuild = originalIsRelease
+		compilerVersion = originalVersion
+	}()
+
+	tmpDir := testutil.TempDir(t, "lock-metadata-version")
+
+	// Test both dev and release modes
+	tests := []struct {
+		name          string
+		isRelease     bool
+		version       string
+		actionTag     string
+		expectVersion bool
+	}{
+		{
+			name:          "dev build should not include version",
+			isRelease:     false,
+			version:       "dev",
+			actionTag:     "",
+			expectVersion: false,
+		},
+		{
+			name:          "release build should include version",
+			isRelease:     true,
+			version:       "v0.1.2",
+			actionTag:     "",
+			expectVersion: true,
+		},
+		{
+			name:          "action-tag compile should include current ref",
+			isRelease:     false,
+			version:       "401bd13",
+			actionTag:     "v9.9.9",
+			expectVersion: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Set version and release flag
+			SetIsRelease(tt.isRelease)
+			SetVersion(tt.version)
+
+			// Create a simple workflow
+			workflowContent := `---
+engine: copilot
+on: issues
+---
+# Test Workflow
+
+Test prompt.
+`
+			workflowPath := filepath.Join(tmpDir, tt.name+".md")
+			if err := os.WriteFile(workflowPath, []byte(workflowContent), 0o644); err != nil {
+				t.Fatalf("Failed to write workflow file: %v", err)
+			}
+
+			// Compile the workflow
+			compiler := NewCompiler()
+			compiler.SetActionTag(tt.actionTag)
+			err := compiler.CompileWorkflow(workflowPath)
+			if err != nil {
+				t.Fatalf("Failed to compile workflow: %v", err)
+			}
+
+			// Read the lock file
+			lockFile := strings.TrimSuffix(workflowPath, ".md") + ".lock.yml"
+			lockContent, err := os.ReadFile(lockFile)
+			if err != nil {
+				t.Fatalf("Failed to read lock file: %v", err)
+			}
+
+			lockContentStr := string(lockContent)
+
+			// Extract metadata line
+			metadataLine := ""
+			lines := strings.SplitSeq(lockContentStr, "\n")
+			for line := range lines {
+				if strings.Contains(line, "gh-aw-metadata:") {
+					metadataLine = line
+					break
+				}
+			}
+
+			if metadataLine == "" {
+				t.Fatal("Could not find gh-aw-metadata in lock file")
+			}
+
+			// Check if version is present
+			hasVersion := strings.Contains(metadataLine, `"compiler_version"`)
+
+			if tt.expectVersion && !hasVersion {
+				t.Errorf("Expected version to be included in metadata for release build, but it was not found.\nMetadata: %s", metadataLine)
+			}
+
+			if !tt.expectVersion && hasVersion {
+				t.Errorf("Expected version to NOT be included in metadata for dev build, but it was found.\nMetadata: %s", metadataLine)
+			}
+
+			// If version is expected, verify it matches
+			if tt.expectVersion && hasVersion {
+				expectedVersionStr := fmt.Sprintf(`"compiler_version":"%s"`, tt.version)
+				if !strings.Contains(metadataLine, expectedVersionStr) {
+					t.Errorf("Expected version '%s' to be in metadata, but got:\n%s", tt.version, metadataLine)
+				}
+			}
+		})
+	}
+}
+
+func TestCompileWorkflowMetadataIncludesEngineVersionsAndRunnerIdentifier(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "lock-metadata-engine-versions")
+
+	workflowContent := `---
+engine:
+  id: copilot
+  copilot-sdk: true
+runs-on:
+  - self-hosted
+  - linux
+on: issues
+---
+# Test Workflow
+
+Test prompt.
+`
+	workflowPath := filepath.Join(tmpDir, "metadata-engine-versions.md")
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0o644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	compiler := NewCompiler()
+	if err := compiler.CompileWorkflow(workflowPath); err != nil {
+		t.Fatalf("Failed to compile workflow: %v", err)
+	}
+
+	lockFile := strings.TrimSuffix(workflowPath, ".md") + ".lock.yml"
+	lockContent, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	var metadataLine string
+	var manifestLine string
+	for line := range strings.SplitSeq(string(lockContent), "\n") {
+		if trimmed, ok := strings.CutPrefix(line, "# gh-aw-metadata: "); ok {
+			metadataLine = trimmed
+		}
+		if trimmed, ok := strings.CutPrefix(line, "# gh-aw-manifest: "); ok {
+			manifestLine = trimmed
+		}
+	}
+	if metadataLine == "" {
+		t.Fatal("Could not find gh-aw-metadata in lock file")
+	}
+	if strings.Contains(metadataLine, "\n") {
+		t.Fatal("Expected gh-aw-metadata payload to remain a single-line JSON string")
+	}
+
+	var metadata LockMetadata
+	if err := json.Unmarshal([]byte(metadataLine), &metadata); err != nil {
+		t.Fatalf("Failed to parse lock metadata JSON: %v", err)
+	}
+
+	if got := metadata.EngineVersions["copilot"]; got == "" {
+		t.Fatal("Expected copilot version in metadata engine_versions")
+	}
+	if got := metadata.EngineVersions["copilot-sdk"]; got == "" {
+		t.Fatal("Expected copilot-sdk version in metadata engine_versions when copilot-sdk is enabled")
+	}
+	if metadata.AgentImageRunner != `["self-hosted","linux"]` {
+		t.Fatalf("Expected serialized array runner identifier, got: %q", metadata.AgentImageRunner)
+	}
+
+	if manifestLine == "" {
+		t.Fatal("Could not find gh-aw-manifest in lock file")
+	}
+	if strings.Contains(manifestLine, "\n") {
+		t.Fatal("Expected gh-aw-manifest payload to remain a single-line JSON string")
+	}
+	var manifest map[string]any
+	if err := json.Unmarshal([]byte(manifestLine), &manifest); err != nil {
+		t.Fatalf("Failed to parse gh-aw-manifest JSON: %v", err)
+	}
+	if _, exists := manifest["engine_versions"]; exists {
+		t.Fatal("gh-aw-manifest must not duplicate engine_versions metadata")
+	}
+	if _, exists := manifest["agent_image_runner"]; exists {
+		t.Fatal("gh-aw-manifest must not duplicate agent_image_runner metadata")
 	}
 }

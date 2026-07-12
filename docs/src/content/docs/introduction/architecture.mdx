@@ -4,6 +4,10 @@ description: Comprehensive security architecture overview for GitHub Agentic Wor
 sidebar:
   order: 3
 disable-agentic-editing: true
+head:
+  - tag: meta
+    attrs:
+      data-pagefind-meta: "weight[10]"
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -29,7 +33,7 @@ We assume the adversary does not compromise the underlying hardware or cryptogra
 
 ### Layer 1: Substrate-Level Trust
 
-AWs run on a GitHub Actions runner virtual machine (VM) and trust Actions' hardware and kernel-level enforcement mechanisms, including the CPU, MMU, kernel, and container runtime. AWs also rely on two privileged containers: (1) a network firewall that is trusted to configure connectivity for other components via 'iptables' and launch the agent container, and (2) an MCP Gateway that is trusted to configure and spawn isolated MCP-server containers. Collectively, the substrate level ensures memory isolation between components, CPU and resource isolation, mediation of privileged operations and system calls, and explicit, kernel-enforced communication boundaries. These guarantees hold even if an untrusted user-level component is fully compromised and executes arbitrary code. Trust violations at the substrate level require vulnerabilities in the firewall, MCP Gateway, container runtime, kernel, hypervisor, or hardware. If this layer fails, higher-level security guarantees may not hold.
+AWs run on a GitHub Actions runner virtual machine (VM) and trust Actions' hardware and kernel-level enforcement mechanisms, including the CPU, MMU, kernel, and container runtime. AWs also rely on three privileged containers: (1) a network firewall that is trusted to configure connectivity for other components via `iptables` and launch the agent container, (2) an API proxy that routes model traffic and may hold endpoint-specific credentials or routing configuration for supported engines, and (3) an MCP Gateway that is trusted to configure and spawn isolated MCP-server containers. Collectively, the substrate level ensures memory isolation between components, CPU and resource isolation, mediation of privileged operations and system calls, and explicit, kernel-enforced communication boundaries. These guarantees hold even if an untrusted user-level component is fully compromised and executes arbitrary code. Trust violations at the substrate level require vulnerabilities in the firewall, MCP Gateway, container runtime, kernel, hypervisor, or hardware. If this layer fails, higher-level security guarantees may not hold.
 
 ---
 
@@ -76,6 +80,7 @@ flowchart TB
 
     subgraph Isolation["🛡️ Isolation Layer"]
         AWF["Agent Workflow Firewall<br/>Network Egress Control"]
+        PROXY["API Proxy<br/>Agent auth-token isolation"]
         MCP["MCP Server Sandboxing<br/>Container Isolation"]
         TOOL["Tool Allowlisting<br/>Explicit Permissions"]
     end
@@ -104,6 +109,7 @@ flowchart TB
     ACT --> AGENT
 
     AGENT <--> AWF
+    AGENT <--> PROXY
     AGENT <--> MCP
     AGENT <--> TOOL
 
@@ -172,7 +178,7 @@ Thus, AWF separates two concerns:
 ```mermaid
 flowchart TB
     subgraph Agent["AI Agent Process"]
-        COPILOT["Copilot CLI"]
+        COPILOT["Agent CLI"]
         WEB["WebFetch Tool"]
         SEARCH["WebSearch Tool"]
     end
@@ -243,7 +249,7 @@ flowchart LR
     end
 
     subgraph AWFNet["AWF network namespace"]
-        AGENT["Agent container\nCopilot CLI + MCP client\n172.30.0.20"]
+        AGENT["Agent container\nAgent CLI + MCP client\n172.30.0.20"]
         PROXY["Squid proxy\n172.30.0.10"]
     end
 
@@ -258,6 +264,10 @@ flowchart LR
 2. The agent container can only egress through Squid. To reach the gateway, it uses `host.docker.internal:80` (Docker's host alias). This hostname must be included in the firewall's allowed list.
 3. The `gh-aw-mcpg` container publishes host port 80 mapped to container port 8000. It uses the Docker socket to spawn MCP server containers.
 4. All MCP traffic remains within the host boundary: AWF restricts egress, and the gateway routes requests to sandboxed MCP servers.
+5. When supported by an agent, AWF creates a trusted `api-proxy` that routes model traffic on the agent's behalf while keeping that traffic behind AWF's network controls. This proxy should not be treated as a separate caller-authentication boundary for arbitrary code already running inside the agent container.
+
+> [!WARNING]
+> The MCP gateway API key that is mounted into the agent container is not a strong security boundary against a compromised or malicious agent. An agent running arbitrary code may extract the key from process memory, runtime state, or other in-container channels. Treat this key as leaked by design and rely on substrate isolation, network policy, and staged permission separation for security.
 
 ## MCP Server Sandboxing
 
@@ -448,14 +458,12 @@ flowchart TB
 **Compilation Commands:**
 
 ```bash wrap
-# Standard compilation
+# Generate the lock file from the workflow frontmatter, which includes schema validation,
+# expression safety checks, action pinning, and security scanning
 gh aw compile
 
-# Strict mode enforces additional security constraints (no write permissions, explicit network configuration)
-gh aw compile --strict
-
-# Enable security scanners for additional validation
-gh aw compile --strict --actionlint --zizmor --poutine
+# Enable added security scanners for additional validation
+gh aw compile --actionlint --zizmor --poutine
 ```
 
 ## Content Sanitization
@@ -521,9 +529,7 @@ The URI filtering mechanism applies strict validation:
 - ❌ **Blocked**: Data URLs, javascript: URLs
 - ❌ **Blocked**: URLs from untrusted domains → replaced with `(redacted)`
 
-<Aside type="note" title="Why URLs are redacted">
 URLs appearing as `(redacted)` indicate the domain was not in the allowed list. This prevents potential data exfiltration through untrusted domains. The allowed domains list is derived from the workflow's `network:` configuration and includes GitHub domains by default.
-</Aside>
 
 **Configuring Additional Domains:**
 
@@ -549,9 +555,13 @@ XML and HTML tags are converted to a safe parentheses format to prevent injectio
 <!-- hidden comment -->        →  (!-- hidden comment --)
 ```
 
-<Aside type="caution">
-Workflows should use `${{ needs.activation.outputs.text }}` instead of raw `github.event` fields to ensure proper sanitization of user-provided content.
-</Aside>
+## Integrity Filtering
+
+Integrity filtering controls which GitHub content an agent can access during a workflow run, based on **author trust** and **merge status** rather than push access alone. The MCP gateway intercepts tool calls and filters content below the configured `min-integrity` threshold before the AI engine sees it — items from blocked users or below the minimum trust level are removed transparently.
+
+For public repositories, `min-integrity: approved` is applied automatically — restricting content to owners, members, and collaborators — even without additional authentication. The four configurable levels (`merged`, `approved`, `unapproved`, `none`) are cumulative from most to least restrictive. Individual users can be blocked unconditionally, and trusted reviewers can promote specific items via approval labels.
+
+See [Integrity Filtering Reference](/gh-aw/reference/integrity/) for configuration options, integrity levels, and examples.
 
 ## Secret Redaction
 
@@ -614,9 +624,7 @@ secret-masking:
         find /tmp/gh-aw -type f -exec sed -i 's/password123/REDACTED/g' {} +
 ```
 
-<Aside type="tip">
 Secret redaction executes with `if: always()` to ensure secrets are never leaked, even if the workflow fails at an earlier stage.
-</Aside>
 
 ## Job Execution Flow
 
@@ -783,6 +791,7 @@ gh aw status
 | **Configuration** | Action SHA pinning | Supply chain attacks, tag hijacking |
 | **Configuration** | Security scanners (actionlint, zizmor, poutine) | Privilege escalation, misconfigurations, supply chain risks |
 | **Configuration** | Pre-activation checks (role/permission) | Unauthorized users, expired workflows |
+| **Plan** | Integrity filtering (`min-integrity`) | Untrusted user input, context poisoning, social engineering |
 | **Plan** | Content sanitization | @mention abuse, bot triggers |
 | **Plan** | Secret redaction | Credential leakage in logs/artifacts |
 | **Plan** | Threat detection | Malicious patches, secret leaks |
@@ -792,6 +801,7 @@ gh aw status
 
 ## Related Documentation
 
+- [Integrity Filtering](/gh-aw/reference/integrity/) - Author-trust and merge-status content filtering
 - [Threat Detection Guide](/gh-aw/reference/threat-detection/) - Configuring threat analysis
 - [Network Permissions](/gh-aw/reference/network/) - Network access control
 - [Safe Outputs Reference](/gh-aw/reference/safe-outputs/) - Output processing configuration

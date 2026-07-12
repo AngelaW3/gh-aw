@@ -14,19 +14,25 @@ GitHub Agentic Workflows supports human-friendly schedule expressions that are a
 - **Fuzzy schedules** (recommended) - Automatically scatter execution times across workflows to prevent load spikes
 - **Fixed schedules** - Run at specific times, but create server load when many workflows use the same time
 
-> [!TIP]
-> Use Fuzzy Schedules
-> Fuzzy schedules distribute workflow execution times deterministically across all workflows in your repository. Each workflow gets a unique, consistent execution time that never changes across recompiles, preventing server load spikes.
+Fuzzy schedules distribute workflow execution times deterministically across all workflows in your repository. Each workflow gets a unique, consistent execution time that never changes across recompiles, preventing server load spikes.
+
+> [!NOTE]
+> GitHub Actions enforces a minimum schedule interval of 5 minutes.
 
 ## Quick Reference
 
 | Pattern | Example | Result | Type |
 |---------|---------|--------|------|
 | **Daily** | `daily` | Scattered time | Fuzzy |
+| | `daily on weekdays` | Mon-Fri, scattered time | Fuzzy |
 | | `daily around 14:00` | 13:00-15:00 window | Fuzzy |
+| | `daily around 9am on weekdays` | Mon-Fri 8am-10am | Fuzzy |
 | | `daily between 9:00 and 17:00` | 9am-5pm window | Fuzzy |
+| | `daily between 9:00 and 17:00 on weekdays` | Mon-Fri 9am-5pm | Fuzzy |
 | **Hourly** | `hourly` | Scattered minute | Fuzzy |
+| | `hourly on weekdays` | Mon-Fri, scattered minute | Fuzzy |
 | | `every 2h` | Every 2 hours | Fuzzy |
+| | `every 2h on weekdays` | Mon-Fri every 2 hours | Fuzzy |
 | **Weekly** | `weekly` | Scattered day/time | Fuzzy |
 | | `weekly on monday` | Monday, scattered time | Fuzzy |
 | | `weekly on friday around 5pm` | Friday 4pm-6pm | Fuzzy |
@@ -36,7 +42,7 @@ GitHub Agentic Workflows supports human-friendly schedule expressions that are a
 | | `every 2 days` | Every 2 days | Fixed |
 | **Cron** | `0 9 * * 1` | Standard cron | Fixed |
 
-## Fuzzy Schedules (Recommended)
+## Fuzzy Schedules
 
 Fuzzy schedules automatically distribute workflow execution times to prevent server load spikes. The scattering is deterministic based on the workflow file path, so each workflow consistently gets the same execution time.
 
@@ -47,20 +53,24 @@ Run once per day at a scattered time:
 ```yaml
 on:
   schedule: daily
+  schedule: daily on weekdays  # Monday-Friday only
 ```
 
-Each workflow gets a unique time like `43 5 * * *` (5:43 AM).
+Each workflow gets a unique time like `43 5 * * *` (5:43 AM) or `43 5 * * 1-5` (5:43 AM, Mon-Fri).
 
 ### Daily with Time Constraints
 
-Use `around` for a ±1 hour window or `between` for custom ranges:
+Use `around` for a ±1 hour window or `between` for custom ranges. Add `on weekdays` to restrict to Monday-Friday:
 
 ```yaml
 on:
   schedule: daily around 14:00     # 13:00-15:00
   schedule: daily around 3pm       # 2pm-4pm
   schedule: daily around noon      # 11am-1pm
+  schedule: daily around 9am on weekdays       # Mon-Fri 8am-10am
+  schedule: daily around 14:00 on weekdays     # Mon-Fri 13:00-15:00
   schedule: daily between 9:00 and 17:00    # Business hours (9am-5pm)
+  schedule: daily between 9:00 and 17:00 on weekdays   # Mon-Fri 9am-5pm
   schedule: daily between 22:00 and 02:00   # Crossing midnight (10pm-2am)
 ```
 
@@ -71,16 +81,21 @@ Special time keywords: `midnight` (00:00), `noon` (12:00)
 ```yaml
 on:
   schedule: hourly    # Runs every hour with scattered minute (e.g., 58 */1 * * *)
+  schedule: hourly on weekdays  # Mon-Fri only (e.g., 58 */1 * * 1-5)
 ```
 
 Each workflow gets a consistent minute offset (0-59) to prevent simultaneous execution.
 
 ### Interval Schedules
 
+Add `on weekdays` to restrict interval schedules to Monday-Friday:
+
 ```yaml
 on:
   schedule: every 2h    # Every 2 hours at scattered minute (e.g., 53 */2 * * *)
+  schedule: every 2h on weekdays  # Mon-Fri every 2 hours (e.g., 53 */2 * * 1-5)
   schedule: every 6h    # Every 6 hours at scattered minute (e.g., 12 */6 * * *)
+  schedule: every 6h on weekdays  # Mon-Fri every 6 hours
 ```
 
 Supported intervals: `1h`, `2h`, `3h`, `4h`, `6h`, `8h`, `12h`
@@ -114,6 +129,26 @@ on:
 
 Each workflow gets a deterministic time that repeats every 14 or 21 days, scattered across the full period to distribute load.
 
+## IANA Timezone Field
+
+For cron-based schedule items, use the optional `timezone` field to interpret the cron expression in a specific timezone rather than UTC:
+
+```yaml
+on:
+  schedule:
+    - cron: "30 9 * * 1-5"
+      timezone: "America/New_York"   # 9:30 AM EST/EDT Mon-Fri
+    - cron: "0 14 * * *"
+      timezone: "Asia/Tokyo"         # 2:00 PM JST daily
+    - cron: "0 8 * * 1"
+      timezone: "Europe/London"      # 8:00 AM GMT/BST on Mondays
+```
+
+The `timezone` field accepts any [IANA timezone identifier](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones) (e.g., `America/New_York`, `Europe/London`, `Asia/Tokyo`, `UTC`). The compiler converts the cron expression to UTC using the specified timezone rules, including automatic daylight saving time handling.
+
+> [!NOTE]
+> The `timezone` field applies only to cron-based schedule items (`- cron: "..."`) in the list form. For fuzzy schedules written as strings (e.g., `daily around 9am`), use the inline `utc+N` / `utc-N` offset syntax instead.
+
 ## UTC Offset Support
 
 Use `utc+N` or `utc-N` (or `utc+HH:MM`) to convert local times to UTC:
@@ -139,9 +174,6 @@ on:
     - cron: "30 6 * * 1"   # Monday at 6:30 AM UTC
     - cron: "0 9 15 * *"   # 15th of month at 9:00 AM UTC
 ```
-
-> [!TIP]
-> Fixed schedules create load spikes. Use fuzzy schedules like `daily` or `daily around 14:00` to distribute execution times.
 
 ## Interval Schedules
 
@@ -172,9 +204,6 @@ on:
 
 Valid minute intervals: `5m`, `10m`, `15m`, `20m`, `30m`
 Valid hour intervals: `1h`, `2h`, `3h`, `4h`, `6h`, `8h`, `12h`
-
-> [!NOTE]
-> GitHub Actions enforces a minimum schedule interval of 5 minutes.
 
 ## Time Formats
 
@@ -230,38 +259,6 @@ on:
     - cron: "FUZZY:DAILY * * *"
   workflow_dispatch:
 ```
-
-## Best Practices
-
-**Recommended:** Use fuzzy schedules to prevent load spikes
-```yaml
-on: daily                                   # ✅ Scattered time
-on: daily between 9:00 and 17:00            # ✅ Business hours
-on: daily between 9am utc-5 and 5pm utc-5   # ✅ Regional times
-on: weekly on monday                        # ✅ Scattered time
-on: every 2h                                # ✅ Scattered minute
-```
-
-**Avoid:** Fixed times that create load spikes
-```yaml
-on:
-  schedule:
-    - cron: "0 0 * * *"     # ❌ All workflows run at same time
-    - cron: "0 */2 * * *"   # ❌ All workflows run at minute 0
-```
-
-## How Scattering Works
-
-Fuzzy schedules use a deterministic FNV-1a hash of the workflow identifier (repository slug + file path) to assign unique execution times. The same workflow always gets the same time across recompiles.
-
-```yaml
-# Example: on: daily
-Workflow A: 43 5 * * *   (5:43 AM)
-Workflow B: 17 14 * * *  (2:17 PM)
-Workflow C: 8 20 * * *   (8:08 PM)
-```
-
-The algorithm includes the repository slug, so workflows with the same name in different repositories get different execution times, distributing load across an entire organization.
 
 ## Validation & Warnings
 

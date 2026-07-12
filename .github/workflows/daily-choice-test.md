@@ -1,9 +1,12 @@
 ---
+private: true
+emoji: "🧪"
 description: Daily test workflow using Claude with custom safe-output job containing choice inputs
 on:
   schedule:
-    - cron: "0 12 * * 1-5"  # 12 PM UTC, weekdays only
+    - cron: "daily around 12:00 on weekdays"  # ~12 PM UTC, weekdays only
   workflow_dispatch:
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   issues: read
@@ -18,7 +21,9 @@ network:
     - defaults
 
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets:
       - default
 
@@ -42,7 +47,7 @@ safe-outputs:
           options: ["smoke", "integration", "e2e"]
       output: "Environment test completed successfully"
       steps:
-        - name: Display test configuration
+        - name: Display Test Config
           run: |
             if [ -f "$GH_AW_AGENT_OUTPUT" ]; then
               ENVIRONMENT=$(cat "$GH_AW_AGENT_OUTPUT" | jq -r '.items[] | select(.type == "test_environment") | .environment')
@@ -57,7 +62,9 @@ safe-outputs:
               echo "No agent output found"
             fi
 imports:
-  - shared/mood.md
+  - shared/otlp.md
+features:
+  gh-aw-detection: true
 ---
 
 # Daily Choice Type Test
@@ -75,3 +82,5 @@ Make your selection based on the day of the week:
 - Tuesday/Thursday: Use "production" environment with "integration" tests
 
 Provide a brief explanation of why you chose this configuration.
+
+{{#runtime-import shared/noop-reminder.md}}

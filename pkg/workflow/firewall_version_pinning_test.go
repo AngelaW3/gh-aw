@@ -27,9 +27,9 @@ func TestAWFInstallationStepDefaultVersion(t *testing.T) {
 			t.Error("Expected to call install_awf_binary.sh script")
 		}
 
-		// Verify it uses the script from /opt/gh-aw/actions/
-		if !strings.Contains(stepStr, "/opt/gh-aw/actions/install_awf_binary.sh") {
-			t.Error("Expected to call script from /opt/gh-aw/actions/ directory")
+		// Verify it uses the script from ${RUNNER_TEMP}/gh-aw/actions/
+		if !strings.Contains(stepStr, "${RUNNER_TEMP}/gh-aw/actions/install_awf_binary.sh") {
+			t.Error("Expected to call script from ${RUNNER_TEMP}/gh-aw/actions/ directory")
 		}
 
 		// Ensure it's NOT using inline bash or the old unverified installer script
@@ -83,7 +83,7 @@ func TestCopilotEngineFirewallInstallation(t *testing.T) {
 		var awfStepStr string
 		for _, step := range steps {
 			stepStr := strings.Join(step, "\n")
-			if strings.Contains(stepStr, "Install awf binary") {
+			if strings.Contains(stepStr, "Install AWF binary") {
 				foundAWFStep = true
 				awfStepStr = stepStr
 				break
@@ -131,7 +131,7 @@ func TestCopilotEngineFirewallInstallation(t *testing.T) {
 		var awfStepStr string
 		for _, step := range steps {
 			stepStr := strings.Join(step, "\n")
-			if strings.Contains(stepStr, "Install awf binary") {
+			if strings.Contains(stepStr, "Install AWF binary") {
 				foundAWFStep = true
 				awfStepStr = stepStr
 				break
@@ -158,6 +158,49 @@ func TestCopilotEngineFirewallInstallation(t *testing.T) {
 		}
 	})
 
+	t.Run("uses sandbox.agent.version when firewall version is not specified", func(t *testing.T) {
+		engine := NewCopilotEngine()
+		sandboxAgentVersion := "v0.30.2"
+		workflowData := &WorkflowData{
+			Name: "test-workflow",
+			EngineConfig: &EngineConfig{
+				ID: "copilot",
+			},
+			NetworkPermissions: &NetworkPermissions{
+				Firewall: &FirewallConfig{
+					Enabled: true,
+				},
+			},
+			SandboxConfig: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					Type:    SandboxTypeAWF,
+					Version: sandboxAgentVersion,
+				},
+			},
+		}
+
+		steps := engine.GetInstallationSteps(workflowData)
+
+		var foundAWFStep bool
+		var awfStepStr string
+		for _, step := range steps {
+			stepStr := strings.Join(step, "\n")
+			if strings.Contains(stepStr, "Install AWF binary") {
+				foundAWFStep = true
+				awfStepStr = stepStr
+				break
+			}
+		}
+
+		if !foundAWFStep {
+			t.Fatal("Expected to find AWF installation step when firewall is enabled")
+		}
+
+		if !strings.Contains(awfStepStr, sandboxAgentVersion) {
+			t.Errorf("AWF installation step should pass sandbox.agent.version %s to script", sandboxAgentVersion)
+		}
+	})
+
 	t.Run("does not include AWF installation when firewall disabled", func(t *testing.T) {
 		engine := NewCopilotEngine()
 		workflowData := &WorkflowData{
@@ -177,7 +220,7 @@ func TestCopilotEngineFirewallInstallation(t *testing.T) {
 		// Should NOT find the AWF installation step
 		for _, step := range steps {
 			stepStr := strings.Join(step, "\n")
-			if strings.Contains(stepStr, "Install awf binary") {
+			if strings.Contains(stepStr, "Install AWF binary") {
 				t.Error("Should not include AWF installation step when firewall is disabled")
 			}
 		}

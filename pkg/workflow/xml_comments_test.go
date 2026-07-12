@@ -239,7 +239,7 @@ Final content.`,
 	}
 
 	var yaml strings.Builder
-	compiler.generatePrompt(&yaml, data)
+	compiler.generatePrompt(&yaml, data, false, nil)
 
 	output := yaml.String()
 
@@ -302,13 +302,11 @@ on:
   issues:
     types: [opened]
 permissions:
-  issues: write
+  issues: read
 tools:
   github:
     toolsets: [issues]
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 ---
 
@@ -332,9 +330,7 @@ This is a normal-sized workflow that should compile successfully.`
 		"  issues:\n" +
 		"    types: [opened]\n" +
 		"permissions:\n" +
-		"  issues: write\n" +
-		"features:\n" +
-		"  dangerous-permissions-write: true\n" +
+		"  issues: read\n" +
 		"strict: false\n" +
 		"tools:\n" +
 		"  github:\n" +
@@ -392,13 +388,18 @@ This is a normal-sized workflow that should compile successfully.`
 		t.Error("Normal workflow without imports should use runtime-import")
 	}
 
-	// Long workflow (with imports) should be inlined and chunked
-	// Chunking is implemented by emitting more heredoc blocks for large content,
-	// not by generating old "Append prompt (part N)" steps.
-	normalHeredocCount := strings.Count(normalLockString, "cat << 'PROMPT_EOF'")
-	longHeredocCount := strings.Count(lockString, "cat << 'PROMPT_EOF'")
-	if longHeredocCount <= normalHeredocCount {
-		t.Errorf("Expected long workflow with imports to have more heredoc blocks than normal (normal=%d, long=%d)", normalHeredocCount, longHeredocCount)
+	// Long workflow (with imports) should be inlined into a single consolidated heredoc block.
+	// The compiler groups all user prompt chunks into the same heredoc to minimise the number
+	// of delimiter lines that change in the diff when content changes.
+	// Verify this by checking that the long workflow's run section is larger than the normal
+	// workflow's (which uses a compact runtime-import macro instead of inlining the full text).
+	if len(lockString) <= len(normalLockString) {
+		t.Errorf("Expected long workflow lock file to be larger than normal (normal=%d bytes, long=%d bytes)", len(normalLockString), len(lockString))
+	}
+
+	// Verify no old "Append prompt (part N)" steps were generated.
+	if strings.Contains(lockString, "Append prompt (part") {
+		t.Error("Expected no old 'Append prompt (part N)' steps in generated workflow")
 	}
 }
 
@@ -511,7 +512,7 @@ End`,
 		{
 			name: "Real-world case: shared workflow import documentation",
 			input: `<!--
-This shared configuration sets up a custom engine.
+This shared configuration sets up a codex engine.
 
 **Usage:**
 Include this file in your workflow using frontmatter imports:

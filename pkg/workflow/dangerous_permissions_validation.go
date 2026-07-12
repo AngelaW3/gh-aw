@@ -1,17 +1,14 @@
 package workflow
 
 import (
+	"errors"
 	"fmt"
 	"strings"
-
-	"github.com/github/gh-aw/pkg/constants"
-	"github.com/github/gh-aw/pkg/logger"
 )
 
-var dangerousPermissionsLog = logger.New("workflow:dangerous_permissions_validation")
+var dangerousPermissionsLog = newValidationLogger("dangerous_permissions")
 
-// validateDangerousPermissions validates that write permissions are not used unless
-// the dangerous-permissions-write feature flag is enabled.
+// validateDangerousPermissions validates that write permissions are not used.
 //
 // This validation applies to:
 // - Top-level workflow permissions
@@ -20,16 +17,10 @@ var dangerousPermissionsLog = logger.New("workflow:dangerous_permissions_validat
 // - Custom jobs (jobs defined in the jobs: section)
 // - Safe outputs jobs (jobs defined in safe-outputs.job section)
 //
-// Returns an error if write permissions are found without the feature flag enabled.
-func validateDangerousPermissions(workflowData *WorkflowData) error {
+// The caller must pass the pre-parsed permissions to avoid redundant YAML parsing.
+// Returns an error if write permissions are found.
+func validateDangerousPermissions(workflowData *WorkflowData, permissions *Permissions) error {
 	dangerousPermissionsLog.Print("Starting dangerous permissions validation")
-
-	// Check if the feature flag is enabled
-	featureEnabled := isFeatureEnabled(constants.DangerousPermissionsWriteFeatureFlag, workflowData)
-	if featureEnabled {
-		dangerousPermissionsLog.Print("dangerous-permissions-write feature flag is enabled, allowing write permissions")
-		return nil
-	}
 
 	// Parse the top-level workflow permissions
 	if workflowData.Permissions == "" {
@@ -37,7 +28,6 @@ func validateDangerousPermissions(workflowData *WorkflowData) error {
 		return nil
 	}
 
-	permissions := NewPermissionsParser(workflowData.Permissions).ToPermissions()
 	if permissions == nil {
 		dangerousPermissionsLog.Print("Could not parse permissions, validation passed")
 		return nil
@@ -46,7 +36,7 @@ func validateDangerousPermissions(workflowData *WorkflowData) error {
 	// Check for write permissions
 	writePermissions := findWritePermissions(permissions)
 	if len(writePermissions) > 0 {
-		dangerousPermissionsLog.Printf("Found %d write permissions without feature flag", len(writePermissions))
+		dangerousPermissionsLog.Printf("Found %d write permissions", len(writePermissions))
 		return formatDangerousPermissionsError(writePermissions)
 	}
 
@@ -88,18 +78,21 @@ func findWritePermissions(permissions *Permissions) []PermissionScope {
 // formatDangerousPermissionsError formats an error message for write permissions violations
 func formatDangerousPermissionsError(writePermissions []PermissionScope) error {
 	var lines []string
-	lines = append(lines, "Write permissions are not allowed.")
+	lines = append(lines, "The agent job must not have write permissions.")
+	lines = append(lines, "The agent job should stay read-only. All writes must go through safe-outputs,")
+	lines = append(lines, "which uses a scoped GitHub App token. See: docs/safe-outputs.md")
 	lines = append(lines, "")
-	lines = append(lines, "Found write permissions:")
+	lines = append(lines, "Found write permissions on agent job:")
 	for _, scope := range writePermissions {
 		lines = append(lines, fmt.Sprintf("  - %s: write", scope))
 	}
 	lines = append(lines, "")
-	lines = append(lines, "To fix this issue, change write permissions to read:")
+	lines = append(lines, "To fix this issue, remove write permissions from the agent job and use safe-outputs instead.")
+	lines = append(lines, "If read access is still needed, keep the read permission:")
 	lines = append(lines, "permissions:")
 	for _, scope := range writePermissions {
 		lines = append(lines, fmt.Sprintf("  %s: read", scope))
 	}
 
-	return fmt.Errorf("%s", strings.Join(lines, "\n"))
+	return errors.New(strings.Join(lines, "\n"))
 }

@@ -29,10 +29,8 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
+  issues: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 ---`,
 			description: "Activation job should not include checkout step - uses GitHub API instead",
@@ -44,10 +42,8 @@ on:
   issues:
     types: [opened]
 permissions:
-  issues: write
+  issues: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 ---`,
 			description: "Activation job should not include checkout - uses GitHub API instead",
@@ -60,10 +56,8 @@ on:
     types: [opened]
   reaction: eyes
 permissions:
-  issues: write
+  issues: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 ---`,
 			description: "Activation job with reaction should not include checkout - uses GitHub API instead",
@@ -80,7 +74,7 @@ strict: false
 				t.Fatal(err)
 			}
 
-			compiler := NewCompilerWithVersion("dev")
+			compiler := NewCompiler(WithVersion("dev"))
 			// Use dev mode to use local action paths
 			compiler.SetActionMode(ActionModeDev)
 
@@ -145,7 +139,7 @@ strict: false
 			}
 
 			// Verify timestamp check step is present
-			if !strings.Contains(activationJobSection, "Check workflow file timestamps") {
+			if !strings.Contains(activationJobSection, "Check workflow lock file") {
 				t.Errorf("%s: Should contain timestamp check step", tt.description)
 			}
 

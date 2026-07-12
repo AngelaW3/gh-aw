@@ -22,14 +22,14 @@ func TestAwInfoTmpPath(t *testing.T) {
 on: push
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 tools:
   github:
     allowed: [list_issues]
+source: github/gh-aw/.github/workflows/test-aw-info-tmp.md@main
+emoji: "🧪"
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 ---
 
@@ -57,27 +57,51 @@ This workflow tests that aw_info.json is generated in /tmp directory.
 
 	lockStr := string(lockContent)
 
-	// Test 1: Verify aw_info.json is written to /tmp/gh-aw/aw_info.json
-	if !strings.Contains(lockStr, "const tmpPath = '/tmp/gh-aw/aw_info.json';") {
-		t.Error("Expected tmpPath to be set to '/tmp/gh-aw/aw_info.json' in generated workflow")
+	// Test 1: Verify the step uses the generate_aw_info.cjs module
+	if !strings.Contains(lockStr, "require('${{ runner.temp }}/gh-aw/actions/generate_aw_info.cjs')") {
+		t.Error("Expected step to require generate_aw_info.cjs module")
 	}
 
-	if !strings.Contains(lockStr, "fs.writeFileSync(tmpPath, JSON.stringify(awInfo, null, 2));") {
-		t.Error("Expected writeFileSync to use tmpPath variable in generated workflow")
+	if !strings.Contains(lockStr, "await main(core, context)") {
+		t.Error("Expected step to call main(core, context) from generate_aw_info.cjs")
 	}
 
-	// Test 2: Verify upload artifact includes /tmp/gh-aw/aw_info.json path
+	// Verify setupGlobals is called before main so that global.core is available
+	// for modules like staged_preview.cjs that rely on it (fixes staged mode ReferenceError)
+	if !strings.Contains(lockStr, "setupGlobals(core, github, context, exec, io, getOctokit)") {
+		t.Error("Expected step to call setupGlobals before main to set global.core")
+	}
+
+	// Test 2: Verify compile-time env vars are set on the step
+	if !strings.Contains(lockStr, "GH_AW_INFO_ENGINE_ID:") {
+		t.Error("Expected GH_AW_INFO_ENGINE_ID env var to be set on the step")
+	}
+
+	if !strings.Contains(lockStr, "GH_AW_INFO_MODEL:") {
+		t.Error("Expected GH_AW_INFO_MODEL env var to be set on the step")
+	}
+
+	if !strings.Contains(lockStr, "GH_AW_INFO_ALLOWED_DOMAINS:") {
+		t.Error("Expected GH_AW_INFO_ALLOWED_DOMAINS env var to be set on the step")
+	}
+	if !strings.Contains(lockStr, "GH_AW_INFO_BODY_MODIFIED: \"false\"") {
+		t.Error("Expected GH_AW_INFO_BODY_MODIFIED env var to default to false on the step")
+	}
+	if !strings.Contains(lockStr, `GH_AW_INFO_FRONTMATTER_SOURCE: "github/gh-aw/.github/workflows/test-aw-info-tmp.md@main"`) {
+		t.Error("Expected GH_AW_INFO_FRONTMATTER_SOURCE env var to be set on the step")
+	}
+	if !strings.Contains(lockStr, `GH_AW_INFO_FRONTMATTER_EMOJI: "🧪"`) {
+		t.Error("Expected GH_AW_INFO_FRONTMATTER_EMOJI env var to be set on the step")
+	}
+
+	// Test 3: Verify upload artifact still includes /tmp/gh-aw/aw_info.json path
 	if !strings.Contains(lockStr, "/tmp/gh-aw/aw_info.json") {
-		t.Error("Expected unified artifact upload to include '/tmp/gh-aw/aw_info.json' path in generated workflow")
+		t.Error("Expected artifact upload to include '/tmp/gh-aw/aw_info.json' path in generated workflow")
 	}
 
-	// Test 3: Verify the old hardcoded path is not present
-	if strings.Contains(lockStr, "fs.writeFileSync('aw_info.json'") {
-		t.Error("Found old hardcoded path 'aw_info.json' in generated workflow, should use /tmp/gh-aw/aw_info.json")
-	}
-
-	if strings.Contains(lockStr, "path: aw_info.json") && !strings.Contains(lockStr, "path: /tmp/gh-aw/aw_info.json") {
-		t.Error("Found old artifact path 'aw_info.json' without /tmp/gh-aw prefix in generated workflow")
+	// Test 4: Verify the old inline aw_info construction is not present
+	if strings.Contains(lockStr, "const awInfo = {") {
+		t.Error("Found old inline awInfo construction in generated workflow; should use generate_aw_info.cjs")
 	}
 
 	t.Logf("Successfully verified aw_info.json is generated in /tmp/gh-aw directory")

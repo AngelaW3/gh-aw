@@ -19,6 +19,7 @@ func TestMCPGatewayEntrypointE2E(t *testing.T) {
 	markdown := `---
 on: workflow_dispatch
 engine: copilot
+strict: false
 sandbox:
   mcp:
     container: ghcr.io/github/gh-aw-mcpg
@@ -74,6 +75,7 @@ func TestMCPGatewayMountsE2E(t *testing.T) {
 	markdown := `---
 on: workflow_dispatch
 engine: copilot
+strict: false
 sandbox:
   mcp:
     container: ghcr.io/github/gh-aw-mcpg
@@ -121,6 +123,7 @@ func TestMCPGatewayEntrypointAndMountsE2E(t *testing.T) {
 	markdown := `---
 on: workflow_dispatch
 engine: copilot
+strict: false
 sandbox:
   mcp:
     container: ghcr.io/github/gh-aw-mcpg
@@ -223,6 +226,7 @@ func TestMCPGatewayEntrypointWithSpecialCharacters(t *testing.T) {
 	markdown := `---
 on: workflow_dispatch
 engine: copilot
+strict: false
 sandbox:
   mcp:
     container: ghcr.io/github/gh-aw-mcpg
@@ -265,7 +269,7 @@ Test that entrypoint with special characters in args is properly handled.
 	// Verify args with special characters are properly handled
 	assert.Contains(t, yamlStr, "bash", "Compiled YAML should contain bash arg")
 	// The exact format of the shell-quoted command may vary, but it should contain the key parts
-	assert.True(t, strings.Contains(yamlStr, "Hello World") || strings.Contains(yamlStr, "Hello\\ World"),
+	assert.Regexp(t, `Hello(?: |\\ )World`, yamlStr,
 		"Compiled YAML should contain the command string (possibly escaped)")
 }
 
@@ -274,6 +278,7 @@ func TestMCPGatewayMountsWithVariables(t *testing.T) {
 	markdown := `---
 on: workflow_dispatch
 engine: copilot
+strict: false
 sandbox:
   mcp:
     container: ghcr.io/github/gh-aw-mcpg

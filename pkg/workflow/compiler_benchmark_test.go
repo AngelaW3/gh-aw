@@ -24,10 +24,8 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
+  issues: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 tools:
   github:
     allowed: [issue_read, add_issue_comment, list_issues]
@@ -39,7 +37,7 @@ timeout-minutes: 10
 
 Analyze the issue and provide helpful feedback.
 
-Issue details: ${{ needs.activation.outputs.text }}
+Issue details: ${{ steps.sanitized.outputs.text }}
 `
 
 	testFile := filepath.Join(tmpDir, "test-workflow.md")
@@ -49,8 +47,7 @@ Issue details: ${{ needs.activation.outputs.text }}
 
 	compiler := NewCompiler()
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_ = compiler.CompileWorkflow(testFile)
 	}
 }
@@ -69,18 +66,14 @@ on:
     types: [opened, synchronize]
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: read
 engine: copilot
-features:
-  dangerous-permissions-write: true
-mcp-servers:
+tools:
   github:
     mode: remote
     toolsets: [default, actions]
   playwright:
-    container: "mcr.microsoft.com/playwright:v1.41.0"
-    allowed-domains: ["github.com", "*.github.io"]
-tools:
+    version: "v1.41.0"
   edit:
   bash: ["git status", "git diff"]
 timeout-minutes: 15
@@ -98,8 +91,7 @@ Review the pull request changes and provide feedback.
 
 	compiler := NewCompiler()
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_ = compiler.CompileWorkflow(testFile)
 	}
 }
@@ -136,10 +128,8 @@ on:
     - cron: "0 9 * * 1"
 permissions:
   contents: read
-  issues: write
+  issues: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 imports:
   - shared/web-tools.md
 timeout-minutes: 20
@@ -157,8 +147,7 @@ Research latest developments and create a summary.
 
 	compiler := NewCompiler()
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_ = compiler.CompileWorkflow(testFile)
 	}
 }
@@ -177,10 +166,8 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
+  issues: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 tools:
   github:
     allowed: [issue_read, add_issue_comment]
@@ -198,13 +185,10 @@ Analyze the issue with strict validation enabled.
 		b.Fatal(err)
 	}
 
-	compiler := NewCompiler(
-		WithVersion("test"),
-		WithStrictMode(true),
-	)
+	compiler := NewCompiler()
+	compiler.SetStrictMode(true)
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_ = compiler.CompileWorkflow(testFile)
 	}
 }
@@ -224,31 +208,27 @@ on:
     forks: ["org/*", "trusted/repo"]
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
+  issues: read
+  pull-requests: read
   actions: read
-engine:
-  id: copilot
-  max-turns: 5
-  max-concurrency: 3
-mcp-servers:
+engine: copilot
+tools:
   github:
     mode: remote
     toolsets: [default, actions, discussions]
   cache-memory:
     key: pr-review-${{ github.run_id }}
+  edit:
+  bash:
+    - "git status"
+    - "git diff"
+    - "npm test"
 network:
   allowed:
     - defaults
     - python
     - node
   firewall: true
-tools:
-  edit:
-  bash:
-    - "git status"
-    - "git diff"
-    - "npm test"
 safe-outputs:
   create-pull-request:
     title-prefix: "[ai-review] "
@@ -277,8 +257,7 @@ Repository: ${{ github.repository }}
 
 	compiler := NewCompiler()
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_ = compiler.CompileWorkflow(testFile)
 	}
 }
@@ -295,10 +274,8 @@ func BenchmarkGenerateYAML(b *testing.B) {
 on: push
 permissions:
   contents: read
-  issues: write
+  issues: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 tools:
   github:
     allowed: [get_repository, list_commits]
@@ -315,12 +292,10 @@ Analyze repository commits.
 	}
 
 	compiler := NewCompiler(
-		WithVersion("test"),
 		WithNoEmit(true), // Don't write files
 	)
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_ = compiler.CompileWorkflow(testFile)
 	}
 }
@@ -351,16 +326,16 @@ on:
         default: false
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
-  deployments: write
-engine:
-  id: copilot
-  max-turns: 10
-mcp-servers:
+  issues: read
+  pull-requests: read
+  deployments: read
+engine: copilot
+tools:
   github:
     mode: remote
     toolsets: [default, actions, deployments]
+  edit:
+  bash: ["git status"]
 network:
   allowed:
     - defaults
@@ -368,17 +343,14 @@ network:
     - node
     - containers
 safe-outputs:
-  create-issues:
+  create-issue:
     title-prefix: "[deployment] "
     labels: [deployment, automation]
-    max: 5
-  create-discussions:
+  create-discussion:
     category: "deployments"
-    max: 1
-  add-comments:
+  add-comment:
     max: 3
-    target: "*"
-  create-pull-requests:
+  create-pull-request:
     title-prefix: "[ai] "
     labels: [automation]
     draft: true
@@ -405,12 +377,10 @@ Debug mode: ${{ github.event.inputs.debug }}
 	}
 
 	compiler := NewCompiler(
-		WithVersion("test"),
 		WithNoEmit(true), // Don't write files
 	)
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_ = compiler.CompileWorkflow(testFile)
 	}
 }

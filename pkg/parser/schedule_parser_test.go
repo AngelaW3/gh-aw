@@ -4,6 +4,9 @@ package parser
 
 import (
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseSchedule(t *testing.T) {
@@ -828,6 +831,74 @@ func TestParseSchedule(t *testing.T) {
 			expectedCron: "0 0 * * *",
 			expectedOrig: "every 1 day",
 		},
+
+		// "every day [at TIME]" — natural-language daily alias
+		{
+			name:         "every day (fuzzy)",
+			input:        "every day",
+			expectedCron: "FUZZY:DAILY * * *",
+			expectedOrig: "every day",
+		},
+		{
+			name:         "every days (plural, fuzzy)",
+			input:        "every days",
+			expectedCron: "FUZZY:DAILY * * *",
+			expectedOrig: "every days",
+		},
+		{
+			name:         "every day on weekdays",
+			input:        "every day on weekdays",
+			expectedCron: "FUZZY:DAILY_WEEKDAYS * * *",
+			expectedOrig: "every day on weekdays",
+		},
+		{
+			name:         "every day at 9am",
+			input:        "every day at 9am",
+			expectedCron: "0 9 * * *",
+			expectedOrig: "every day at 9am",
+		},
+		{
+			name:         "every day at 09:00",
+			input:        "every day at 09:00",
+			expectedCron: "0 9 * * *",
+			expectedOrig: "every day at 09:00",
+		},
+		{
+			name:         "every day at 14:30",
+			input:        "every day at 14:30",
+			expectedCron: "30 14 * * *",
+			expectedOrig: "every day at 14:30",
+		},
+		{
+			name:         "every day at midnight",
+			input:        "every day at midnight",
+			expectedCron: "0 0 * * *",
+			expectedOrig: "every day at midnight",
+		},
+		{
+			name:         "every day at noon",
+			input:        "every day at noon",
+			expectedCron: "0 12 * * *",
+			expectedOrig: "every day at noon",
+		},
+		{
+			name:         "every day at 6pm",
+			input:        "every day at 6pm",
+			expectedCron: "0 18 * * *",
+			expectedOrig: "every day at 6pm",
+		},
+		{
+			name:         "every day at 9am on weekdays",
+			input:        "every day at 9am on weekdays",
+			expectedCron: "0 9 * * 1-5",
+			expectedOrig: "every day at 9am on weekdays",
+		},
+		{
+			name:           "every day with unrecognised extra token",
+			input:          "every day around 9am",
+			shouldError:    true,
+			errorSubstring: "invalid 'every day' format",
+		},
 		{
 			name:           "weekly without on",
 			input:          "weekly monday",
@@ -857,6 +928,12 @@ func TestParseSchedule(t *testing.T) {
 			input:          "monthly on 0",
 			shouldError:    true,
 			errorSubstring: "invalid day of month",
+		},
+		{
+			name:           "unsupported schedule type mentions hourly",
+			input:          "yearly",
+			shouldError:    true,
+			errorSubstring: "use 'daily', 'hourly', 'weekly', 'bi-weekly', 'tri-weekly', or 'monthly'",
 		},
 		{
 			name:           "negative interval",
@@ -901,6 +978,100 @@ func TestParseSchedule(t *testing.T) {
 			expectedCron: "*/5 * * * *",
 			expectedOrig: "every 5 minutes",
 		},
+
+		// Weekday suffix tests
+		{
+			name:         "daily on weekdays",
+			input:        "daily on weekdays",
+			expectedCron: "FUZZY:DAILY_WEEKDAYS * * *",
+			expectedOrig: "daily on weekdays",
+		},
+		{
+			name:         "hourly on weekdays",
+			input:        "hourly on weekdays",
+			expectedCron: "FUZZY:HOURLY_WEEKDAYS/1 * * *",
+			expectedOrig: "hourly on weekdays",
+		},
+		{
+			name:         "every 2h on weekdays",
+			input:        "every 2h on weekdays",
+			expectedCron: "FUZZY:HOURLY_WEEKDAYS/2 * * *",
+			expectedOrig: "every 2h on weekdays",
+		},
+		{
+			name:         "every 2 hours on weekdays",
+			input:        "every 2 hours on weekdays",
+			expectedCron: "FUZZY:HOURLY_WEEKDAYS/2 * * *",
+			expectedOrig: "every 2 hours on weekdays",
+		},
+		{
+			name:         "daily around 9am on weekdays",
+			input:        "daily around 9am on weekdays",
+			expectedCron: "FUZZY:DAILY_AROUND_WEEKDAYS:9:0 * * *",
+			expectedOrig: "daily around 9am on weekdays",
+		},
+		{
+			name:         "daily around 14:00 on weekdays",
+			input:        "daily around 14:00 on weekdays",
+			expectedCron: "FUZZY:DAILY_AROUND_WEEKDAYS:14:0 * * *",
+			expectedOrig: "daily around 14:00 on weekdays",
+		},
+		{
+			name:         "daily between 9:00 and 17:00 on weekdays",
+			input:        "daily between 9:00 and 17:00 on weekdays",
+			expectedCron: "FUZZY:DAILY_BETWEEN_WEEKDAYS:9:0:17:0 * * *",
+			expectedOrig: "daily between 9:00 and 17:00 on weekdays",
+		},
+		{
+			name:         "daily between 9am and 5pm on weekdays",
+			input:        "daily between 9am and 5pm on weekdays",
+			expectedCron: "FUZZY:DAILY_BETWEEN_WEEKDAYS:9:0:17:0 * * *",
+			expectedOrig: "daily between 9am and 5pm on weekdays",
+		},
+		{
+			name:         "daily around 9am utc-5 on weekdays",
+			input:        "daily around 9am utc-5 on weekdays",
+			expectedCron: "FUZZY:DAILY_AROUND_WEEKDAYS:14:0 * * *",
+			expectedOrig: "daily around 9am utc-5 on weekdays",
+		},
+		{
+			name:         "daily between 9am utc-5 and 5pm utc-5 on weekdays",
+			input:        "daily between 9am utc-5 and 5pm utc-5 on weekdays",
+			expectedCron: "FUZZY:DAILY_BETWEEN_WEEKDAYS:14:0:22:0 * * *",
+			expectedOrig: "daily between 9am utc-5 and 5pm utc-5 on weekdays",
+		},
+		// Error cases for weekdays
+		{
+			name:           "minute intervals with weekdays not supported",
+			input:          "every 10 minutes on weekdays",
+			shouldError:    true,
+			errorSubstring: "minute intervals with 'on weekdays' are not supported",
+		},
+		{
+			name:           "every 5m on weekdays not supported",
+			input:          "every 5m on weekdays",
+			shouldError:    true,
+			errorSubstring: "minute intervals with 'on weekdays' are not supported",
+		},
+		// Edge cases
+		{
+			name:           "empty input",
+			input:          "",
+			shouldError:    true,
+			errorSubstring: "schedule expression cannot be empty",
+		},
+		{
+			name:         "passthrough valid cron expression",
+			input:        "*/5 * * * *",
+			expectedCron: "*/5 * * * *",
+			expectedOrig: "",
+		},
+		{
+			name:         "passthrough cron with whitespace trimmed",
+			input:        "  0 9 * * 1  ",
+			expectedCron: "0 9 * * 1",
+			expectedOrig: "",
+		},
 	}
 
 	for _, tt := range tests {
@@ -908,56 +1079,19 @@ func TestParseSchedule(t *testing.T) {
 			cron, orig, err := ParseSchedule(tt.input)
 
 			if tt.shouldError {
-				if err == nil {
-					t.Errorf("expected error containing '%s', got nil", tt.errorSubstring)
-					return
-				}
-				if tt.errorSubstring != "" && !containsSubstring(err.Error(), tt.errorSubstring) {
-					t.Errorf("expected error containing '%s', got '%s'", tt.errorSubstring, err.Error())
+				require.Error(t, err, "ParseSchedule(%q) should return an error", tt.input)
+				if tt.errorSubstring != "" {
+					assert.Contains(t, err.Error(), tt.errorSubstring,
+						"error for %q should contain %q", tt.input, tt.errorSubstring)
 				}
 				return
 			}
 
-			if err != nil {
-				t.Errorf("unexpected error: %v", err)
-				return
-			}
-
-			if cron != tt.expectedCron {
-				t.Errorf("expected cron '%s', got '%s'", tt.expectedCron, cron)
-			}
-
-			if orig != tt.expectedOrig {
-				t.Errorf("expected original '%s', got '%s'", tt.expectedOrig, orig)
-			}
+			require.NoError(t, err, "ParseSchedule(%q) should succeed", tt.input)
+			assert.Equal(t, tt.expectedCron, cron,
+				"ParseSchedule(%q) cron expression mismatch", tt.input)
+			assert.Equal(t, tt.expectedOrig, orig,
+				"ParseSchedule(%q) original string mismatch", tt.input)
 		})
 	}
-}
-
-// containsSubstring checks if s contains substr (case-insensitive)
-func containsSubstring(s, substr string) bool {
-	return len(substr) == 0 || len(s) >= len(substr) && (s == substr || len(s) > len(substr) && containsIgnoreCase(s, substr))
-}
-
-func containsIgnoreCase(s, substr string) bool {
-	s = toLower(s)
-	substr = toLower(substr)
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
-}
-
-func toLower(s string) string {
-	b := make([]byte, len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if 'A' <= c && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		b[i] = c
-	}
-	return string(b)
 }

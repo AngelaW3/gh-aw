@@ -3,6 +3,10 @@ import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vite
 let updateProject;
 let parseProjectInput;
 let updateProjectHandlerFactory;
+let normalizeUpdateProjectOutput;
+let summarizeProjectsV2;
+let summarizeEmptyProjectsV2List;
+let inferFieldDataType;
 
 const mockCore = {
   debug: vi.fn(),
@@ -53,6 +57,10 @@ beforeAll(async () => {
   updateProject = exports.updateProject;
   parseProjectInput = exports.parseProjectInput;
   updateProjectHandlerFactory = exports.main;
+  normalizeUpdateProjectOutput = exports.normalizeUpdateProjectOutput;
+  summarizeProjectsV2 = exports.summarizeProjectsV2;
+  summarizeEmptyProjectsV2List = exports.summarizeEmptyProjectsV2List;
+  inferFieldDataType = exports.inferFieldDataType;
   // Call main to execute the module
   if (exports.main) {
     await exports.main();
@@ -116,6 +124,30 @@ describe("update_project handler config: field_definitions", () => {
     expect(callOrder).toContain("createField");
     expect(callOrder).toContain("createView");
     expect(callOrder.indexOf("createField")).toBeLessThan(callOrder.indexOf("createView"));
+  });
+});
+
+describe("update_project handler deferral", () => {
+  it("defers when content_number is an unresolved temporary ID", async () => {
+    const projectUrl = "https://github.com/orgs/testowner/projects/60";
+
+    const handler = await updateProjectHandlerFactory({ max: 10 });
+
+    const result = await handler(
+      {
+        type: "update_project",
+        project: projectUrl,
+        content_type: "issue",
+        content_number: "aw_missing1",
+      },
+      {},
+      new Map()
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.deferred).toBe(true);
+    expect(result.error).toMatch(/Temporary ID 'aw_missing1' not found in map/i);
+    expect(mockGithub.graphql).not.toHaveBeenCalled();
   });
 });
 
@@ -249,7 +281,9 @@ const existingItemResponse = (contentId, itemId = "existing-item") => ({
   },
 });
 
-const fieldsResponse = nodes => ({ node: { fields: { nodes } } });
+const fieldsResponse = (nodes, hasNextPage = false, endCursor = null) => ({
+  node: { fields: { nodes, pageInfo: { hasNextPage, endCursor } } },
+});
 
 const updateFieldValueResponse = () => ({
   updateProjectV2ItemFieldValue: {
@@ -490,7 +524,7 @@ describe("updateProject", () => {
 
   it("returns temporary_id when draft issue is created with temporary_id", async () => {
     const projectUrl = "https://github.com/orgs/testowner/projects/60";
-    const temporaryId = "aw_abc123def456";
+    const temporaryId = "aw_abc123";
     const output = {
       type: "update_project",
       project: projectUrl,
@@ -571,7 +605,7 @@ describe("updateProject", () => {
       content_type: "draft_issue",
       draft_title: "Draft with temp ID",
       draft_body: "Body content",
-      temporary_id: "aw_9f11121ed7df",
+      temporary_id: "aw_9f1112",
     };
 
     queueResponses([
@@ -586,10 +620,10 @@ describe("updateProject", () => {
 
     expect(mockGithub.graphql.mock.calls.some(([query]) => query.includes("addProjectV2DraftIssue"))).toBe(true);
     expect(getOutput("item-id")).toBe("draft-item-temp");
-    expect(getOutput("temporary-id")).toBe("aw_9f11121ed7df");
-    expect(temporaryIdMap.get("aw_9f11121ed7df")).toEqual({ draftItemId: "draft-item-temp" });
+    expect(getOutput("temporary-id")).toBe("aw_9f1112");
+    expect(temporaryIdMap.get("aw_9f1112")).toEqual({ draftItemId: "draft-item-temp" });
     expect(mockCore.info).toHaveBeenCalledWith('✓ Created new draft issue "Draft with temp ID"');
-    expect(mockCore.info).toHaveBeenCalledWith("✓ Stored temporary_id mapping: aw_9f11121ed7df -> draft-item-temp");
+    expect(mockCore.info).toHaveBeenCalledWith("✓ Stored temporary_id mapping: aw_9f1112 -> draft-item-temp");
   });
 
   it("creates draft issue with temporary_id (with # prefix) and strips prefix", async () => {
@@ -600,28 +634,28 @@ describe("updateProject", () => {
       project: projectUrl,
       content_type: "draft_issue",
       draft_title: "Draft with hash prefix",
-      temporary_id: "#aw_abc123def456",
+      temporary_id: "#aw_abc123",
     };
 
     queueResponses([repoResponse(), viewerResponse(), orgProjectV2Response(projectUrl, 60, "project-draft"), emptyItemsResponse(), addDraftIssueResponse("draft-item-hash")]);
 
     await updateProject(output, temporaryIdMap);
 
-    expect(getOutput("temporary-id")).toBe("aw_abc123def456");
-    expect(temporaryIdMap.get("aw_abc123def456")).toEqual({ draftItemId: "draft-item-hash" });
-    expect(mockCore.info).toHaveBeenCalledWith("✓ Stored temporary_id mapping: aw_abc123def456 -> draft-item-hash");
+    expect(getOutput("temporary-id")).toBe("aw_abc123");
+    expect(temporaryIdMap.get("aw_abc123")).toEqual({ draftItemId: "draft-item-hash" });
+    expect(mockCore.info).toHaveBeenCalledWith("✓ Stored temporary_id mapping: aw_abc123 -> draft-item-hash");
   });
 
   it("updates draft issue via draft_issue_id using temporary ID map", async () => {
     const projectUrl = "https://github.com/orgs/testowner/projects/60";
     const temporaryIdMap = new Map();
-    temporaryIdMap.set("aw_9f11121ed7df", { draftItemId: "draft-item-existing" });
+    temporaryIdMap.set("aw_9f1112", { draftItemId: "draft-item-existing" });
 
     const output = {
       type: "update_project",
       project: projectUrl,
       content_type: "draft_issue",
-      draft_issue_id: "aw_9f11121ed7df",
+      draft_issue_id: "aw_9f1112",
       fields: { Priority: "High" },
     };
 
@@ -634,19 +668,19 @@ describe("updateProject", () => {
     // Should update fields on existing draft
     expect(mockGithub.graphql.mock.calls.some(([query]) => query.includes("updateProjectV2ItemFieldValue"))).toBe(true);
     expect(getOutput("item-id")).toBe("draft-item-existing");
-    expect(mockCore.info).toHaveBeenCalledWith('✓ Resolved draft_issue_id "aw_9f11121ed7df" to item draft-item-existing');
+    expect(mockCore.info).toHaveBeenCalledWith('✓ Resolved draft_issue_id "aw_9f1112" to item draft-item-existing');
   });
 
   it("updates draft issue via draft_issue_id with # prefix", async () => {
     const projectUrl = "https://github.com/orgs/testowner/projects/60";
     const temporaryIdMap = new Map();
-    temporaryIdMap.set("aw_abc123def456", { draftItemId: "draft-item-ref" });
+    temporaryIdMap.set("aw_abc123", { draftItemId: "draft-item-ref" });
 
     const output = {
       type: "update_project",
       project: projectUrl,
       content_type: "draft_issue",
-      draft_issue_id: "#aw_abc123def456",
+      draft_issue_id: "#aw_abc123",
       fields: { Status: "Done" },
     };
 
@@ -655,12 +689,12 @@ describe("updateProject", () => {
     await updateProject(output, temporaryIdMap);
 
     expect(getOutput("item-id")).toBe("draft-item-ref");
-    expect(mockCore.info).toHaveBeenCalledWith('✓ Resolved draft_issue_id "aw_abc123def456" to item draft-item-ref');
+    expect(mockCore.info).toHaveBeenCalledWith('✓ Resolved draft_issue_id "aw_abc123" to item draft-item-ref');
   });
 
   it("returns temporaryId and draftItemId when updating draft issue via draft_issue_id", async () => {
     const projectUrl = "https://github.com/orgs/testowner/projects/60";
-    const draftIssueId = "aw_9f11121ed7df";
+    const draftIssueId = "aw_9f1112";
     const temporaryIdMap = new Map();
     temporaryIdMap.set(draftIssueId, { draftItemId: "draft-item-existing" });
 
@@ -691,7 +725,7 @@ describe("updateProject", () => {
       type: "update_project",
       project: projectUrl,
       content_type: "draft_issue",
-      draft_issue_id: "aw_aefe5b4b9585",
+      draft_issue_id: "aw_aefe5b",
       draft_title: "Fallback Draft",
       fields: { Status: "In Progress" },
     };
@@ -719,7 +753,7 @@ describe("updateProject", () => {
       type: "update_project",
       project: projectUrl,
       content_type: "draft_issue",
-      draft_issue_id: "aw_1a2b3c4d5e6f",
+      draft_issue_id: "aw_1a2b3c",
     };
 
     queueResponses([repoResponse(), viewerResponse(), orgProjectV2Response(projectUrl, 60, "project-draft")]);
@@ -735,7 +769,7 @@ describe("updateProject", () => {
       type: "update_project",
       project: projectUrl,
       content_type: "draft_issue",
-      draft_issue_id: "aw_27a9a9bfcc4e",
+      draft_issue_id: "aw_27a9a9",
       draft_title: "Non-existent Draft",
     };
 
@@ -749,15 +783,16 @@ describe("updateProject", () => {
     await expect(updateProject(output, temporaryIdMap)).rejects.toThrow(/draft_issue_id.*not found.*no draft with title/);
   });
 
-  it("allows user-friendly temporary_id like 'draft-1' when creating draft", async () => {
+  it("supports strict temporary_id when creating draft", async () => {
     const projectUrl = "https://github.com/orgs/testowner/projects/60";
     const temporaryIdMap = new Map();
+    const tempId = "aw_deadbe";
     const output = {
       type: "update_project",
       project: projectUrl,
       content_type: "draft_issue",
       draft_title: "User Friendly Draft",
-      temporary_id: "draft-1",
+      temporary_id: tempId,
       fields: { Priority: "High" },
     };
 
@@ -774,22 +809,23 @@ describe("updateProject", () => {
     const result = await updateProject(output, temporaryIdMap);
 
     expect(result).toBeDefined();
-    expect(result.temporaryId).toBe("draft-1");
+    expect(result.temporaryId).toBe(tempId);
     expect(result.draftItemId).toBe("draft-item-friendly");
-    expect(temporaryIdMap.get("draft-1")).toEqual({ draftItemId: "draft-item-friendly" });
-    expect(mockCore.info).toHaveBeenCalledWith("✓ Stored temporary_id mapping: draft-1 -> draft-item-friendly");
+    expect(temporaryIdMap.get(tempId)).toEqual({ draftItemId: "draft-item-friendly" });
+    expect(mockCore.info).toHaveBeenCalledWith(`✓ Stored temporary_id mapping: ${tempId} -> draft-item-friendly`);
   });
 
-  it("allows user-friendly draft_issue_id like 'draft-1' when updating draft", async () => {
+  it("supports strict draft_issue_id when updating draft", async () => {
     const projectUrl = "https://github.com/orgs/testowner/projects/60";
     const temporaryIdMap = new Map();
-    temporaryIdMap.set("draft-1", { draftItemId: "draft-item-friendly" });
+    const tempId = "aw_deadbe";
+    temporaryIdMap.set(tempId, { draftItemId: "draft-item-friendly" });
 
     const output = {
       type: "update_project",
       project: projectUrl,
       content_type: "draft_issue",
-      draft_issue_id: "draft-1",
+      draft_issue_id: tempId,
       fields: { Status: "In Progress" },
     };
 
@@ -798,9 +834,57 @@ describe("updateProject", () => {
     const result = await updateProject(output, temporaryIdMap);
 
     expect(result).toBeDefined();
-    expect(result.temporaryId).toBe("draft-1");
+    expect(result.temporaryId).toBe(tempId);
     expect(result.draftItemId).toBe("draft-item-friendly");
-    expect(mockCore.info).toHaveBeenCalledWith('✓ Resolved draft_issue_id "draft-1" to item draft-item-friendly');
+    expect(mockCore.info).toHaveBeenCalledWith(`✓ Resolved draft_issue_id "${tempId}" to item draft-item-friendly`);
+  });
+
+  it("chains draft create then update via the same temporary ID map", async () => {
+    const projectUrl = "https://github.com/orgs/testowner/projects/60";
+    const temporaryIdMap = new Map();
+    const tempId = "aw_deadbe";
+
+    // 1) Create draft issue and store mapping
+    const createOutput = {
+      type: "update_project",
+      project: projectUrl,
+      content_type: "draft_issue",
+      draft_title: "Chained Draft",
+      draft_body: "Initial body",
+      temporary_id: tempId,
+    };
+
+    queueResponses([repoResponse(), viewerResponse(), orgProjectV2Response(projectUrl, 60, "project-draft"), emptyItemsResponse(), addDraftIssueResponse("draft-item-chain")]);
+
+    await updateProject(createOutput, temporaryIdMap);
+
+    expect(temporaryIdMap.get(tempId)).toEqual({ draftItemId: "draft-item-chain" });
+    expect(mockCore.info).toHaveBeenCalledWith(`✓ Stored temporary_id mapping: ${tempId} -> draft-item-chain`);
+
+    // Reset outputs so getOutput() reads from the second call.
+    mockCore.setOutput.mockClear();
+    mockCore.info.mockClear();
+    mockCore.debug.mockClear();
+    mockCore.notice.mockClear();
+    mockCore.warning.mockClear();
+    mockCore.error.mockClear();
+    mockCore.setFailed.mockClear();
+
+    // 2) Update the same draft by referencing the temporary ID (with # prefix + uppercase)
+    const updateOutput = {
+      type: "update_project",
+      project: projectUrl,
+      content_type: "draft_issue",
+      draft_issue_id: "#AW_DEADBE",
+      fields: { Status: "In Progress" },
+    };
+
+    queueResponses([repoResponse(), viewerResponse(), orgProjectV2Response(projectUrl, 60, "project-draft"), fieldsResponse([{ id: "field-status", name: "Status" }]), updateFieldValueResponse()]);
+
+    await updateProject(updateOutput, temporaryIdMap);
+
+    expect(getOutput("item-id")).toBe("draft-item-chain");
+    expect(mockCore.info).toHaveBeenCalledWith('✓ Resolved draft_issue_id "aw_deadbe" to item draft-item-chain');
   });
 
   it("rejects malformed auto-generated temporary_id with aw_ prefix", async () => {
@@ -810,12 +894,12 @@ describe("updateProject", () => {
       project: projectUrl,
       content_type: "draft_issue",
       draft_title: "Test Draft",
-      temporary_id: "aw_invalid",
+      temporary_id: "aw_toolong123456",
     };
 
     queueResponses([repoResponse(), viewerResponse(), orgProjectV2Response(projectUrl, 60, "project-draft")]);
 
-    await expect(updateProject(output)).rejects.toThrow(/Invalid temporary_id format.*aw_ followed by 12 hex characters/);
+    await expect(updateProject(output)).rejects.toThrow(/Invalid temporary_id format.*aw_ followed by 3 to 12 alphanumeric or underscore characters/);
   });
 
   it("rejects malformed auto-generated draft_issue_id with aw_ prefix", async () => {
@@ -825,12 +909,12 @@ describe("updateProject", () => {
       type: "update_project",
       project: projectUrl,
       content_type: "draft_issue",
-      draft_issue_id: "aw_bad",
+      draft_issue_id: "aw_ab",
     };
 
     queueResponses([repoResponse(), viewerResponse(), orgProjectV2Response(projectUrl, 60, "project-draft")]);
 
-    await expect(updateProject(output, temporaryIdMap)).rejects.toThrow(/Invalid draft_issue_id format.*aw_ followed by 12 hex characters/);
+    await expect(updateProject(output, temporaryIdMap)).rejects.toThrow(/Invalid draft_issue_id format.*aw_ followed by 3 to 12 alphanumeric or underscore characters/);
   });
 
   it("rejects draft_issue without title when creating (no draft_issue_id)", async () => {
@@ -902,11 +986,11 @@ describe("updateProject", () => {
       type: "update_project",
       project: projectUrl,
       content_type: "issue",
-      content_number: "aw_abc123def456",
+      content_number: "aw_abc123",
     };
 
     // Create temporary ID map with the mapping
-    const temporaryIdMap = new Map([["aw_abc123def456", { repo: "testowner/testrepo", number: 42 }]]);
+    const temporaryIdMap = new Map([["aw_abc123", { repo: "testowner/testrepo", number: 42 }]]);
 
     queueResponses([repoResponse(), viewerResponse(), orgProjectV2Response(projectUrl, 60, "project123"), issueResponse("issue-id-42"), emptyItemsResponse(), { addProjectV2ItemById: { item: { id: "item123" } } }]);
 
@@ -920,7 +1004,7 @@ describe("updateProject", () => {
     };
 
     expect(getOutput("item-id")).toBe("item123");
-    expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Resolved temporary ID aw_abc123def456 to issue #42"));
+    expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Resolved temporary ID aw_abc123 to issue #42"));
   });
 
   it("rejects unresolved temporary IDs in content_number", async () => {
@@ -929,14 +1013,14 @@ describe("updateProject", () => {
       type: "update_project",
       project: projectUrl,
       content_type: "issue",
-      content_number: "aw_abc123def789", // Valid format but not in map
+      content_number: "aw_abc789", // Valid format but not in map
     };
 
     const temporaryIdMap = new Map(); // Empty map - ID not resolved
 
     queueResponses([repoResponse(), viewerResponse(), orgProjectV2Response(projectUrl, 60, "project123")]);
 
-    await expect(updateProject(output, temporaryIdMap)).rejects.toThrow(/Temporary ID 'aw_abc123def789' not found in map/);
+    await expect(updateProject(output, temporaryIdMap)).rejects.toThrow(/Temporary ID 'aw_abc789' not found in map/);
   });
 
   it("updates an existing text field", async () => {
@@ -1024,6 +1108,61 @@ describe("updateProject", () => {
     ]);
 
     await updateProject(output);
+
+    const updateCall = mockGithub.graphql.mock.calls.find(([query]) => query.includes("updateProjectV2ItemFieldValue"));
+    expect(updateCall).toBeDefined();
+  });
+
+  it("fetches fields across multiple pages when project has more than 100 fields (pagination)", async () => {
+    const projectUrl = "https://github.com/orgs/testowner/projects/60";
+    // Simulate a field that lives on the second page (e.g., field #101)
+    const output = {
+      type: "update_project",
+      project: projectUrl,
+      content_type: "issue",
+      content_number: 15,
+      fields: { "Customer Impact": "High" },
+    };
+
+    // First page of fields – does NOT contain "Customer Impact"
+    const firstPageFields = Array.from({ length: 100 }, (_, i) => ({
+      id: `field-${i}`,
+      name: `Field ${i}`,
+      dataType: "TEXT",
+    }));
+
+    queueResponses([
+      repoResponse(),
+      viewerResponse(),
+      orgProjectV2Response(projectUrl, 60, "project-pagination"),
+      issueResponse("issue-id-15"),
+      existingItemResponse("issue-id-15", "item-pagination"),
+      // First page of fields (hasNextPage: true)
+      fieldsResponse(firstPageFields, true, "cursor-page-1"),
+      // Second page contains the field we want to update
+      fieldsResponse(
+        [
+          {
+            id: "field-customer-impact",
+            name: "Customer Impact",
+            options: [{ id: "opt-high", name: "High", color: "RED" }],
+          },
+        ],
+        false,
+        null
+      ),
+      updateFieldValueResponse(),
+    ]);
+
+    await updateProject(output);
+
+    // Should have used all fields pages (two calls with fields query)
+    const fieldsCalls = mockGithub.graphql.mock.calls.filter(([query]) => query.includes("fields(first: 100"));
+    expect(fieldsCalls).toHaveLength(2);
+
+    // Should have updated the field found on page 2 (not tried to create it)
+    const createFieldCall = mockGithub.graphql.mock.calls.find(([query]) => query.includes("createProjectV2Field"));
+    expect(createFieldCall).toBeUndefined();
 
     const updateCall = mockGithub.graphql.mock.calls.find(([query]) => query.includes("updateProjectV2ItemFieldValue"));
     expect(updateCall).toBeDefined();
@@ -1719,5 +1858,535 @@ describe("updateProject", () => {
     expect(result.error).toContain("Unable to resolve project #146");
     expect(result.error).toContain("Both direct projectV2 query and fallback projectsV2 list query failed");
     expect(result.error).toContain("transient GitHub API error");
+  });
+});
+
+describe("update_project temporary project ID resolution", () => {
+  let mockSetup;
+  let messageHandler;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+
+    // Reset mock implementation
+    mockGithub.graphql.mockReset();
+
+    // Create a minimal mock setup for the handler
+    mockSetup = {
+      core: mockCore,
+      github: mockGithub,
+      context: mockContext,
+      updateProjectHandlerFactory,
+    };
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("resolves temporary project ID with 8 alphanumeric characters (generated format)", async () => {
+    const temporaryId = "aw_AbC12345"; // 8 chars, mixed case
+    const projectUrl = "https://github.com/orgs/testowner/projects/99";
+    const tempIdMap = new Map();
+    tempIdMap.set("aw_abc12345", { projectUrl }); // Stored in lowercase
+
+    queueResponses([repoResponse(), viewerResponse(), orgProjectV2Response(projectUrl, 99, "project-resolved"), issueResponse("issue-id-1"), existingItemResponse("issue-id-1", "item-resolved"), fieldsResponse([])]);
+
+    // Create handler with config
+    const config = { max: 100 };
+    messageHandler = await updateProjectHandlerFactory(config);
+
+    const message = {
+      type: "update_project",
+      project: temporaryId, // Using temporary ID
+      content_type: "issue",
+      content_number: 42,
+    };
+
+    const result = await messageHandler(message, {}, tempIdMap);
+
+    expect(result.success).toBe(true);
+    expect(mockCore.info).toHaveBeenCalledWith(`Resolved temporary project ID ${temporaryId} to ${projectUrl}`);
+  });
+
+  it("resolves temporary project ID with # prefix", async () => {
+    const temporaryId = "#aw_Test99"; // With hash prefix
+    const projectUrl = "https://github.com/orgs/testowner/projects/88";
+    const tempIdMap = new Map();
+    tempIdMap.set("aw_test99", { projectUrl }); // Stored without hash, lowercase
+
+    queueResponses([repoResponse(), viewerResponse(), orgProjectV2Response(projectUrl, 88, "project-hash"), issueResponse("issue-id-2"), existingItemResponse("issue-id-2", "item-hash"), fieldsResponse([])]);
+
+    const config = { max: 100 };
+    messageHandler = await updateProjectHandlerFactory(config);
+
+    const message = {
+      type: "update_project",
+      project: temporaryId,
+      content_type: "issue",
+      content_number: 43,
+    };
+
+    const result = await messageHandler(message, {}, tempIdMap);
+
+    expect(result.success).toBe(true);
+    expect(mockCore.info).toHaveBeenCalledWith(`Resolved temporary project ID ${temporaryId} to ${projectUrl}`);
+  });
+
+  it("resolves temporary project ID with 3 characters (minimum)", async () => {
+    const temporaryId = "aw_abc"; // 3 chars minimum
+    const projectUrl = "https://github.com/orgs/testowner/projects/77";
+    const tempIdMap = new Map();
+    tempIdMap.set("aw_abc", { projectUrl });
+
+    queueResponses([repoResponse(), viewerResponse(), orgProjectV2Response(projectUrl, 77, "project-min"), issueResponse("issue-id-3"), existingItemResponse("issue-id-3", "item-min"), fieldsResponse([])]);
+
+    const config = { max: 100 };
+    messageHandler = await updateProjectHandlerFactory(config);
+
+    const message = {
+      type: "update_project",
+      project: temporaryId,
+      content_type: "issue",
+      content_number: 44,
+    };
+
+    const result = await messageHandler(message, {}, tempIdMap);
+
+    expect(result.success).toBe(true);
+    expect(mockCore.info).toHaveBeenCalledWith(`Resolved temporary project ID ${temporaryId} to ${projectUrl}`);
+  });
+
+  it("throws error when temporary project ID is not found in map", async () => {
+    const temporaryId = "aw_NotFound";
+    const tempIdMap = new Map(); // Empty map
+
+    const config = { max: 100 };
+    messageHandler = await updateProjectHandlerFactory(config);
+
+    const message = {
+      type: "update_project",
+      project: temporaryId,
+      content_type: "issue",
+      content_number: 45,
+    };
+
+    const result = await messageHandler(message, {}, tempIdMap);
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/Temporary project ID 'aw_NotFound' not found.*Ensure create_project was called before update_project/);
+  });
+
+  it("handles full project URL normally (not treated as temporary ID)", async () => {
+    const projectUrl = "https://github.com/orgs/testowner/projects/66";
+    const tempIdMap = new Map();
+    // Map has an entry, but it shouldn't be used since we're passing full URL
+    tempIdMap.set("aw_other", { projectUrl: "https://github.com/orgs/other/projects/1" });
+
+    queueResponses([repoResponse(), viewerResponse(), orgProjectV2Response(projectUrl, 66, "project-full"), issueResponse("issue-id-4"), existingItemResponse("issue-id-4", "item-full"), fieldsResponse([])]);
+
+    const config = { max: 100 };
+    messageHandler = await updateProjectHandlerFactory(config);
+
+    const message = {
+      type: "update_project",
+      project: projectUrl, // Full URL, not temporary ID
+      content_type: "issue",
+      content_number: 46,
+    };
+
+    const result = await messageHandler(message, {}, tempIdMap);
+
+    expect(result.success).toBe(true);
+    // Should NOT log temporary ID resolution
+    expect(mockCore.info).not.toHaveBeenCalledWith(expect.stringContaining("Resolved temporary project ID"));
+  });
+});
+
+describe("update_project target_repo cross-repo content resolution", () => {
+  it("uses target_repo owner/repo when resolving issue content_number", async () => {
+    const projectUrl = "https://github.com/orgs/testowner/projects/60";
+    const output = {
+      type: "update_project",
+      project: projectUrl,
+      content_type: "issue",
+      content_number: 123,
+      target_repo: "otherorg/otherrepo",
+    };
+
+    // Queue responses - issue is resolved against otherorg/otherrepo
+    queueResponses([
+      repoResponse(), // repository info for testowner/testrepo (project owner lookup)
+      viewerResponse(),
+      orgProjectV2Response(projectUrl, 60, "project123"),
+      issueResponse("issue-id-123"),
+      emptyItemsResponse(),
+      { addProjectV2ItemById: { item: { id: "item-cross" } } },
+    ]);
+
+    await updateProject(output);
+
+    // Verify the GraphQL query was made with the correct cross-repo owner/repo
+    const contentQueryCall = mockGithub.graphql.mock.calls.find(([query]) => query.includes("issue(number:"));
+    expect(contentQueryCall).toBeDefined();
+    expect(contentQueryCall[1]).toMatchObject({ owner: "otherorg", repo: "otherrepo", number: 123 });
+
+    expect(getOutput("item-id")).toBe("item-cross");
+    expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Using target_repo otherorg/otherrepo for content resolution"));
+  });
+
+  it("normalizes camelCase targetRepo to target_repo", async () => {
+    const projectUrl = "https://github.com/orgs/testowner/projects/60";
+    const output = {
+      type: "update_project",
+      project: projectUrl,
+      content_type: "issue",
+      content_number: 5,
+      targetRepo: "otherorg/otherrepo", // camelCase alias
+    };
+
+    queueResponses([repoResponse(), viewerResponse(), orgProjectV2Response(projectUrl, 60, "project123"), issueResponse("issue-id-5"), emptyItemsResponse(), { addProjectV2ItemById: { item: { id: "item-camel" } } }]);
+
+    await updateProject(output);
+
+    const contentQueryCall = mockGithub.graphql.mock.calls.find(([query]) => query.includes("issue(number:"));
+    expect(contentQueryCall).toBeDefined();
+    expect(contentQueryCall[1]).toMatchObject({ owner: "otherorg", repo: "otherrepo", number: 5 });
+  });
+
+  it("throws on invalid target_repo format", async () => {
+    const projectUrl = "https://github.com/orgs/testowner/projects/60";
+    const output = {
+      type: "update_project",
+      project: projectUrl,
+      content_type: "issue",
+      content_number: 1,
+      target_repo: "invalid-no-slash",
+    };
+
+    queueResponses([repoResponse(), viewerResponse(), orgProjectV2Response(projectUrl, 60, "project123")]);
+
+    await expect(updateProject(output)).rejects.toThrow(/Invalid target_repo format/);
+  });
+
+  it("falls back to context.repo when target_repo is not provided", async () => {
+    const projectUrl = "https://github.com/orgs/testowner/projects/60";
+    const output = {
+      type: "update_project",
+      project: projectUrl,
+      content_type: "issue",
+      content_number: 7,
+      // No target_repo - should use context.repo (testowner/testrepo)
+    };
+
+    queueResponses([repoResponse(), viewerResponse(), orgProjectV2Response(projectUrl, 60, "project123"), issueResponse("issue-id-7"), emptyItemsResponse(), { addProjectV2ItemById: { item: { id: "item-default" } } }]);
+
+    await updateProject(output);
+
+    const contentQueryCall = mockGithub.graphql.mock.calls.find(([query]) => query.includes("issue(number:"));
+    expect(contentQueryCall).toBeDefined();
+    // Should use context.repo values (testowner/testrepo)
+    expect(contentQueryCall[1]).toMatchObject({ owner: "testowner", repo: "testrepo", number: 7 });
+    expect(mockCore.info).not.toHaveBeenCalledWith(expect.stringContaining("Using target_repo"));
+  });
+});
+
+describe("update_project handler: target_repo allowed-repos validation", () => {
+  let messageHandler;
+
+  beforeEach(() => {
+    mockGithub.graphql.mockReset();
+    clearCoreMocks();
+  });
+
+  it("rejects target_repo not in allowed-repos", async () => {
+    const config = { max: 10, allowed_repos: ["org/allowed-repo"] };
+    messageHandler = await updateProjectHandlerFactory(config, mockGithub);
+
+    const message = {
+      type: "update_project",
+      project: "https://github.com/orgs/testowner/projects/60",
+      content_type: "issue",
+      content_number: 1,
+      target_repo: "org/forbidden-repo",
+    };
+
+    const result = await messageHandler(message, {}, new Map());
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/not allowed for cross-repo content resolution/);
+    expect(mockCore.error).toHaveBeenCalledWith(expect.stringContaining("org/forbidden-repo"));
+  });
+
+  it("allows target_repo that matches the default target-repo config", async () => {
+    const projectUrl = "https://github.com/orgs/testowner/projects/60";
+    const config = { max: 10, "target-repo": "org/target-repo", allowed_repos: [] };
+    messageHandler = await updateProjectHandlerFactory(config, mockGithub);
+
+    queueResponses([repoResponse(), viewerResponse(), orgProjectV2Response(projectUrl, 60, "project123"), issueResponse("issue-id-2"), emptyItemsResponse(), { addProjectV2ItemById: { item: { id: "item-allowed" } } }]);
+
+    const message = {
+      type: "update_project",
+      project: projectUrl,
+      content_type: "issue",
+      content_number: 2,
+      target_repo: "org/target-repo", // Same as configured target-repo
+    };
+
+    const result = await messageHandler(message, {}, new Map());
+
+    expect(result.success).toBe(true);
+  });
+
+  it("allows target_repo that matches an entry in allowed-repos", async () => {
+    const projectUrl = "https://github.com/orgs/testowner/projects/60";
+    const config = { max: 10, allowed_repos: ["org/allowed-repo", "org/another-repo"] };
+    messageHandler = await updateProjectHandlerFactory(config, mockGithub);
+
+    queueResponses([repoResponse(), viewerResponse(), orgProjectV2Response(projectUrl, 60, "project123"), issueResponse("issue-id-3"), emptyItemsResponse(), { addProjectV2ItemById: { item: { id: "item-in-list" } } }]);
+
+    const message = {
+      type: "update_project",
+      project: projectUrl,
+      content_type: "issue",
+      content_number: 3,
+      target_repo: "org/allowed-repo",
+    };
+
+    const result = await messageHandler(message, {}, new Map());
+
+    expect(result.success).toBe(true);
+  });
+
+  it("allows wildcard allowed-repo pattern", async () => {
+    const projectUrl = "https://github.com/orgs/testowner/projects/60";
+    const config = { max: 10, allowed_repos: ["org/*"] };
+    messageHandler = await updateProjectHandlerFactory(config, mockGithub);
+
+    queueResponses([repoResponse(), viewerResponse(), orgProjectV2Response(projectUrl, 60, "project123"), issueResponse("issue-id-4"), emptyItemsResponse(), { addProjectV2ItemById: { item: { id: "item-wildcard" } } }]);
+
+    const message = {
+      type: "update_project",
+      project: projectUrl,
+      content_type: "issue",
+      content_number: 4,
+      target_repo: "org/any-repo-in-org",
+    };
+
+    const result = await messageHandler(message, {}, new Map());
+
+    expect(result.success).toBe(true);
+  });
+
+  it("does not validate target_repo when not provided", async () => {
+    const projectUrl = "https://github.com/orgs/testowner/projects/60";
+    const config = { max: 10, allowed_repos: ["org/specific-repo"] };
+    messageHandler = await updateProjectHandlerFactory(config, mockGithub);
+
+    queueResponses([repoResponse(), viewerResponse(), orgProjectV2Response(projectUrl, 60, "project123"), issueResponse("issue-id-5"), emptyItemsResponse(), { addProjectV2ItemById: { item: { id: "item-no-target" } } }]);
+
+    const message = {
+      type: "update_project",
+      project: projectUrl,
+      content_type: "issue",
+      content_number: 5,
+      // No target_repo - should pass validation
+    };
+
+    const result = await messageHandler(message, {}, new Map());
+
+    expect(result.success).toBe(true);
+  });
+});
+
+describe("normalizeUpdateProjectOutput", () => {
+  it("returns non-object values unchanged", () => {
+    expect(normalizeUpdateProjectOutput(null)).toBeNull();
+    expect(normalizeUpdateProjectOutput(undefined)).toBeUndefined();
+    expect(normalizeUpdateProjectOutput("string")).toBe("string");
+    expect(normalizeUpdateProjectOutput(42)).toBe(42);
+  });
+
+  it("normalizes camelCase contentType to content_type", () => {
+    const result = normalizeUpdateProjectOutput({ contentType: "issue" });
+    expect(result.content_type).toBe("issue");
+  });
+
+  it("normalizes camelCase contentNumber to content_number", () => {
+    const result = normalizeUpdateProjectOutput({ contentNumber: 42 });
+    expect(result.content_number).toBe(42);
+  });
+
+  it("normalizes camelCase targetRepo to target_repo", () => {
+    const result = normalizeUpdateProjectOutput({ targetRepo: "org/repo" });
+    expect(result.target_repo).toBe("org/repo");
+  });
+
+  it("normalizes camelCase draftTitle to draft_title", () => {
+    const result = normalizeUpdateProjectOutput({ draftTitle: "My Draft" });
+    expect(result.draft_title).toBe("My Draft");
+  });
+
+  it("normalizes camelCase draftBody to draft_body", () => {
+    const result = normalizeUpdateProjectOutput({ draftBody: "Body text" });
+    expect(result.draft_body).toBe("Body text");
+  });
+
+  it("normalizes camelCase draftIssueId to draft_issue_id", () => {
+    const result = normalizeUpdateProjectOutput({ draftIssueId: "aw_abc123" });
+    expect(result.draft_issue_id).toBe("aw_abc123");
+  });
+
+  it("normalizes camelCase temporaryId to temporary_id", () => {
+    const result = normalizeUpdateProjectOutput({ temporaryId: "aw_xyz" });
+    expect(result.temporary_id).toBe("aw_xyz");
+  });
+
+  it("normalizes camelCase fieldDefinitions to field_definitions", () => {
+    const defs = [{ name: "Status", data_type: "TEXT" }];
+    const result = normalizeUpdateProjectOutput({ fieldDefinitions: defs });
+    expect(result.field_definitions).toBe(defs);
+  });
+
+  it("does not overwrite existing snake_case keys with camelCase aliases", () => {
+    const result = normalizeUpdateProjectOutput({ content_type: "issue", contentType: "pull_request" });
+    expect(result.content_type).toBe("issue");
+  });
+
+  it("handles a full camelCase payload", () => {
+    const result = normalizeUpdateProjectOutput({
+      contentType: "draft_issue",
+      contentNumber: 7,
+      targetRepo: "org/repo",
+      draftTitle: "T",
+      draftBody: "B",
+      draftIssueId: "aw_id1",
+      temporaryId: "aw_tmp1",
+      fieldDefinitions: [],
+    });
+    expect(result.content_type).toBe("draft_issue");
+    expect(result.content_number).toBe(7);
+    expect(result.target_repo).toBe("org/repo");
+    expect(result.draft_title).toBe("T");
+    expect(result.draft_body).toBe("B");
+    expect(result.draft_issue_id).toBe("aw_id1");
+    expect(result.temporary_id).toBe("aw_tmp1");
+    expect(result.field_definitions).toEqual([]);
+  });
+});
+
+describe("summarizeProjectsV2", () => {
+  it("returns '(none)' for empty array", () => {
+    expect(summarizeProjectsV2([])).toBe("(none)");
+  });
+
+  it("returns '(none)' for null or non-array input", () => {
+    expect(summarizeProjectsV2(null)).toBe("(none)");
+    expect(summarizeProjectsV2(undefined)).toBe("(none)");
+  });
+
+  it("formats a single open project correctly", () => {
+    const projects = [{ number: 42, title: "My Project" }];
+    expect(summarizeProjectsV2(projects)).toBe("#42 My Project");
+  });
+
+  it("formats a closed project with '(closed)' marker", () => {
+    const projects = [{ number: 10, title: "Old Project", closed: true }];
+    expect(summarizeProjectsV2(projects)).toBe("#10 (closed) Old Project");
+  });
+
+  it("joins multiple projects with semicolons", () => {
+    const projects = [
+      { number: 1, title: "Alpha" },
+      { number: 2, title: "Beta" },
+    ];
+    expect(summarizeProjectsV2(projects)).toBe("#1 Alpha; #2 Beta");
+  });
+
+  it("filters out entries missing number or title", () => {
+    const projects = [{ number: 5, title: "Valid" }, { title: "No number" }, { number: 6 }, null];
+    expect(summarizeProjectsV2(projects)).toBe("#5 Valid");
+  });
+
+  it("respects the limit parameter", () => {
+    const projects = Array.from({ length: 5 }, (_, i) => ({ number: i + 1, title: `Project ${i + 1}` }));
+    const result = summarizeProjectsV2(projects, 3);
+    expect(result.split("; ").length).toBe(3);
+  });
+});
+
+describe("summarizeEmptyProjectsV2List", () => {
+  it("returns '(none)' for empty list with no diagnostics", () => {
+    expect(summarizeEmptyProjectsV2List({})).toBe("(none)");
+  });
+
+  it("includes totalCount context when items exist but none readable", () => {
+    const result = summarizeEmptyProjectsV2List({ totalCount: 3 });
+    expect(result).toContain("totalCount=3");
+    expect(result).toContain("0 readable project nodes");
+  });
+
+  it("includes diagnostic counts in output", () => {
+    const result = summarizeEmptyProjectsV2List({
+      totalCount: 0,
+      diagnostics: { rawNodesCount: 2, nullNodesCount: 2, rawEdgesCount: 1, nullEdgeNodesCount: 1 },
+    });
+    expect(result).toContain("nodes=2");
+    expect(result).toContain("null=2");
+    expect(result).toContain("edges=1");
+  });
+
+  it("includes SSO hint in message when totalCount > 0", () => {
+    const result = summarizeEmptyProjectsV2List({ totalCount: 5, diagnostics: { rawNodesCount: 0, nullNodesCount: 0, rawEdgesCount: 0, nullEdgeNodesCount: 0 } });
+    expect(result).toContain("totalCount=5");
+    expect(result).toContain("0 readable project nodes");
+  });
+});
+
+describe("inferFieldDataType", () => {
+  const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+
+  it("returns DATE for a date field name with valid date value", () => {
+    expect(inferFieldDataType("start_date", "2024-01-15", datePattern)).toBe("DATE");
+  });
+
+  it("returns DATE for field containing 'date' in name with valid date value", () => {
+    expect(inferFieldDataType("due_date", "2024-06-30", datePattern)).toBe("DATE");
+  });
+
+  it("returns SINGLE_SELECT for date field name with non-date value", () => {
+    expect(inferFieldDataType("start_date", "Q1", datePattern)).toBe("SINGLE_SELECT");
+  });
+
+  it("returns TEXT for 'classification' field regardless of value", () => {
+    expect(inferFieldDataType("classification", "some-value", datePattern)).toBe("TEXT");
+  });
+
+  it("returns TEXT for 'Classification' (case-insensitive match)", () => {
+    expect(inferFieldDataType("Classification", "A", datePattern)).toBe("TEXT");
+  });
+
+  it("returns TEXT for pipe-delimited value", () => {
+    expect(inferFieldDataType("status", "A|B|C", datePattern)).toBe("TEXT");
+  });
+
+  it("returns SINGLE_SELECT for non-date non-text field", () => {
+    expect(inferFieldDataType("priority", "High", datePattern)).toBe("SINGLE_SELECT");
+  });
+
+  it("returns SINGLE_SELECT for numeric field value", () => {
+    expect(inferFieldDataType("score", 42, datePattern)).toBe("SINGLE_SELECT");
+  });
+
+  it("returns SINGLE_SELECT for boolean field value", () => {
+    expect(inferFieldDataType("active", true, datePattern)).toBe("SINGLE_SELECT");
+  });
+
+  it("returns DATE for 'updated_date' with valid date value", () => {
+    expect(inferFieldDataType("updated_date", "2025-12-31", datePattern)).toBe("DATE");
+  });
+
+  it("returns SINGLE_SELECT for date field name with invalid date format", () => {
+    expect(inferFieldDataType("end_date", "2024/06/30", datePattern)).toBe("SINGLE_SELECT");
   });
 });

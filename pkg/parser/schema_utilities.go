@@ -1,8 +1,13 @@
 package parser
 
 import (
+	"slices"
+
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/logger"
 )
+
+var schemaUtilitiesLog = logger.New("parser:schema_utilities")
 
 // filterIgnoredFields removes ignored fields from frontmatter without warnings
 // NOTE: This function is kept for backward compatibility but currently does nothing
@@ -18,44 +23,31 @@ func filterIgnoredFields(frontmatter map[string]any) map[string]any {
 		return frontmatter
 	}
 
+	// Check whether any ignored field is actually present before allocating a copy.
+	// In the common case none of them are present, so we can return as-is.
+	hasIgnored := false
+	for _, field := range constants.IgnoredFrontmatterFields {
+		if _, exists := frontmatter[field]; exists {
+			hasIgnored = true
+			break
+		}
+	}
+	if !hasIgnored {
+		return frontmatter
+	}
+
+	schemaUtilitiesLog.Printf("Filtering ignored frontmatter fields: checking %d ignored field(s) against %d frontmatter keys", len(constants.IgnoredFrontmatterFields), len(frontmatter))
+
 	// Create a copy of the frontmatter map without ignored fields
 	filtered := make(map[string]any)
 	for key, value := range frontmatter {
 		// Skip ignored fields
-		ignored := false
-		for _, ignoredField := range constants.IgnoredFrontmatterFields {
-			if key == ignoredField {
-				ignored = true
-				break
-			}
-		}
-		if !ignored {
+		if slices.Contains(constants.IgnoredFrontmatterFields, key) {
+			schemaUtilitiesLog.Printf("Removing ignored frontmatter field: %s", key)
+		} else {
 			filtered[key] = value
 		}
 	}
 
 	return filtered
-}
-
-// min returns the smaller of two integers
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-// removeDuplicates removes duplicate strings from a slice
-func removeDuplicates(strings []string) []string {
-	seen := make(map[string]bool)
-	var result []string
-
-	for _, str := range strings {
-		if !seen[str] {
-			seen[str] = true
-			result = append(result, str)
-		}
-	}
-
-	return result
 }

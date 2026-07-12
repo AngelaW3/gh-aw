@@ -1,23 +1,54 @@
 ---
+private: true
+emoji: "⚡"
 description: Daily CLI Performance - Runs benchmarks, tracks performance trends, and reports regressions
 on:
   schedule: daily
   workflow_dispatch:
+  permissions:
+    contents: read
+  steps:
+    - name: Detect recent compilation-related changes
+      id: changes
+      uses: actions/github-script@v9.0.0
+      with:
+        script: |
+          const { owner, repo } = context.repo;
+          const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+          // Check commits touching Go source, go.mod/go.sum, or Makefile in last 24h
+          const checkPaths = ['go.mod', 'go.sum', 'Makefile', 'pkg', 'cmd'];
+          let hasChanges = false;
+          for (const path of checkPaths) {
+            const resp = await github.rest.repos.listCommits({ owner, repo, since, path, per_page: 1 });
+            if (resp.data.length > 0) {
+              core.info(`Found recent compilation-related change via path: ${path}`);
+              hasChanges = true;
+              break;
+            }
+          }
+          core.info(`has_changes=${hasChanges}`);
+          core.setOutput('has_changes', hasChanges ? 'true' : 'false');
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   issues: read
   pull-requests: read
+  copilot-requests: write
 tracker-id: daily-cli-performance
-engine: copilot
+engine:
+  id: copilot
+  copilot-sdk: true
 tools:
+  cli-proxy: true
   repo-memory:
     branch-name: memory/cli-performance
     description: "Historical CLI compilation performance benchmark results"
-    file-glob: ["memory/cli-performance/*.json", "memory/cli-performance/*.jsonl", "memory/cli-performance/*.txt"]
-    max-file-size: 512000  # 500KB
+    file-glob: ["*.json", "*.jsonl", "*.txt"]
+    max-file-size: 131072  # 128KB — bounded to limit context size
   bash: true
   edit:
   github:
+    mode: gh-proxy
     toolsets: [default, issues]
 safe-outputs:
   create-issue:
@@ -31,9 +62,19 @@ safe-outputs:
 timeout-minutes: 20
 strict: true
 imports:
-  - shared/mood.md
-  - shared/reporting.md
+  - uses: shared/daily-audit-base.md
+    with:
+      title-prefix: "[daily-cli-performance] "
+      expires: 3d
   - shared/go-make.md
+  - shared/otlp.md
+if: needs.pre_activation.outputs.has_changes == 'true' || github.event_name == 'workflow_dispatch'
+jobs:
+  pre-activation:
+    outputs:
+      has_changes: ${{ steps.changes.outputs.has_changes }}
+features:
+  gh-aw-detection: true
 ---
 
 {{#runtime-import? .github/shared-instructions.md}}
@@ -53,42 +94,44 @@ Run daily performance benchmarks for workflow compilation, store results in cach
 ## Available Safe-Input Tools
 
 This workflow imports `shared/go-make.md` which provides:
-- **safeinputs-go** - Execute Go commands (e.g., args: "test ./...", "build ./cmd/gh-aw")
-- **safeinputs-make** - Execute Make targets (e.g., args: "build", "test-unit", "bench")
+- **mcpscripts-go** - Execute Go commands (e.g., args: "test ./...", "build ./cmd/gh-aw")
+- **mcpscripts-make** - Execute Make targets (e.g., args: "build", "test-unit", "bench")
 
-**IMPORTANT**: Always use these safe-input tools for Go and Make commands instead of running them directly via bash.
+**IMPORTANT**: Use **bash** for all benchmark and validation commands in this workflow. MCP connections time out after ~5 minutes of inactivity; the analysis phases in this workflow may exceed that threshold, causing end-of-phase MCP calls to fail with `MCP error -32003: context canceled`. Always prefer `make <target>` or `go <args>` in bash over `mcpscripts-*` tools in this workflow.
 
 ## Phase 1: Run Performance Benchmarks
 
 ### 1.1 Run Compilation Benchmarks
 
-Run the benchmark suite and capture results using the **safeinputs-make** tool:
+Run the benchmark suite and capture results using **bash** (not mcpscripts — the MCP connection may time out during the analysis phases that follow):
 
 **Step 1**: Create directory for results
 
 ```bash
-mkdir -p /tmp/gh-aw/benchmarks
+mkdir -p /tmp/gh-aw/agent/benchmarks
 ```
 
-**Step 2**: Run benchmarks using safeinputs-make
+**Step 2**: Run benchmarks using bash
 
-Use the **safeinputs-make** tool with args: "bench-performance" to run the critical performance benchmark suite.
+```bash
+make bench-performance
+```
 
-This will execute `make bench-performance` which runs targeted performance benchmarks and saves results to `bench_performance.txt`.
+This runs targeted performance benchmarks and saves results to `bench_performance.txt`.
 
 The targeted benchmarks include:
 - **Workflow compilation**: CompileSimpleWorkflow, CompileComplexWorkflow, CompileMCPWorkflow, CompileMemoryUsage
 - **Workflow phases**: ParseWorkflow, Validation, YAMLGeneration
-- **CLI helpers**: ExtractWorkflowNameFromFile, UpdateWorkflowTitle, FindIncludesInContent
+- **CLI helpers**: ExtractWorkflowNameFromFile, FindIncludesInContent
 
 **Step 3**: Copy results to our tracking directory
 
 ```bash
 # Copy benchmark results to our directory
-cp bench_performance.txt /tmp/gh-aw/benchmarks/bench_results.txt
+cp bench_performance.txt /tmp/gh-aw/agent/benchmarks/bench_results.txt
 
 # Extract just the summary
-grep "Benchmark" /tmp/gh-aw/benchmarks/bench_results.txt > /tmp/gh-aw/benchmarks/bench_summary.txt || true
+grep "Benchmark" /tmp/gh-aw/agent/benchmarks/bench_results.txt > /tmp/gh-aw/agent/benchmarks/bench_summary.txt || true
 ```
 
 **Expected benchmarks**:
@@ -106,11 +149,11 @@ Parse the benchmark output and extract key metrics:
 
 ```bash
 # Extract benchmark results using awk
-cat > /tmp/gh-aw/benchmarks/parse_results.sh << 'EOF'
+cat > /tmp/gh-aw/agent/benchmarks/parse_results.sh << 'EOF'
 #!/bin/bash
 # Parse Go benchmark output and create JSON
-results_file="/tmp/gh-aw/benchmarks/bench_results.txt"
-output_file="/tmp/gh-aw/benchmarks/current_metrics.json"
+results_file="/tmp/gh-aw/agent/benchmarks/bench_results.txt"
+output_file="/tmp/gh-aw/agent/benchmarks/current_metrics.json"
 
 # Initialize JSON
 echo "{" > "$output_file"
@@ -158,8 +201,8 @@ echo "Parsed benchmark results to $output_file"
 cat "$output_file"
 EOF
 
-chmod +x /tmp/gh-aw/benchmarks/parse_results.sh
-/tmp/gh-aw/benchmarks/parse_results.sh
+chmod +x /tmp/gh-aw/agent/benchmarks/parse_results.sh
+/tmp/gh-aw/agent/benchmarks/parse_results.sh
 ```
 
 ## Phase 2: Load Historical Data
@@ -178,13 +221,26 @@ if [ ! -f /tmp/gh-aw/repo-memory/default/benchmark_history.jsonl ]; then
   touch /tmp/gh-aw/repo-memory/default/benchmark_history.jsonl
 fi
 
+# Prune history to the last 14 entries (bounded context window)
+HISTORY_FILE="/tmp/gh-aw/repo-memory/default/benchmark_history.jsonl"
+MAX_HISTORY_ENTRIES=14
+ENTRY_COUNT=$(wc -l < "$HISTORY_FILE" | tr -d ' ')
+echo "Current history entries: $ENTRY_COUNT"
+if [ "$ENTRY_COUNT" -gt "$MAX_HISTORY_ENTRIES" ]; then
+  echo "Pruning history to last $MAX_HISTORY_ENTRIES entries (was $ENTRY_COUNT)"
+  tail -"$MAX_HISTORY_ENTRIES" "$HISTORY_FILE" > "${HISTORY_FILE}.tmp" \
+    || { echo "Error: failed to prune history file"; rm -f "${HISTORY_FILE}.tmp"; exit 1; }
+  mv "${HISTORY_FILE}.tmp" "$HISTORY_FILE" \
+    || { echo "Error: failed to replace history file after pruning"; exit 1; }
+fi
+
 # Append current results to history
 {
-  cat /tmp/gh-aw/benchmarks/current_metrics.json
+  cat /tmp/gh-aw/agent/benchmarks/current_metrics.json
   echo ""
-} >> /tmp/gh-aw/repo-memory/default/benchmark_history.jsonl
+} >> "$HISTORY_FILE"
 
-echo "Historical data updated"
+echo "Historical data updated ($(wc -l < "$HISTORY_FILE" | tr -d ' ') entries)"
 ```
 
 ## Phase 3: Analyze Performance Trends
@@ -194,7 +250,7 @@ echo "Historical data updated"
 Analyze trends and detect regressions:
 
 ```bash
-cat > /tmp/gh-aw/benchmarks/analyze_trends.py << 'EOF'
+cat > /tmp/gh-aw/agent/benchmarks/analyze_trends.py << 'EOF'
 #!/usr/bin/env python3
 """
 Analyze benchmark trends and detect performance regressions
@@ -206,15 +262,18 @@ from pathlib import Path
 
 # Configuration
 HISTORY_FILE = '/tmp/gh-aw/repo-memory/default/benchmark_history.jsonl'
-CURRENT_FILE = '/tmp/gh-aw/benchmarks/current_metrics.json'
-OUTPUT_FILE = '/tmp/gh-aw/benchmarks/analysis.json'
+CURRENT_FILE = '/tmp/gh-aw/agent/benchmarks/current_metrics.json'
+OUTPUT_FILE = '/tmp/gh-aw/agent/benchmarks/analysis.json'
+
+# Bounded context window — must match MAX_HISTORY_ENTRIES in the bash pruning step
+MAX_HISTORY_ENTRIES = 14
 
 # Regression thresholds
 REGRESSION_THRESHOLD = 1.10  # 10% slower is a regression
 WARNING_THRESHOLD = 1.05     # 5% slower is a warning
 
 def load_history():
-    """Load historical benchmark data"""
+    """Load historical benchmark data — capped at last MAX_HISTORY_ENTRIES entries to bound context size"""
     history = []
     if os.path.exists(HISTORY_FILE):
         with open(HISTORY_FILE, 'r') as f:
@@ -225,7 +284,8 @@ def load_history():
                         history.append(json.loads(line))
                     except json.JSONDecodeError:
                         continue
-    return history
+    # Keep only the most recent entries (bounded context window)
+    return history[-MAX_HISTORY_ENTRIES:] if len(history) > MAX_HISTORY_ENTRIES else history
 
 def load_current():
     """Load current benchmark results"""
@@ -316,15 +376,15 @@ def main():
     with open(OUTPUT_FILE, 'w') as f:
         json.dump(analysis, f, indent=2)
     
-    print("Analysis complete!")
-    print(json.dumps(analysis, indent=2))
+    summary = analysis['summary']
+    print(f"Analysis complete! total={summary['total']} regressions={summary['regressions']} warnings={summary['warnings']} improvements={summary['improvements']}")
 
 if __name__ == '__main__':
     main()
 EOF
 
-chmod +x /tmp/gh-aw/benchmarks/analyze_trends.py
-python3 /tmp/gh-aw/benchmarks/analyze_trends.py
+chmod +x /tmp/gh-aw/agent/benchmarks/analyze_trends.py
+python3 /tmp/gh-aw/agent/benchmarks/analyze_trends.py
 ```
 
 ## Phase 4: Open Issues for Regressions
@@ -336,7 +396,7 @@ Review the analysis and determine if issues should be opened:
 ```bash
 # Display analysis summary
 echo "=== Performance Analysis Summary ==="
-cat /tmp/gh-aw/benchmarks/analysis.json | python3 -m json.tool
+cat /tmp/gh-aw/agent/benchmarks/analysis.json | python3 -m json.tool
 ```
 
 ### 4.2 Open Issues for Regressions
@@ -361,7 +421,7 @@ If regressions are detected, open issues with detailed information.
 **Change**: [change_percent]% slower
 
 <details>
-<summary><b>📈 Detailed Performance Metrics</b></summary>
+<summary>📈 Detailed Performance Metrics</summary>
 
 #### Performance Comparison
 
@@ -385,7 +445,7 @@ If regressions are detected, open issues with detailed information.
 4. Compare with previous benchmark results: `benchstat`
 
 <details>
-<summary><b>📋 Additional Context</b></summary>
+<summary>📋 Additional Context</summary>
 
 - **Run ID**: ${{ github.run_id }}
 - **Date**: [date]
@@ -402,7 +462,7 @@ If regressions are detected, open issues with detailed information.
 Parse the analysis and create issues:
 
 ```bash
-cat > /tmp/gh-aw/benchmarks/create_issues.py << 'EOF'
+cat > /tmp/gh-aw/agent/benchmarks/create_issues.py << 'EOF'
 #!/usr/bin/env python3
 """
 Create GitHub issues for performance regressions
@@ -410,7 +470,7 @@ Create GitHub issues for performance regressions
 import json
 import os
 
-ANALYSIS_FILE = '/tmp/gh-aw/benchmarks/analysis.json'
+ANALYSIS_FILE = '/tmp/gh-aw/agent/benchmarks/analysis.json'
 
 def main():
     with open(ANALYSIS_FILE, 'r') as f:
@@ -436,65 +496,35 @@ def main():
         print(f"  - {reg['name']}: {reg['change_percent']:+.1f}%")
     
     # Save regressions for processing
-    with open('/tmp/gh-aw/benchmarks/regressions.json', 'w') as f:
+    with open('/tmp/gh-aw/agent/benchmarks/regressions.json', 'w') as f:
         json.dump(regressions, f, indent=2)
 
 if __name__ == '__main__':
     main()
 EOF
 
-chmod +x /tmp/gh-aw/benchmarks/create_issues.py
-python3 /tmp/gh-aw/benchmarks/create_issues.py
+chmod +x /tmp/gh-aw/agent/benchmarks/create_issues.py
+python3 /tmp/gh-aw/agent/benchmarks/create_issues.py
 ```
 
 Now, for each regression found, use the `create issue` tool to open an issue with the details.
 
 ## Phase 5: Generate Performance Report
 
-### 5.1 Report Formatting Guidelines
-
-When generating your performance report, follow these markdown formatting guidelines:
-
-#### Header Levels
-Use h3 (###) or lower for all headers in your report to maintain proper document hierarchy. The issue or discussion title serves as h1, so all content headers should start at h3.
-
-#### Progressive Disclosure
-Wrap long sections in `<details><summary><b>Section Name</b></summary>` tags to improve readability and reduce scrolling. This creates a more navigable report that doesn't overwhelm readers with information.
-
-**Example structure:**
-```markdown
-<details>
-<summary><b>Full Performance Details</b></summary>
-
-[Long detailed content here...]
-
-</details>
-```
-
-#### Suggested Report Structure
-Structure your performance report with these sections:
-- **Brief summary** (always visible): Key findings, overall status, critical issues
-- **Key performance metrics** (always visible): Most important numbers and comparisons
-- **Detailed benchmark results** (in `<details>` tags): Complete benchmark data, raw numbers
-- **Historical comparisons** (in `<details>` tags): Trend analysis, historical context
-- **Recommendations** (always visible): Specific actionable items
-
-This structure follows design principles of building trust through clarity, exceeding expectations with helpful context, creating delight through progressive disclosure, and maintaining consistency with other reporting workflows.
-
 ### 5.2 Create Summary Report
 
 Generate a comprehensive summary of today's benchmark run:
 
 ```bash
-cat > /tmp/gh-aw/benchmarks/generate_report.py << 'EOF'
+cat > /tmp/gh-aw/agent/benchmarks/generate_report.py << 'EOF'
 #!/usr/bin/env python3
 """
 Generate performance summary report with proper markdown formatting
 """
 import json
 
-ANALYSIS_FILE = '/tmp/gh-aw/benchmarks/analysis.json'
-CURRENT_FILE = '/tmp/gh-aw/benchmarks/current_metrics.json'
+ANALYSIS_FILE = '/tmp/gh-aw/agent/benchmarks/analysis.json'
+CURRENT_FILE = '/tmp/gh-aw/agent/benchmarks/current_metrics.json'
 
 def format_ns(ns):
     """Format nanoseconds in human-readable form"""
@@ -516,24 +546,8 @@ def main():
     
     summary = analysis['summary']
     
-    # Print terminal output (for logs)
-    print("\n" + "="*70)
-    print("  DAILY CLI PERFORMANCE BENCHMARK REPORT")
-    print("="*70)
-    print(f"\nDate: {analysis['date']}")
-    print(f"Timestamp: {analysis['timestamp']}")
-    
-    print("\n" + "-"*70)
-    print("SUMMARY")
-    print("-"*70)
-    print(f"Total Benchmarks: {summary['total']}")
-    print(f"  ✅ Stable: {summary['stable']}")
-    print(f"  ⚡ Warnings: {summary['warnings']}")
-    print(f"  ⚠️  Regressions: {summary['regressions']}")
-    print(f"  ✨ Improvements: {summary['improvements']}")
-    
     # Generate markdown report following formatting guidelines
-    with open('/tmp/gh-aw/benchmarks/report.md', 'w') as f:
+    with open('/tmp/gh-aw/agent/benchmarks/report.md', 'w') as f:
         # Brief summary (always visible)
         f.write("### 📊 Performance Summary\n\n")
         f.write(f"**Date**: {analysis['date']}  \n")
@@ -558,7 +572,7 @@ def main():
         
         # Detailed benchmark results (in details tag)
         f.write("<details>\n")
-        f.write("<summary><b>📈 Detailed Benchmark Results</b></summary>\n\n")
+        f.write("<summary>📈 Detailed Benchmark Results</summary>\n\n")
         
         for name, result in sorted(analysis['benchmarks'].items()):
             metrics = current['benchmarks'][name]
@@ -585,7 +599,7 @@ def main():
         
         # Historical comparisons (in details tag)
         f.write("<details>\n")
-        f.write("<summary><b>📉 Historical Comparisons</b></summary>\n\n")
+        f.write("<summary>📉 Historical Comparisons</summary>\n\n")
         f.write("### Trend Analysis\n\n")
         
         # Group by status
@@ -630,29 +644,25 @@ def main():
             f.write("1. Continue monitoring performance daily\n")
             f.write("2. Performance is stable - good work!\n")
     
-    print("\n✅ Markdown report generated at /tmp/gh-aw/benchmarks/report.md")
+    print(f"✅ Markdown report generated (date={analysis['date']} regressions={summary['regressions']} warnings={summary['warnings']})")
 
 if __name__ == '__main__':
     main()
 EOF
 
-chmod +x /tmp/gh-aw/benchmarks/generate_report.py
-python3 /tmp/gh-aw/benchmarks/generate_report.py
-
-# Display the generated markdown report
-echo ""
-echo "=== Generated Markdown Report ==="
-cat /tmp/gh-aw/benchmarks/report.md
+chmod +x /tmp/gh-aw/agent/benchmarks/generate_report.py
+python3 /tmp/gh-aw/agent/benchmarks/generate_report.py
 ```
 
 ## Success Criteria
 
 A successful daily run will:
 
+✅ **Skip when unchanged** - Pre-activation step detects no compilation-related changes in the last 24h and skips activation entirely  
 ✅ **Run benchmarks** - Execute `make bench` and capture results  
 ✅ **Parse results** - Extract key metrics (ns/op, B/op, allocs/op) from benchmark output  
-✅ **Store in memory** - Append results to `benchmark_history.jsonl` in cache-memory  
-✅ **Analyze trends** - Compare current performance with 7-day historical average  
+✅ **Store in memory** - Append results to `benchmark_history.jsonl` in cache-memory (pruned to last 14 entries)  
+✅ **Analyze trends** - Compare current performance with recent historical average (bounded to last 14 entries)  
 ✅ **Detect regressions** - Identify benchmarks that are >10% slower  
 ✅ **Open issues** - Create GitHub issues for each regression detected (max 3)  
 ✅ **Generate report** - Display comprehensive performance summary
@@ -670,7 +680,7 @@ Performance data is stored in:
 - **Location**: `/tmp/gh-aw/repo-memory/default/`
 - **File**: `benchmark_history.jsonl`
 - **Format**: JSON Lines (one entry per day)
-- **Retention**: Managed by cache-memory tool
+- **Retention**: Last 14 entries (≈2 weeks) — older entries are pruned each run to bound context size (`MAX_HISTORY_ENTRIES` in the bash pruning step and `analyze_trends.py`)
 
 Each entry contains:
 ```json
@@ -689,3 +699,5 @@ Each entry contains:
 ```
 
 Begin your daily performance analysis now!
+
+{{#runtime-import shared/noop-reminder.md}}

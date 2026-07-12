@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
@@ -12,13 +13,12 @@ var firewallLog = logger.New("workflow:firewall")
 // FirewallConfig represents AWF (gh-aw-firewall) configuration for network egress control.
 // These settings are specific to the AWF sandbox and do not apply to Sandbox Runtime (SRT).
 type FirewallConfig struct {
-	Enabled       bool     `yaml:"enabled,omitempty"`        // Enable/disable AWF (default: true for copilot when network restrictions present)
-	Version       string   `yaml:"version,omitempty"`        // AWF version (empty = latest)
-	Args          []string `yaml:"args,omitempty"`           // Additional arguments to pass to AWF
-	LogLevel      string   `yaml:"log_level,omitempty"`      // AWF log level (default: "info")
-	CleanupScript string   `yaml:"cleanup_script,omitempty"` // Cleanup script path (default: "./scripts/ci/cleanup.sh")
-	SSLBump       bool     `yaml:"ssl_bump,omitempty"`       // AWF-only: Enable SSL Bump for HTTPS content inspection (allows URL path filtering)
-	AllowURLs     []string `yaml:"allow_urls,omitempty"`     // AWF-only: URL patterns to allow for HTTPS (requires SSLBump), e.g., "https://github.com/githubnext/*"
+	Enabled   bool     `yaml:"enabled,omitempty"`    // Enable/disable AWF (default: true for copilot when network restrictions present)
+	Version   string   `yaml:"version,omitempty"`    // AWF version (empty = latest)
+	Args      []string `yaml:"args,omitempty"`       // Additional arguments to pass to AWF
+	LogLevel  string   `yaml:"log_level,omitempty"`  // AWF log level (default: "info")
+	SSLBump   bool     `yaml:"ssl_bump,omitempty"`   // AWF-only: Enable SSL Bump for HTTPS content inspection (allows URL path filtering)
+	AllowURLs []string `yaml:"allow_urls,omitempty"` // AWF-only: URL patterns to allow for HTTPS (requires SSLBump), e.g., "https://github.com/githubnext/*"
 }
 
 // isFirewallDisabledBySandboxAgent checks if the firewall is disabled via sandbox.agent: false
@@ -30,7 +30,9 @@ func isFirewallDisabledBySandboxAgent(workflowData *WorkflowData) bool {
 }
 
 // isFirewallEnabled checks if AWF firewall is enabled for the workflow
-// Firewall is enabled if network.firewall is explicitly set to true or an object
+// Firewall is enabled if:
+// - network.firewall is explicitly set to true or an object
+// - sandbox is enabled (via sandbox.agent or legacy sandbox.type field)
 // Firewall is disabled if sandbox.agent is explicitly set to false
 func isFirewallEnabled(workflowData *WorkflowData) bool {
 	// Check if sandbox.agent: false (new way to disable firewall)
@@ -46,6 +48,13 @@ func isFirewallEnabled(workflowData *WorkflowData) bool {
 		return enabled
 	}
 
+	// Check if sandbox is enabled (via sandbox.agent or legacy sandbox.type field)
+	// When sandbox is enabled, the firewall is implicitly enabled
+	if workflowData != nil && isSandboxEnabled(workflowData.SandboxConfig, workflowData.NetworkPermissions) {
+		firewallLog.Print("Firewall implicitly enabled via sandbox configuration")
+		return true
+	}
+
 	firewallLog.Print("Firewall not configured, returning false")
 	return false
 }
@@ -56,14 +65,42 @@ func getFirewallConfig(workflowData *WorkflowData) *FirewallConfig {
 		return nil
 	}
 
-	// Check network.firewall configuration
+	agentConfig := getAgentConfig(workflowData)
+	agentVersion := ""
+	if agentConfig != nil {
+		agentVersion = agentConfig.Version
+	}
+
+	// Check resolved firewall configuration from network permissions
 	if workflowData.NetworkPermissions != nil && workflowData.NetworkPermissions.Firewall != nil {
 		config := workflowData.NetworkPermissions.Firewall
+		if agentVersion != "" {
+			if config.Version == agentVersion {
+				return config
+			}
+
+			overrideConfig := *config
+			overrideConfig.Version = agentVersion
+			if config.Version == "" {
+				firewallLog.Printf("Using sandbox.agent.version %s for firewall version", agentVersion)
+			} else {
+				firewallLog.Printf("Overriding firewall version %s with sandbox.agent.version %s", config.Version, agentVersion)
+			}
+			return &overrideConfig
+		}
 		if firewallLog.Enabled() {
 			firewallLog.Printf("Retrieved firewall config: enabled=%v, version=%s, logLevel=%s",
 				config.Enabled, config.Version, config.LogLevel)
 		}
 		return config
+	}
+
+	if agentVersion != "" {
+		firewallLog.Printf("Using sandbox.agent.version override: %s", agentVersion)
+		return &FirewallConfig{
+			Enabled: isFirewallEnabled(workflowData),
+			Version: agentVersion,
+		}
 	}
 
 	return nil
@@ -78,6 +115,14 @@ func getAgentConfig(workflowData *WorkflowData) *AgentSandboxConfig {
 	return workflowData.SandboxConfig.Agent
 }
 
+func isAWFNetworkIsolationEnabled(workflowData *WorkflowData) bool {
+	agentConfig := getAgentConfig(workflowData)
+	if agentConfig == nil || agentConfig.Disabled {
+		return false
+	}
+	return agentConfig.NetworkIsolation
+}
+
 // enableFirewallByDefaultForCopilot enables firewall by default for copilot and codex engines
 // when network restrictions are present but no explicit firewall configuration exists
 // and no SRT sandbox is configured (SRT and AWF are mutually exclusive)
@@ -89,7 +134,7 @@ func getAgentConfig(workflowData *WorkflowData) *AgentSandboxConfig {
 // - SRT sandbox is configured
 func enableFirewallByDefaultForCopilot(engineID string, networkPermissions *NetworkPermissions, sandboxConfig *SandboxConfig) {
 	// Only apply to copilot and codex engines
-	if engineID != "copilot" && engineID != "codex" {
+	if engineID != string(constants.CopilotEngine) && engineID != string(constants.CodexEngine) {
 		return
 	}
 
@@ -105,7 +150,23 @@ func enableFirewallByDefaultForCopilot(engineID string, networkPermissions *Netw
 // - sandbox.agent is explicitly set to false
 func enableFirewallByDefaultForClaude(engineID string, networkPermissions *NetworkPermissions, sandboxConfig *SandboxConfig) {
 	// Only apply to claude engine
-	if engineID != "claude" {
+	if engineID != string(constants.ClaudeEngine) {
+		return
+	}
+
+	enableFirewallByDefaultForEngine(engineID, networkPermissions, sandboxConfig)
+}
+
+// enableFirewallByDefaultForPi enables firewall by default for Pi engine
+// when network restrictions are present but no explicit firewall configuration exists
+// and sandbox.agent is not explicitly set to false
+//
+// The firewall is enabled by default for Pi UNLESS:
+// - allowed contains "*" (unrestricted network access)
+// - sandbox.agent is explicitly set to false
+func enableFirewallByDefaultForPi(engineID string, networkPermissions *NetworkPermissions, sandboxConfig *SandboxConfig) {
+	// Only apply to pi engine
+	if engineID != string(constants.PiEngine) {
 		return
 	}
 
@@ -134,22 +195,8 @@ func enableFirewallByDefaultForEngine(engineID string, networkPermissions *Netwo
 		return
 	}
 
-	// Check if SRT is enabled - skip AWF auto-enablement if SRT is configured (Copilot only)
-	if engineID == "copilot" && sandboxConfig != nil {
-		// Check legacy Type field
-		if sandboxConfig.Type == SandboxTypeRuntime {
-			firewallLog.Print("SRT sandbox is enabled (via Type), skipping AWF auto-enablement")
-			return
-		}
-		// Check new Agent field
-		if sandboxConfig.Agent != nil {
-			agentType := getAgentType(sandboxConfig.Agent)
-			if agentType == SandboxTypeRuntime || agentType == SandboxTypeSRT {
-				firewallLog.Print("SRT sandbox is enabled (via Agent), skipping AWF auto-enablement")
-				return
-			}
-		}
-	}
+	// SRT has been removed, all sandboxes should use AWF now
+	// This section is no longer needed
 
 	// Check if firewall is already configured
 	if networkPermissions.Firewall != nil {
@@ -159,11 +206,9 @@ func enableFirewallByDefaultForEngine(engineID string, networkPermissions *Netwo
 
 	// Check if allowed contains "*" (unrestricted network access)
 	// If it does, do NOT enable the firewall by default
-	for _, domain := range networkPermissions.Allowed {
-		if domain == "*" {
-			firewallLog.Print("Wildcard '*' in allowed domains, skipping AWF auto-enablement")
-			return
-		}
+	if slices.Contains(networkPermissions.Allowed, "*") {
+		firewallLog.Print("Wildcard '*' in allowed domains, skipping AWF auto-enablement")
+		return
 	}
 
 	// Enable firewall by default for the engine (copilot, claude, codex)

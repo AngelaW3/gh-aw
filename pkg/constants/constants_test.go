@@ -4,6 +4,7 @@ package constants
 
 import (
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -14,6 +15,23 @@ func TestGetWorkflowDir(t *testing.T) {
 
 	if result != expected {
 		t.Errorf("GetWorkflowDir() = %q, want %q", result, expected)
+	}
+}
+
+func TestGetWorkflowDirEnvOverride(t *testing.T) {
+	t.Setenv("GH_AW_WORKFLOWS_DIR", "/tmp/custom-workflows")
+	result := GetWorkflowDir()
+	if result != "/tmp/custom-workflows" {
+		t.Errorf("GetWorkflowDir() with GH_AW_WORKFLOWS_DIR set = %q, want %q", result, "/tmp/custom-workflows")
+	}
+}
+
+func TestGetWorkflowDirEnvEmpty(t *testing.T) {
+	t.Setenv("GH_AW_WORKFLOWS_DIR", "")
+	expected := filepath.Join(".github", "workflows")
+	result := GetWorkflowDir()
+	if result != expected {
+		t.Errorf("GetWorkflowDir() with empty GH_AW_WORKFLOWS_DIR = %q, want %q", result, expected)
 	}
 }
 
@@ -83,7 +101,7 @@ func TestAgenticEngines(t *testing.T) {
 		t.Error("AgenticEngines should not be empty")
 	}
 
-	expectedEngines := []string{"claude", "codex", "copilot"}
+	expectedEngines := []string{"claude", "codex", "copilot", "gemini", "antigravity", "opencode", "crush", "pi"}
 	if len(AgenticEngines) != len(expectedEngines) {
 		t.Errorf("AgenticEngines length = %d, want %d", len(AgenticEngines), len(expectedEngines))
 	}
@@ -104,8 +122,11 @@ func TestAgenticEngines(t *testing.T) {
 	if string(CopilotEngine) != "copilot" {
 		t.Errorf("CopilotEngine constant = %q, want %q", CopilotEngine, "copilot")
 	}
-	if string(CustomEngine) != "custom" {
-		t.Errorf("CustomEngine constant = %q, want %q", CustomEngine, "custom")
+	if string(GeminiEngine) != "gemini" {
+		t.Errorf("GeminiEngine constant = %q, want %q", GeminiEngine, "gemini")
+	}
+	if DefaultEngine != CopilotEngine {
+		t.Errorf("DefaultEngine = %q, want CopilotEngine (%q)", DefaultEngine, CopilotEngine)
 	}
 }
 
@@ -173,6 +194,7 @@ func TestDefaultBashTools(t *testing.T) {
 	// Test a few key bash tools are present
 	requiredTools := []string{
 		"echo",
+		"printf",
 		"ls",
 		"cat",
 		"grep",
@@ -230,10 +252,19 @@ func TestConstantValues(t *testing.T) {
 		{"AgentJobName", string(AgentJobName), "agent"},
 		{"ActivationJobName", string(ActivationJobName), "activation"},
 		{"PreActivationJobName", string(PreActivationJobName), "pre_activation"},
+		{"PreActivationHyphenJobName", string(PreActivationHyphenJobName), "pre-activation"},
 		{"DetectionJobName", string(DetectionJobName), "detection"},
+		{"SafeOutputsJobName", string(SafeOutputsJobName), "safe_outputs"},
+		{"SafeOutputsHyphenJobName", string(SafeOutputsHyphenJobName), "safe-outputs"},
+		{"UploadAssetsJobName", string(UploadAssetsJobName), "upload_assets"},
+		{"UploadCodeScanningJobName", string(UploadCodeScanningJobName), "upload_code_scanning_sarif"},
+		{"ConclusionJobName", string(ConclusionJobName), "conclusion"},
+		{"UnlockJobName", string(UnlockJobName), "unlock"},
 		{"SafeOutputArtifactName", SafeOutputArtifactName, "safe-output"},
 		{"AgentOutputArtifactName", AgentOutputArtifactName, "agent-output"},
-		{"SafeOutputsMCPServerID", SafeOutputsMCPServerID, "safeoutputs"},
+		{"SafeOutputItemsArtifactName", SafeOutputItemsArtifactName, "safe-outputs-items"},
+		{"TemporaryIdMapFilename", TemporaryIdMapFilename, "temporary-id-map.json"},
+		{"SafeOutputsMCPServerID", string(SafeOutputsMCPServerID), "safeoutputs"},
 		{"CheckMembershipStepID", string(CheckMembershipStepID), "check_membership"},
 		{"CheckStopTimeStepID", string(CheckStopTimeStepID), "check_stop_time"},
 		{"CheckSkipIfMatchStepID", string(CheckSkipIfMatchStepID), "check_skip_if_match"},
@@ -257,14 +288,36 @@ func TestConstantValues(t *testing.T) {
 	}
 }
 
+func TestKnownBuiltInJobNamesContainsAllKnownJobs(t *testing.T) {
+	knownJobs := []string{
+		string(AgentJobName),
+		string(ActivationJobName),
+		string(PreActivationJobName),
+		string(PreActivationHyphenJobName),
+		string(DetectionJobName),
+		string(SafeOutputsJobName),
+		string(SafeOutputsHyphenJobName),
+		string(UploadAssetsJobName),
+		string(UploadCodeScanningJobName),
+		string(ConclusionJobName),
+		string(UnlockJobName),
+	}
+
+	for _, jobName := range knownJobs {
+		if _, ok := KnownBuiltInJobNames[jobName]; !ok {
+			t.Errorf("KnownBuiltInJobNames missing %q", jobName)
+		}
+	}
+}
+
 func TestModelNameConstants(t *testing.T) {
-	// Test that DefaultCopilotDetectionModel has the correct type and value
+	// Test that ModelName type works correctly
 	tests := []struct {
 		name     string
 		value    ModelName
 		expected string
 	}{
-		{"DefaultCopilotDetectionModel", DefaultCopilotDetectionModel, "gpt-5.1-codex-mini"},
+		{"ModelName basic", ModelName("test-model"), "test-model"},
 	}
 
 	for _, tt := range tests {
@@ -298,19 +351,25 @@ func TestNumericConstants(t *testing.T) {
 func TestTimeoutConstants(t *testing.T) {
 	// Test new time.Duration-based constants
 	tests := []struct {
-		name     string
-		value    time.Duration
-		minValue time.Duration
+		name       string
+		value      time.Duration
+		minValue   time.Duration
+		checkExact bool
+		exactValue time.Duration
 	}{
-		{"DefaultAgenticWorkflowTimeout", DefaultAgenticWorkflowTimeout, 1 * time.Minute},
-		{"DefaultToolTimeout", DefaultToolTimeout, 1 * time.Second},
-		{"DefaultMCPStartupTimeout", DefaultMCPStartupTimeout, 1 * time.Second},
+		{"DefaultAgenticWorkflowTimeout", DefaultAgenticWorkflowTimeout, 1 * time.Minute, false, 0},
+		{"DefaultToolTimeout", DefaultToolTimeout, 1 * time.Second, false, 0},
+		{"DefaultMCPStartupTimeout", DefaultMCPStartupTimeout, 1 * time.Second, false, 0},
+		{"DefaultHTTPClientTimeout", DefaultHTTPClientTimeout, 1 * time.Second, true, time.Second * 30},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if tt.value < tt.minValue {
 				t.Errorf("%s = %v, should be >= %v", tt.name, tt.value, tt.minValue)
+			}
+			if tt.checkExact && tt.value != tt.exactValue {
+				t.Errorf("%s = %v, want %v", tt.name, tt.value, tt.exactValue)
 			}
 		})
 	}
@@ -323,10 +382,12 @@ func TestFeatureFlagConstants(t *testing.T) {
 		value    FeatureFlag
 		expected string
 	}{
-		{"SafeInputsFeatureFlag", SafeInputsFeatureFlag, "safe-inputs"},
+		{"MCPScriptsFeatureFlag", MCPScriptsFeatureFlag, "mcp-scripts"},
 		{"MCPGatewayFeatureFlag", MCPGatewayFeatureFlag, "mcp-gateway"},
-		{"SandboxRuntimeFeatureFlag", SandboxRuntimeFeatureFlag, "sandbox-runtime"},
-		{"DangerousPermissionsWriteFeatureFlag", DangerousPermissionsWriteFeatureFlag, "dangerous-permissions-write"},
+		{"DisableXPIAPromptFeatureFlag", DisableXPIAPromptFeatureFlag, "disable-xpia-prompt"},
+		{"DIFCProxyFeatureFlag", DIFCProxyFeatureFlag, "difc-proxy"},
+		{"AwfDiagnosticLogsFeatureFlag", AwfDiagnosticLogsFeatureFlag, "awf-diagnostic-logs"},
+		{"GroupConcurrencyQueueFeatureFlag", GroupConcurrencyQueueFeatureFlag, "group-concurrency-queue"},
 	}
 
 	for _, tt := range tests {
@@ -346,9 +407,9 @@ func TestFeatureFlagType(t *testing.T) {
 	}
 
 	// Test that constants can be assigned to FeatureFlag variables
-	safeInputsFlag := SafeInputsFeatureFlag
-	if safeInputsFlag != "safe-inputs" {
-		t.Errorf("SafeInputsFeatureFlag assignment failed: got %q, want %q", safeInputsFlag, "safe-inputs")
+	mcpScriptsFlag := MCPScriptsFeatureFlag
+	if mcpScriptsFlag != "mcp-scripts" {
+		t.Errorf("MCPScriptsFeatureFlag assignment failed: got %q, want %q", mcpScriptsFlag, "mcp-scripts")
 	}
 }
 
@@ -372,12 +433,6 @@ func TestSemanticTypeAliases(t *testing.T) {
 		var testModel ModelName = "test-model"
 		if string(testModel) != "test-model" {
 			t.Errorf("ModelName conversion failed: got %q, want %q", testModel, "test-model")
-		}
-
-		// Test DefaultCopilotDetectionModel has the correct type
-		detectionModel := DefaultCopilotDetectionModel
-		if string(detectionModel) != "gpt-5.1-codex-mini" {
-			t.Errorf("DefaultCopilotDetectionModel = %q, want %q", detectionModel, "gpt-5.1-codex-mini")
 		}
 	})
 
@@ -459,14 +514,6 @@ func TestSemanticTypeAliases(t *testing.T) {
 		if string(testWorkflow) != "ci-doctor" {
 			t.Errorf("WorkflowID conversion failed: got %q, want %q", testWorkflow, "ci-doctor")
 		}
-
-		// Test that WorkflowID can hold typical workflow identifiers
-		workflows := []WorkflowID{"ci-doctor", "deploy-prod", "test-workflow"}
-		for i, wf := range workflows {
-			if !wf.IsValid() {
-				t.Errorf("WorkflowID[%d] should be valid: %q", i, wf)
-			}
-		}
 	})
 
 	// Test EngineName type
@@ -490,11 +537,6 @@ func TestSemanticTypeAliases(t *testing.T) {
 		codex := CodexEngine
 		if string(codex) != "codex" {
 			t.Errorf("CodexEngine = %q, want %q", codex, "codex")
-		}
-
-		custom := CustomEngine
-		if string(custom) != "custom" {
-			t.Errorf("CustomEngine = %q, want %q", custom, "custom")
 		}
 	})
 }
@@ -524,38 +566,10 @@ func TestTypeSafetyBetweenSemanticTypes(t *testing.T) {
 	if string(step1) != "check_membership" {
 		t.Errorf("StepID string conversion failed: got %q, want %q", step1, "check_membership")
 	}
-
-	// Verify that different semantic types have different underlying types
-	// (this is a compile-time check, but we verify the values are correct)
-	jobStr := string(AgentJobName)
-	stepStr := string(CheckMembershipStepID)
-	_ = jobStr  // Used for demonstration
-	_ = stepStr // Used for demonstration
-	// Different semantic types prevent accidental mixing even if string values match
 }
 
 // TestHelperMethods tests the helper methods on semantic types
 func TestHelperMethods(t *testing.T) {
-	t.Run("LineLength", func(t *testing.T) {
-		length := LineLength(120)
-		if length.String() != "120" {
-			t.Errorf("LineLength.String() = %q, want %q", length.String(), "120")
-		}
-		if !length.IsValid() {
-			t.Error("LineLength.IsValid() = false, want true for positive value")
-		}
-
-		invalidLength := LineLength(0)
-		if invalidLength.IsValid() {
-			t.Error("LineLength.IsValid() = true, want false for zero value")
-		}
-
-		negativeLength := LineLength(-1)
-		if negativeLength.IsValid() {
-			t.Error("LineLength.IsValid() = true, want false for negative value")
-		}
-	})
-
 	t.Run("Version", func(t *testing.T) {
 		version := Version("1.0.0")
 		if version.String() != "1.0.0" {
@@ -568,51 +582,6 @@ func TestHelperMethods(t *testing.T) {
 		emptyVersion := Version("")
 		if emptyVersion.IsValid() {
 			t.Error("Version.IsValid() = true, want false for empty value")
-		}
-	})
-
-	t.Run("FeatureFlag", func(t *testing.T) {
-		flag := FeatureFlag("test-flag")
-		if flag.String() != "test-flag" {
-			t.Errorf("FeatureFlag.String() = %q, want %q", flag.String(), "test-flag")
-		}
-		if !flag.IsValid() {
-			t.Error("FeatureFlag.IsValid() = false, want true for non-empty value")
-		}
-
-		emptyFlag := FeatureFlag("")
-		if emptyFlag.IsValid() {
-			t.Error("FeatureFlag.IsValid() = true, want false for empty value")
-		}
-	})
-
-	t.Run("URL", func(t *testing.T) {
-		url := URL("https://example.com")
-		if url.String() != "https://example.com" {
-			t.Errorf("URL.String() = %q, want %q", url.String(), "https://example.com")
-		}
-		if !url.IsValid() {
-			t.Error("URL.IsValid() = false, want true for non-empty value")
-		}
-
-		emptyURL := URL("")
-		if emptyURL.IsValid() {
-			t.Error("URL.IsValid() = true, want false for empty value")
-		}
-	})
-
-	t.Run("ModelName", func(t *testing.T) {
-		model := ModelName("gpt-5-mini")
-		if model.String() != "gpt-5-mini" {
-			t.Errorf("ModelName.String() = %q, want %q", model.String(), "gpt-5-mini")
-		}
-		if !model.IsValid() {
-			t.Error("ModelName.IsValid() = false, want true for non-empty value")
-		}
-
-		emptyModel := ModelName("")
-		if emptyModel.IsValid() {
-			t.Error("ModelName.IsValid() = true, want false for empty value")
 		}
 	})
 
@@ -661,33 +630,80 @@ func TestHelperMethods(t *testing.T) {
 		}
 	})
 
-	t.Run("WorkflowID", func(t *testing.T) {
-		workflow := WorkflowID("ci-doctor")
-		if workflow.String() != "ci-doctor" {
-			t.Errorf("WorkflowID.String() = %q, want %q", workflow.String(), "ci-doctor")
-		}
-		if !workflow.IsValid() {
-			t.Error("WorkflowID.IsValid() = false, want true for non-empty value")
-		}
+}
 
-		emptyWorkflow := WorkflowID("")
-		if emptyWorkflow.IsValid() {
-			t.Error("WorkflowID.IsValid() = true, want false for empty value")
-		}
-	})
+func TestGetAllEngineSecretNames(t *testing.T) {
+	secrets := GetAllEngineSecretNames()
 
-	t.Run("EngineName", func(t *testing.T) {
-		engine := EngineName("copilot")
-		if engine.String() != "copilot" {
-			t.Errorf("EngineName.String() = %q, want %q", engine.String(), "copilot")
-		}
-		if !engine.IsValid() {
-			t.Error("EngineName.IsValid() = false, want true for non-empty value")
-		}
+	// Should not be empty
+	if len(secrets) == 0 {
+		t.Error("GetAllEngineSecretNames() should not return empty slice")
+	}
 
-		emptyEngine := EngineName("")
-		if emptyEngine.IsValid() {
-			t.Error("EngineName.IsValid() = true, want false for empty value")
+	// Build a set for easy lookup
+	secretSet := make(map[string]bool)
+	for _, s := range secrets {
+		secretSet[s] = true
+	}
+
+	// Verify primary engine secrets are included
+	expectedSecrets := []string{
+		"COPILOT_GITHUB_TOKEN",
+		"ANTHROPIC_API_KEY",
+		"OPENAI_API_KEY",
+	}
+
+	for _, expected := range expectedSecrets {
+		if !secretSet[expected] {
+			t.Errorf("GetAllEngineSecretNames() missing expected secret: %q", expected)
 		}
-	})
+	}
+
+	// Verify alternative secrets are included
+	alternativeSecrets := []string{
+		"CODEX_API_KEY",
+	}
+
+	for _, alt := range alternativeSecrets {
+		if !secretSet[alt] {
+			t.Errorf("GetAllEngineSecretNames() missing expected alternative secret: %q", alt)
+		}
+	}
+
+	// Verify system-level secret is included
+	if !secretSet["GH_AW_GITHUB_TOKEN"] {
+		t.Error("GetAllEngineSecretNames() missing GH_AW_GITHUB_TOKEN")
+	}
+
+	// Verify no duplicates
+	seen := make(map[string]bool)
+	for _, s := range secrets {
+		if seen[s] {
+			t.Errorf("GetAllEngineSecretNames() returned duplicate secret: %q", s)
+		}
+		seen[s] = true
+	}
+}
+
+func TestEngineOptions_MultiProviderAlternatives(t *testing.T) {
+	tests := []struct {
+		engine string
+		want   []string
+	}{
+		{"opencode", []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY"}},
+		{"crush", []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY"}},
+		{"pi", []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.engine, func(t *testing.T) {
+			opt := GetEngineOption(tt.engine)
+			if opt == nil {
+				t.Fatalf("GetEngineOption(%q) returned nil", tt.engine)
+			}
+			if !reflect.DeepEqual(tt.want, opt.AlternativeSecrets) {
+				t.Fatalf("AlternativeSecrets = %#v, want %#v", opt.AlternativeSecrets, tt.want)
+			}
+		})
+	}
 }

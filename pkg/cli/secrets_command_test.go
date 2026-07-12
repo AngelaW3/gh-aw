@@ -3,8 +3,10 @@
 package cli
 
 import (
+	"io"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -14,7 +16,7 @@ func TestNewSecretsCommand(t *testing.T) {
 
 	require.NotNil(t, cmd, "NewSecretsCommand should not return nil")
 	assert.Equal(t, "secrets", cmd.Use, "Command use should be 'secrets'")
-	assert.Equal(t, "Manage repository secrets and GitHub tokens", cmd.Short, "Command short description should match")
+	assert.Equal(t, "Manage GitHub Actions secrets for agentic workflows", cmd.Short, "Command short description should match")
 	assert.Contains(t, cmd.Long, "Manage GitHub Actions secrets", "Command long description should contain expected text")
 
 	// Verify subcommands are added
@@ -48,12 +50,12 @@ func TestSecretsCommandStructure(t *testing.T) {
 	tests := []struct {
 		name           string
 		expectedUse    string
-		commandCreator func() interface{}
+		commandCreator func() any
 	}{
 		{
 			name:        "secrets command exists",
 			expectedUse: "secrets",
-			commandCreator: func() interface{} {
+			commandCreator: func() any {
 				return NewSecretsCommand()
 			},
 		},
@@ -65,4 +67,35 @@ func TestSecretsCommandStructure(t *testing.T) {
 			require.NotNil(t, cmd, "Command should not be nil")
 		})
 	}
+}
+
+func TestSecretsBootstrapEngineFlagIncludesGemini(t *testing.T) {
+	cmd := NewSecretsCommand()
+
+	var bootstrapCmd *cobra.Command
+	for _, subcmd := range cmd.Commands() {
+		if subcmd.Name() == "bootstrap" {
+			bootstrapCmd = subcmd
+			break
+		}
+	}
+
+	require.NotNil(t, bootstrapCmd, "bootstrap subcommand should exist")
+
+	engineFlag := bootstrapCmd.Flags().Lookup("engine")
+	require.NotNil(t, engineFlag, "--engine flag should exist on bootstrap")
+	assert.Contains(t, engineFlag.Usage, "gemini", "--engine help should include gemini engine")
+}
+
+func TestSecretsCommandUnknownSubcommandReturnsError(t *testing.T) {
+	cmd := NewSecretsCommand()
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
+	cmd.SetArgs([]string{"unknown-cmd"})
+
+	err := cmd.Execute()
+	require.Error(t, err)
+	assert.Equal(t, `unknown command "unknown-cmd" for "secrets"`, err.Error())
 }

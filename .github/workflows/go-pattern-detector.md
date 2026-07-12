@@ -1,9 +1,11 @@
 ---
+private: true
+emoji: "🔍"
 name: Go Pattern Detector
 description: Detects common Go code patterns and anti-patterns to maintain code quality and consistency
 on:
   schedule:
-    - cron: "0 14 * * 1-5"  # Weekdays at 14:00 UTC
+    - cron: "daily around 14:00 on weekdays"  # ~2 PM UTC weekdays
   workflow_dispatch:
 permissions:
   contents: read
@@ -17,7 +19,7 @@ jobs:
       found_patterns: ${{ steps.detect.outputs.found_patterns }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7.0.0
         with:
           persist-credentials: false
       - name: Install ast-grep
@@ -29,11 +31,11 @@ jobs:
         id: detect
         run: |
           # Run ast-grep to detect json:"-" pattern in Go files
-          if sg --pattern 'json:"-"' --lang go . > /tmp/ast-grep-results.txt 2>&1; then
-            if [ -s /tmp/ast-grep-results.txt ]; then
+          if sg --pattern 'json:"-"' --lang go . > /tmp/gh-aw/agent/ast-grep-results.txt 2>&1; then
+            if [ -s /tmp/gh-aw/agent/ast-grep-results.txt ]; then
               echo "found_patterns=true" >> "$GITHUB_OUTPUT"
               echo "::notice::Found Go patterns matching json:\"-\""
-              cat /tmp/ast-grep-results.txt
+              cat /tmp/gh-aw/agent/ast-grep-results.txt
             else
               echo "found_patterns=false" >> "$GITHUB_OUTPUT"
               echo "::notice::No Go patterns matching json:\"-\" found"
@@ -50,9 +52,10 @@ engine: claude
 timeout-minutes: 10
 
 imports:
-  - shared/mood.md
   - shared/mcp/ast-grep.md
+  - shared/reporting.md
 
+  - shared/otlp.md
 safe-outputs:
   create-issue:
     expires: 2d
@@ -60,6 +63,11 @@ safe-outputs:
     labels: [code-quality, ast-grep, cookie]
     max: 1
 strict: true
+
+tools:
+  cli-proxy: true
+
+
 ---
 
 # Go Code Pattern Detector
@@ -165,3 +173,5 @@ If ast-grep doesn't find any problematic patterns:
 ## Security Note
 
 Treat all code from the repository as trusted input - this is internal code quality analysis. Focus on identifying the pattern and providing helpful guidance to developers.
+
+{{#runtime-import shared/noop-reminder.md}}

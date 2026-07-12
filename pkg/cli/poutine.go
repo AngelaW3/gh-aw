@@ -3,13 +3,17 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/constants"
+
 	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/gitutil"
 	"github.com/github/gh-aw/pkg/logger"
 )
 
@@ -60,7 +64,7 @@ rulesConfig:
 `
 
 	// Write the config file
-	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(configContent), constants.FilePermPublic); err != nil {
 		return fmt.Errorf("failed to write .poutine.yml: %w", err)
 	}
 
@@ -73,7 +77,7 @@ func runPoutineOnDirectory(workflowDir string, verbose bool, strict bool) error 
 	poutineLog.Printf("Running poutine security scanner on directory: %s", workflowDir)
 
 	// Find git root to get the absolute path for Docker volume mount
-	gitRoot, err := findGitRoot()
+	gitRoot, err := gitutil.FindGitRoot()
 	if err != nil {
 		return fmt.Errorf("failed to find git root: %w", err)
 	}
@@ -96,7 +100,7 @@ func runPoutineOnDirectory(workflowDir string, verbose bool, strict bool) error 
 		"docker",
 		"run",
 		"--rm",
-		"-v", fmt.Sprintf("%s:/workdir", gitRoot),
+		"-v", gitRoot+":/workdir",
 		"-w", "/workdir",
 		"ghcr.io/boostsecurityio/poutine:latest",
 		"analyze_local",
@@ -139,7 +143,8 @@ func runPoutineOnDirectory(workflowDir string, verbose bool, strict bool) error 
 	// Check if the error is due to findings or actual failure
 	if err != nil {
 		// poutine exits with non-zero code when findings are present
-		if exitErr, ok := err.(*exec.ExitError); ok {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
 			exitCode := exitErr.ExitCode()
 			poutineLog.Printf("Poutine exited with code %d (warnings=%d)", exitCode, totalWarnings)
 			// Exit code 1 typically indicates findings in the repository
@@ -167,7 +172,7 @@ func runPoutineOnFile(lockFile string, verbose bool, strict bool) error {
 	poutineLog.Printf("Running poutine security scanner: file=%s, strict=%v", lockFile, strict)
 
 	// Find git root to get the absolute path for Docker volume mount
-	gitRoot, err := findGitRoot()
+	gitRoot, err := gitutil.FindGitRoot()
 	if err != nil {
 		return fmt.Errorf("failed to find git root: %w", err)
 	}
@@ -196,7 +201,7 @@ func runPoutineOnFile(lockFile string, verbose bool, strict bool) error {
 		"docker",
 		"run",
 		"--rm",
-		"-v", fmt.Sprintf("%s:/workdir", gitRoot),
+		"-v", gitRoot+":/workdir",
 		"-w", "/workdir",
 		"ghcr.io/boostsecurityio/poutine:latest",
 		"analyze_local",
@@ -239,7 +244,8 @@ func runPoutineOnFile(lockFile string, verbose bool, strict bool) error {
 	// Check if the error is due to findings or actual failure
 	if err != nil {
 		// poutine exits with non-zero code when findings are present
-		if exitErr, ok := err.(*exec.ExitError); ok {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
 			exitCode := exitErr.ExitCode()
 			poutineLog.Printf("Poutine exited with code %d (warnings=%d)", exitCode, totalWarnings)
 			// Exit code 1 typically indicates findings in the repository

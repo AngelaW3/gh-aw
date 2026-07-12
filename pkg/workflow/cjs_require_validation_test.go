@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -14,7 +15,7 @@ import (
 // do not use require() statements with "actions/" paths or "@actions/*" npm packages.
 //
 // When these .cjs files are deployed to GitHub Actions runners, they are copied
-// to /opt/gh-aw/actions/ as a flat directory structure. Any require() statements
+// to ${RUNNER_TEMP}/gh-aw/actions/ as a flat directory structure. Any require() statements
 // that reference "actions/..." paths or "@actions/*" npm packages would fail because:
 // 1. There's no parent "actions/" directory in the runtime environment
 // 2. All files are in the same flat directory
@@ -85,10 +86,10 @@ func TestCJSFilesNoActionsRequires(t *testing.T) {
 	var failedFiles []string
 	var violations []string
 
-	// Exception: safe_output_unified_handler_manager.cjs is allowed to require @actions/github
-	// because the package is installed at runtime via setup.sh when safe-output-projects flag is enabled
+	// Exception: upload_artifact.cjs is allowed to require @actions/artifact
+	// because the package is installed at runtime via setup.sh when safe-output-artifact-client flag is enabled.
 	allowedNpmActionsRequires := map[string][]string{
-		"safe_output_unified_handler_manager.cjs": {"@actions/github"},
+		"upload_artifact.cjs": {"@actions/artifact"},
 	}
 
 	for _, filename := range cjsFiles {
@@ -165,7 +166,7 @@ func TestCJSFilesNoActionsRequires(t *testing.T) {
 			t.Errorf("  - %s", violation)
 		}
 		t.Error("\nWhen .cjs files are deployed to GitHub Actions runners, they are copied")
-		t.Error("to /opt/gh-aw/actions/ as a flat directory. Any require() statements that")
+		t.Error("to ${RUNNER_TEMP}/gh-aw/actions/ as a flat directory. Any require() statements that")
 		t.Error("reference 'actions/...' paths or '@actions/*' npm packages will fail at runtime")
 		t.Error("because:")
 		t.Error("  1. The parent 'actions/' directory structure doesn't exist")
@@ -186,10 +187,5 @@ func TestCJSFilesNoActionsRequires(t *testing.T) {
 
 // sliceContainsString checks if a string slice contains a specific string
 func sliceContainsString(slice []string, str string) bool {
-	for _, s := range slice {
-		if s == str {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(slice, str)
 }

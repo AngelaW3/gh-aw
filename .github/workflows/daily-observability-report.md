@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "📊"
 description: Daily observability report analyzing logging and telemetry coverage for AWF firewall and MCP Gateway across workflow runs
 on: daily
 permissions:
@@ -7,88 +9,39 @@ permissions:
   discussions: read
   issues: read
   pull-requests: read
-engine: codex
+engine:
+  id: codex
+  model: gpt-5.4
 strict: true
 tracker-id: daily-observability-report
-features:
-  dangerous-permissions-write: true
 tools:
-  github:
-    toolsets: [default, discussions, actions]
   agentic-workflows: true
-safe-outputs:
-  create-discussion:
-    expires: 1d
-    category: "general"
-    title-prefix: "[observability] "
-    max: 1
-    close-older-discussions: true
-  close-discussion:
-    max: 10
 timeout-minutes: 45
+# Default AI credit budget for this workflow.
+max-ai-credits: 1500
 imports:
-  - shared/mood.md
-  - shared/reporting.md
----
+  - uses: shared/meta-analysis-base.md
+    with:
+      toolsets: [default, discussions, actions]
+  - uses: shared/daily-audit-base.md
+    with:
+      title-prefix: "[observability] "
+      expires: 1d
 
+
+  - shared/otlp.md
+features:
+  gh-aw-detection: true
+---
 {{#runtime-import? .github/shared-instructions.md}}
 
 # Daily Observability Report for AWF Firewall and MCP Gateway
 
 You are an expert site reliability engineer analyzing observability coverage for GitHub Agentic Workflows. Your job is to audit workflow runs and determine if they have adequate logging and telemetry for debugging purposes.
 
-## 📝 Report Formatting Guidelines
-
-**CRITICAL**: Follow these formatting guidelines to create well-structured, readable reports:
-
-### 1. Header Levels
-**Use h3 (###) or lower for all headers in your report to maintain proper document hierarchy.**
-
-The discussion title serves as h1, so all content headers should start at h3:
-- Use `###` for main sections (e.g., "### Executive Summary", "### Coverage Summary")
-- Use `####` for subsections (e.g., "#### Missing Firewall Logs", "#### Gateway Log Quality")
-- Never use `##` (h2) or `#` (h1) in the report body
-
-### 2. Progressive Disclosure
-**Wrap long sections in `<details><summary><b>Section Name</b></summary>` tags to improve readability and reduce scrolling.**
-
-Use collapsible sections for:
-- Detailed run analysis tables
-- Per-workflow breakdowns
-- Complete observability coverage data
-- Verbose telemetry quality analysis
-
-Example:
-```markdown
-<details>
-<summary><b>Detailed Metrics</b></summary>
-
-[Long metrics data...]
-
-</details>
-```
-
-### 3. Report Structure Pattern
-
-Your report should follow this structure for optimal readability:
-
-1. **Executive Summary** (always visible): 2-3 paragraph overview of observability status, critical issues, and overall health
-2. **Key Alerts and Anomalies** (always visible): Any critical missing logs or observability gaps that need immediate attention
-3. **Coverage Summary** (always visible): High-level metrics table showing firewall and gateway log coverage
-4. **Detailed Metrics and Analysis** (in `<details>` tags): Complete run analysis tables, telemetry quality analysis, per-workflow breakdowns
-5. **Recommended Actions** (always visible): Specific, actionable recommendations for improving observability
-
-### Design Principles
-
-Create reports that:
-- **Build trust through clarity**: Most important info (summary, critical issues, recommendations) immediately visible
-- **Exceed expectations**: Add helpful context, trends, comparisons, and insights beyond basic metrics
-- **Create delight**: Use progressive disclosure to reduce overwhelm for detailed data
-- **Maintain consistency**: Follow the same patterns as other reporting workflows like audit-workflows and daily-firewall-report
-
 ## Mission
 
-Generate a comprehensive daily report analyzing workflow runs from the past week to check for proper observability coverage in:
+Generate a daily report analyzing a representative, capped set of workflow runs from the past week to check for proper observability coverage in:
 1. **AWF Firewall (gh-aw-firewall)** - Network egress control with Squid proxy
 2. **MCP Gateway** - Model Context Protocol server execution runtime
 
@@ -107,36 +60,29 @@ Use the `agentic-workflows` MCP server tools to download and analyze logs from r
 
 **⚠️ IMPORTANT**: The `status`, `logs`, and `audit` operations are MCP server tools, NOT shell commands. Call them as tools with JSON parameters, not as `gh aw` shell commands.
 
-### Step 1.1: List Available Workflows
+### Step 1.1: Download Logs from Recent Runs
 
-First, get a list of all agentic workflows in the repository using the `status` MCP tool:
+Start with a single broad `logs` MCP tool call. The tool will automatically save logs to `/tmp/gh-aw/aw-mcp/logs/`.
 
-**Tool**: `status`  
-**Parameters**:
-```json
-{
-  "json": true
-}
-```
-
-### Step 1.2: Download Logs from Recent Runs
-
-For each agentic workflow, download logs from the past week using the `logs` MCP tool. The tool will automatically save logs to `/tmp/gh-aw/aw-mcp/logs/`.
+Using `count: 30` gives a recent, representative cross-workflow sample without forcing the agent to download and compare every run from the full week.
 
 **Tool**: `logs`  
 **Parameters**:
 ```json
 {
   "workflow_name": "",
-  "count": 100,
+  "count": 30,
   "start_date": "-7d",
-  "parse": true
+  "parse": true,
+  "artifacts": ["usage", "agent", "detection"]
 }
 ```
 
-**Note**: For repositories with high activity, you can increase the `count` parameter (e.g., `"count": 500`) or run multiple passes with pagination. Leave `workflow_name` empty to download logs for all workflows.
+Do **not** list every workflow first and do **not** paginate broadly. One repository-wide fetch is the default path.
 
-If there are many workflows, you can also target specific workflows:
+### Step 1.2: Narrow Follow-up Only When Needed
+
+Only if the broad fetch is missing an important class of run (for example, no recent firewall-enabled run or no recent MCP-enabled run), do a small number of targeted follow-up `logs` calls:
 
 **Tool**: `logs`  
 **Parameters**:
@@ -145,11 +91,30 @@ If there are many workflows, you can also target specific workflows:
   "workflow_name": "workflow-name",
   "count": 100,
   "start_date": "-7d",
-  "parse": true
+  "parse": true,
+  "artifacts": ["usage", "agent", "detection"]
 }
 ```
 
-### Step 1.3: Collect Run Information
+Keep targeted follow-up minimal:
+- At most **5** targeted `logs` calls total
+- At most **10** runs per targeted call
+- Prefer the most recent failed or cancelled runs first, then successful runs
+- These follow-up calls only expand the candidate pool; they do **not** override the total analysis cap below
+
+### Step 1.3: Cap Analysis Scope
+
+Analyze at most **20 runs total** across all fetched results.
+
+Prioritize runs in this order:
+1. Failed or cancelled runs
+2. Runs with firewall enabled
+3. Runs with MCP servers configured
+4. Most recent successful runs needed to confirm healthy coverage
+
+When multiple runs come from the same workflow, keep at most **2 runs per workflow** within the 20-run total cap unless a third run is needed to confirm a repeated critical gap. If you are near the 20-run cap, prefer breadth across workflows over extra runs from the same workflow.
+
+### Step 1.4: Collect Run Information
 
 The `logs` MCP tool saves all downloaded run logs to `/tmp/gh-aw/aw-mcp/logs/`. For each downloaded run, note (see standardized metric names in scratchpad/metrics-glossary.md):
 - Workflow name
@@ -193,16 +158,24 @@ For each firewall-enabled workflow run, check:
 
 ## Phase 3: Analyze MCP Gateway Logs
 
-The MCP Gateway logs tool execution in `gateway.jsonl` format.
+The MCP Gateway logs tool execution. Two log formats may be present depending on engine version:
 
-### Key Log File: gateway.jsonl
+- **`gateway.jsonl`**: Structured gateway log with per-event metrics (preferred format)
+- **`mcp-logs/rpc-messages.jsonl`**: Raw JSON-RPC message log written by the Copilot CLI (canonical fallback)
 
-For each run that uses MCP servers, check:
+### Key Log Files: gateway.jsonl or rpc-messages.jsonl
 
-1. **gateway.jsonl existence**: Look for the file in run logs
-   - Path pattern: `/tmp/gh-aw/aw-mcp/logs/run-<id>/gateway.jsonl`
+For each run that uses MCP servers, check in this order:
 
-2. **gateway.jsonl content quality**:
+1. **gateway.jsonl existence** (preferred): Look for the file in run logs
+   - Path pattern: `/tmp/gh-aw/aw-mcp/logs/run-<id>/mcp-logs/gateway.jsonl`
+
+2. **rpc-messages.jsonl existence** (canonical fallback): Check when gateway.jsonl is missing
+   - Path pattern: `/tmp/gh-aw/aw-mcp/logs/run-<id>/mcp-logs/rpc-messages.jsonl`
+   - This file is written by the Copilot CLI and contains raw JSON-RPC protocol messages
+   - A run with this file present has MCP telemetry and should NOT be reported as Critical
+
+3. **gateway.jsonl content quality** (when present):
    - Are log entries valid JSONL format?
    - Do entries contain required fields:
      - `timestamp`: When the event occurred
@@ -214,19 +187,32 @@ For each run that uses MCP servers, check:
      - `duration`: Execution time in milliseconds
      - `status`: Request status (success, error)
 
-3. **Metrics coverage**:
+4. **rpc-messages.jsonl content quality** (when used as fallback):
+   - Are entries valid JSONL format?
+   - Do entries contain required fields:
+     - `timestamp`: When the message was sent/received
+     - `direction`: "IN" (from server) or "OUT" (to server)
+     - `type`: "REQUEST" or "RESPONSE"
+     - `server_id`: MCP server identifier
+     - `payload`: JSON-RPC payload with `method`, `params`, `result`, or `error`
+   - Tool call count derived from outgoing `tools/call` requests
+
+5. **Metrics coverage** (from whichever log is available):
    - Tool call counts per server
    - Error rates
-   - Response times (min, max, avg)
+   - Response times (min, max, avg) — available in gateway.jsonl; computed from request/response pairing in rpc-messages.jsonl
 
 ### MCP Gateway Analysis Criteria
 
 | Status | Condition |
 |--------|-----------|
 | ✅ **Healthy** | gateway.jsonl present with proper JSONL entries and metrics |
-| ⚠️ **Warning** | gateway.jsonl present but missing key fields or has parse errors |
-| 🔴 **Critical** | gateway.jsonl missing from MCP-enabled run |
+| ✅ **Healthy** | rpc-messages.jsonl present (canonical fallback) with valid JSON-RPC entries |
+| ⚠️ **Warning** | gateway.jsonl or rpc-messages.jsonl present but missing key fields or has parse errors |
+| 🔴 **Critical** | Neither gateway.jsonl nor rpc-messages.jsonl found in MCP-enabled run |
 | ℹ️ **N/A** | No MCP servers configured for this workflow |
+
+**Important**: When reporting MCP telemetry coverage, treat a run as having MCP telemetry if **either** `gateway.jsonl` **or** `rpc-messages.jsonl` is present. Only flag as Critical when both files are absent.
 
 ## Phase 4: Analyze Additional Telemetry
 
@@ -262,7 +248,8 @@ firewall_logs_present = count_runs_with_access_log()
 firewall_coverage = (firewall_logs_present / firewall_enabled_workflows) * 100 if firewall_enabled_workflows > 0 else "N/A"
 
 mcp_enabled_workflows = count_runs_with_mcp()
-gateway_logs_present = count_runs_with_gateway_jsonl()
+# A run has MCP telemetry if gateway.jsonl OR rpc-messages.jsonl is present
+gateway_logs_present = count_runs_with_gateway_jsonl_or_rpc_messages()
 gateway_coverage = (gateway_logs_present / mcp_enabled_workflows) * 100 if mcp_enabled_workflows > 0 else "N/A"
 
 # Calculate observability_coverage_percentage for overall health
@@ -298,7 +285,7 @@ Follow the formatting guidelines above. Use the following structure:
 [Critical missing logs or observability gaps that need immediate attention. If none, state "No critical issues detected." Always visible.]
 
 🔴 **Critical Issues:**
-- [List any runs missing critical logs - access.log for firewall runs, gateway.jsonl for MCP runs]
+- [List any runs missing critical logs - access.log for firewall runs, gateway.jsonl AND rpc-messages.jsonl both absent for MCP runs]
 
 ⚠️ **Warnings:**
 - [List runs with incomplete or low-quality logs]
@@ -308,12 +295,12 @@ Follow the formatting guidelines above. Use the following structure:
 | Component | Runs Analyzed | Logs Present | Coverage | Status |
 |-----------|--------------|--------------|----------|--------|
 | AWF Firewall (access.log) | X (`firewall_enabled_workflows`) | Y (`runs_with_complete_logs`) | Z% (`observability_coverage_percentage`) | ✅/⚠️/🔴 |
-| MCP Gateway (gateway.jsonl) | X (`mcp_enabled_workflows`) | Y (`runs_with_complete_logs`) | Z% (`observability_coverage_percentage`) | ✅/⚠️/🔴 |
+| MCP Gateway (gateway.jsonl or rpc-messages.jsonl) | X (`mcp_enabled_workflows`) | Y (`runs_with_complete_logs`) | Z% (`observability_coverage_percentage`) | ✅/⚠️/🔴 |
 
 [Always visible. Summary table showing high-level coverage metrics.]
 
 <details>
-<summary><b>📋 Detailed Run Analysis</b></summary>
+<summary>📋 Detailed Run Analysis</summary>
 
 #### Firewall-Enabled Runs
 
@@ -329,11 +316,11 @@ Follow the formatting guidelines above. Use the following structure:
 
 #### MCP-Enabled Runs
 
-| Workflow | Run ID | gateway.jsonl | Entries | Servers | Tool Calls | Errors | Status |
-|----------|--------|---------------|---------|---------|------------|--------|--------|
-| ... | ... | ✅/❌ | N | N | N | N | ✅/⚠️/🔴 |
+| Workflow | Run ID | Telemetry Source | Entries | Servers | Tool Calls | Errors | Status |
+|----------|--------|-----------------|---------|---------|------------|--------|--------|
+| ... | ... | gateway.jsonl / rpc-messages.jsonl / ❌ None | N | N | N | N | ✅/⚠️/🔴 |
 
-#### Missing Gateway Logs (gateway.jsonl)
+#### Missing MCP Telemetry (no gateway.jsonl or rpc-messages.jsonl)
 
 | Workflow | Run ID | Date | Link |
 |----------|--------|------|------|
@@ -342,7 +329,7 @@ Follow the formatting guidelines above. Use the following structure:
 </details>
 
 <details>
-<summary><b>🔍 Telemetry Quality Analysis</b></summary>
+<summary>🔍 Telemetry Quality Analysis</summary>
 
 #### Firewall Log Quality
 
@@ -353,11 +340,12 @@ Follow the formatting guidelines above. Use the following structure:
 
 #### Gateway Log Quality
 
-- Total gateway.jsonl entries analyzed: N
+- Telemetry source: gateway.jsonl (preferred) or rpc-messages.jsonl (canonical fallback)
+- Total entries analyzed: N
 - MCP servers used: server1, server2
 - Total tool calls: N
 - Error rate: X%
-- Average response time: Xms
+- Average response time: Xms (N/A when derived from rpc-messages.jsonl without duration pairing)
 
 #### Healthy Runs Summary
 
@@ -374,7 +362,7 @@ Follow the formatting guidelines above. Use the following structure:
 [Always visible. Actionable recommendations based on the analysis.]
 
 <details>
-<summary><b>📊 Historical Trends</b></summary>
+<summary>📊 Historical Trends</summary>
 
 [If historical data is available, show trends in observability coverage over time]
 
@@ -389,6 +377,16 @@ Follow the formatting guidelines above. Use the following structure:
 
 ## Important Guidelines
 
+## Token Budget Guidelines
+
+This workflow uses Codex, so prompt discipline is the main budget control.
+
+- **Start with one broad `logs` call** and avoid repository-wide workflow enumeration
+- **Stay within the 20-run cap** and do not inspect extra runs once coverage status is clear
+- **Use targeted follow-up only to fill a missing category**; do not fan out across every workflow
+- **Summarize, don't exhaustively transcribe** — visible sections should cover only the most important findings, with detailed tables limited to the analyzed run set
+- **Stop immediately after `create_discussion` or `noop`** — no extra tool calls or post-report analysis
+
 ### Data Quality
 
 - Handle missing files gracefully - report their absence, don't fail
@@ -397,12 +395,13 @@ Follow the formatting guidelines above. Use the following structure:
 
 ### Severity Classification
 
-- **CRITICAL**: Missing logs that would prevent debugging (access.log for firewall runs, gateway.jsonl for MCP runs)
+- **CRITICAL**: Missing logs that would prevent debugging (access.log for firewall runs; **both** gateway.jsonl and rpc-messages.jsonl absent for MCP runs)
 - **WARNING**: Logs present but with quality issues (empty, missing fields, parse errors)
 - **HEALTHY**: Complete observability coverage with quality logs
 
 ### Report Quality
 
+- **Report Formatting**: Use h3 (###) or lower for all headers in your report to maintain proper document hierarchy. Wrap long sections in `<details><summary>Section Name</summary>` tags to improve readability and reduce scrolling.
 - Be specific with numbers and percentages
 - Link to actual workflow runs for context
 - Provide actionable recommendations
@@ -413,10 +412,12 @@ Follow the formatting guidelines above. Use the following structure:
 A successful run will:
 - ✅ Download and analyze logs from the past 7 days of workflow runs
 - ✅ Check all firewall-enabled runs for access.log presence
-- ✅ Check all MCP-enabled runs for gateway.jsonl presence
+- ✅ Check all MCP-enabled runs for gateway.jsonl **or** rpc-messages.jsonl presence
 - ✅ Calculate coverage percentages and identify gaps
-- ✅ Flag any runs missing critical logs as CRITICAL
+- ✅ Flag any runs missing **all** MCP telemetry (neither gateway.jsonl nor rpc-messages.jsonl) as CRITICAL
 - ✅ Create a new discussion with comprehensive report (previous discussions automatically closed)
 - ✅ Include actionable recommendations
 
 Begin your analysis now. Download the logs, analyze observability coverage, and create the discussion report.
+
+{{#runtime-import shared/noop-reminder.md}}

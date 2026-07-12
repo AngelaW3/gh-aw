@@ -54,14 +54,14 @@ func TestShellEscapeArg(t *testing.T) {
 			expected: "--allow-tool",
 		},
 		{
-			name:     "already double-quoted argument should not be escaped",
+			name:     "already double-quoted argument is now properly escaped",
 			input:    "\"$INSTRUCTION\"",
-			expected: "\"$INSTRUCTION\"",
+			expected: "'\"$INSTRUCTION\"'",
 		},
 		{
-			name:     "already single-quoted argument should not be escaped",
+			name:     "already single-quoted argument is now properly escaped",
 			input:    "'hello world'",
-			expected: "'hello world'",
+			expected: "''\\''hello world'\\'''",
 		},
 		{
 			name:     "partial double quote should be escaped",
@@ -69,9 +69,9 @@ func TestShellEscapeArg(t *testing.T) {
 			expected: "'hello\"world'",
 		},
 		{
-			name:     "empty double quotes should not be escaped",
+			name:     "empty double quotes are now properly escaped",
 			input:    "\"\"",
-			expected: "\"\"",
+			expected: "'\"\"'",
 		},
 		{
 			name:     "backslash-b sequence should be preserved",
@@ -92,6 +92,55 @@ func TestShellEscapeArg(t *testing.T) {
 			name:     "literal backslash should be preserved",
 			input:    "path\\to\\file",
 			expected: "'path\\to\\file'",
+		},
+		{
+			name:     "GitHub Actions expression uses double quotes",
+			input:    "${{ env.MCP_ENV == 'staging' && env.MCP_URL_STAGING || env.MCP_URL_PROD }},errors.code.visualstudio.com",
+			expected: `"${{ env.MCP_ENV == 'staging' && env.MCP_URL_STAGING || env.MCP_URL_PROD }},errors.code.visualstudio.com"`,
+		},
+		{
+			name:     "simple GitHub Actions expression uses double quotes",
+			input:    "${{ env.DOMAINS }}",
+			expected: `"${{ env.DOMAINS }}"`,
+		},
+		{
+			name:     "embedded GitHub Actions expression uses double quotes",
+			input:    "prefix-${{ env.DOMAINS }}-suffix",
+			expected: `"prefix-${{ env.DOMAINS }}-suffix"`,
+		},
+		{
+			name:     "incomplete expression marker is treated as normal shell input",
+			input:    "${{ env.DOMAINS",
+			expected: "'${{ env.DOMAINS'",
+		},
+		{
+			name:     "empty expression body is treated as normal shell input",
+			input:    "${{}}",
+			expected: "'${{}}'",
+		},
+		{
+			name:     "GitHub Actions expression with embedded double quotes escapes them",
+			input:    `${{ env.X == "test" && env.Y || env.Z }}`,
+			expected: `"${{ env.X == \"test\" && env.Y || env.Z }}"`,
+		},
+		// --- $schema / bare-dollar escaping in double-quote mode ---
+		// When a string contains both a GitHub Actions expression and a bare $ (e.g. a
+		// JSON $schema key), the bare $ must be escaped to \$ so bash does not expand
+		// it as a variable inside the double-quoted shell argument.
+		{
+			name:     "JSON with $schema key and GitHub Actions expression escapes bare dollar",
+			input:    `{"$schema":"https://example.com","network":{"allowDomains":["${{ env.DOMAINS }}"]}}`,
+			expected: `"{\"\$schema\":\"https://example.com\",\"network\":{\"allowDomains\":[\"${{ env.DOMAINS }}\"]}}"`,
+		},
+		{
+			name:     "GitHub Actions expression preceded by bare dollar sign escapes the bare dollar",
+			input:    "plain-$var,${{ env.DOMAINS }}",
+			expected: `"plain-\$var,${{ env.DOMAINS }}"`,
+		},
+		{
+			name:     "sole GitHub Actions expression has no bare dollar, no extra escaping needed",
+			input:    "${{ env.DOMAINS }}",
+			expected: `"${{ env.DOMAINS }}"`,
 		},
 	}
 
@@ -127,9 +176,14 @@ func TestShellJoinArgs(t *testing.T) {
 			expected: "copilot --add-dir /tmp/gh-aw/ --allow-tool 'shell(*.txt)'",
 		},
 		{
-			name:     "prompt with pre-quoted instruction should not be escaped",
+			name:     "prompt with pre-quoted instruction is now properly escaped by shellJoinArgs",
 			input:    []string{"copilot", "--add-dir", "/tmp/gh-aw/", "--prompt", "\"$INSTRUCTION\""},
-			expected: "copilot --add-dir /tmp/gh-aw/ --prompt \"$INSTRUCTION\"",
+			expected: "copilot --add-dir /tmp/gh-aw/ --prompt '\"$INSTRUCTION\"'",
+		},
+		{
+			name:     "allow-domains with GitHub Actions expression uses double quotes",
+			input:    []string{"--allow-domains", "${{ env.MCP_ENV == 'staging' && env.MCP_URL_STAGING || env.MCP_URL_PROD }},errors.code.visualstudio.com"},
+			expected: `--allow-domains "${{ env.MCP_ENV == 'staging' && env.MCP_URL_STAGING || env.MCP_URL_PROD }},errors.code.visualstudio.com"`,
 		},
 	}
 
@@ -143,59 +197,6 @@ func TestShellJoinArgs(t *testing.T) {
 	}
 }
 
-func TestShellEscapeCommandString(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		expected string
-	}{
-		{
-			name:     "simple command without special characters",
-			input:    "echo hello",
-			expected: "\"echo hello\"",
-		},
-		{
-			name:     "command with single-quoted arguments",
-			input:    "npx --allow-tool 'shell(cat)' --allow-tool 'shell(ls)'",
-			expected: "\"npx --allow-tool 'shell(cat)' --allow-tool 'shell(ls)'\"",
-		},
-		{
-			name:     "command with double quotes",
-			input:    "echo \"hello world\"",
-			expected: "\"echo \\\"hello world\\\"\"",
-		},
-		{
-			name:     "command with dollar sign (command substitution)",
-			input:    "echo $(date)",
-			expected: "\"echo \\$(date)\"",
-		},
-		{
-			name:     "command with backticks",
-			input:    "echo `date`",
-			expected: "\"echo \\`date\\`\"",
-		},
-		{
-			name:     "command with backslashes",
-			input:    "echo \\n\\t",
-			expected: "\"echo \\\\n\\\\t\"",
-		},
-		{
-			name:     "complex copilot command",
-			input:    "npx -y @github/copilot@0.0.351 --allow-tool 'github(list_workflows)' --prompt \"$(cat /tmp/prompt.txt)\"",
-			expected: "\"npx -y @github/copilot@0.0.351 --allow-tool 'github(list_workflows)' --prompt \\\"\\$(cat /tmp/prompt.txt)\\\"\"",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := shellEscapeCommandString(tt.input)
-			if result != tt.expected {
-				t.Errorf("shellEscapeCommandString(%q) = %q, expected %q", tt.input, result, tt.expected)
-			}
-		})
-	}
-}
-
 func TestBuildDockerCommandWithExpandableVars(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -203,7 +204,7 @@ func TestBuildDockerCommandWithExpandableVars(t *testing.T) {
 		expected string
 	}{
 		{
-			name:     "simple command without GITHUB_WORKSPACE",
+			name:     "simple command without variables",
 			input:    "docker run hello",
 			expected: "'docker run hello'",
 		},
@@ -238,7 +239,7 @@ func TestBuildDockerCommandWithExpandableVars(t *testing.T) {
 			expected: "'docker run -v '\"${GITHUB_WORKSPACE}\"':'\"${GITHUB_WORKSPACE}\"':rw image'",
 		},
 		{
-			name:     "command with spaces and no GITHUB_WORKSPACE",
+			name:     "command with spaces and no variables",
 			input:    "docker run hello world",
 			expected: "'docker run hello world'",
 		},
@@ -253,9 +254,19 @@ func TestBuildDockerCommandWithExpandableVars(t *testing.T) {
 			expected: "''\"${GITHUB_WORKSPACE}\"'; rm -rf /'",
 		},
 		{
-			name:     "multiple variables mixed with GITHUB_WORKSPACE",
+			name:     "multiple different variables",
 			input:    "${GITHUB_WORKSPACE}/src ${OTHER_VAR}/dst",
-			expected: "''\"${GITHUB_WORKSPACE}\"'/src ${OTHER_VAR}/dst'",
+			expected: "''\"${GITHUB_WORKSPACE}\"'/src '\"${OTHER_VAR}\"'/dst'",
+		},
+		{
+			name:     "DOCKER_SOCK_GID variable",
+			input:    "docker run --group-add ${DOCKER_SOCK_GID} -v /var/run/docker.sock:/var/run/docker.sock",
+			expected: "'docker run --group-add '\"${DOCKER_SOCK_GID}\"' -v /var/run/docker.sock:/var/run/docker.sock'",
+		},
+		{
+			name:     "mixed DOCKER_SOCK_GID and GITHUB_WORKSPACE",
+			input:    "docker run --group-add ${DOCKER_SOCK_GID} -v ${GITHUB_WORKSPACE}:${GITHUB_WORKSPACE}:rw",
+			expected: "'docker run --group-add '\"${DOCKER_SOCK_GID}\"' -v '\"${GITHUB_WORKSPACE}\"':'\"${GITHUB_WORKSPACE}\"':rw'",
 		},
 	}
 
@@ -296,5 +307,73 @@ func TestBuildDockerCommandWithExpandableVars_UnbracedVariable(t *testing.T) {
 	expected := "'docker run -v $GITHUB_WORKSPACE:/workspace'"
 	if result != expected {
 		t.Errorf("Unbraced $GITHUB_WORKSPACE should be quoted normally (not preserved for expansion), got %q, expected %q", result, expected)
+	}
+}
+
+func TestEscapeBareShellDollarSigns(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		expected string
+	}{
+		{
+			name:     "empty string",
+			input:    "",
+			expected: "",
+		},
+		{
+			name:     "no dollar signs",
+			input:    "no dollars here",
+			expected: "no dollars here",
+		},
+		{
+			name:     "bare dollar followed by identifier",
+			input:    "$schema",
+			expected: `\$schema`,
+		},
+		{
+			name:     "dollar sign at end of string",
+			input:    "trailing$",
+			expected: `trailing\$`,
+		},
+		{
+			name:     "GitHub Actions expression is preserved",
+			input:    "${{ env.DOMAINS }}",
+			expected: "${{ env.DOMAINS }}",
+		},
+		{
+			name:     "multiple GitHub Actions expressions are preserved",
+			input:    "${{ env.A }},${{ env.B }}",
+			expected: "${{ env.A }},${{ env.B }}",
+		},
+		{
+			name:     "bare dollar mixed with GitHub Actions expression",
+			input:    `$schema and ${{ env.X }}`,
+			expected: `\$schema and ${{ env.X }}`,
+		},
+		{
+			name:     "JSON $schema key alongside expression",
+			input:    `{"$schema":"https://example.com","allowDomains":["${{ env.DOMAINS }}"]}`,
+			expected: `{"\$schema":"https://example.com","allowDomains":["${{ env.DOMAINS }}"]}`,
+		},
+		{
+			name:     "dollar followed by single open brace is escaped",
+			input:    "${HOME}",
+			expected: `\${HOME}`,
+		},
+		{
+			name:     "dollar followed by ${{ is preserved",
+			input:    "${{",
+			expected: "${{",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := escapeBareShellDollarSigns(tt.input)
+			if result != tt.expected {
+				t.Errorf("escapeBareShellDollarSigns(%q) = %q, expected %q", tt.input, result, tt.expected)
+			}
+		})
 	}
 }

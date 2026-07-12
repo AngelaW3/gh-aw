@@ -44,18 +44,27 @@ func (c *Compiler) normalizeScheduleString(scheduleStr string, itemIndex int) (p
 
 	// Scatter fuzzy schedules if workflow identifier is set
 	if parser.IsFuzzyCron(parsedCron) && c.workflowIdentifier != "" {
-		// Combine repo slug and workflow identifier for scattering seed
+		// Combine repo slug/dev prefix and workflow identifier for scattering seed
 		// This ensures workflows with the same name in different repositories
 		// get different execution times, distributing load across an organization.
-		// Format: "owner/repo/workflow-path" or just "workflow-path" if no repo slug
+		// Format:
+		// - Dev mode: "dev/workflow-path"
+		// - Release mode: "owner/repo/workflow-path" or just "workflow-path" if no repo slug
 		seed := c.workflowIdentifier
-		if c.repositorySlug != "" {
-			seed = c.repositorySlug + "/" + c.workflowIdentifier
+		if IsRelease() {
+			// Release mode: use repository slug if available
+			if c.repositorySlug != "" {
+				seed = c.repositorySlug + "/" + c.workflowIdentifier
+			} else {
+				// Warn if repository slug is not available - scattering will not be org-aware
+				schedulePreprocessingLog.Printf("Warning: repository slug not available for fuzzy schedule scattering")
+				c.IncrementWarningCount()
+				c.addScheduleWarning("Fuzzy schedule scattering without repository context. Workflows with the same name in different repositories may collide. Ensure you are in a git repository with a configured remote.")
+			}
 		} else {
-			// Warn if repository slug is not available - scattering will not be org-aware
-			schedulePreprocessingLog.Printf("Warning: repository slug not available for fuzzy schedule scattering")
-			c.IncrementWarningCount()
-			c.addScheduleWarning("Fuzzy schedule scattering without repository context. Workflows with the same name in different repositories may collide. Ensure you are in a git repository with a configured remote.")
+			// Dev mode: use "dev" prefix for consistent scattering across all workflows
+			seed = "dev/" + c.workflowIdentifier
+			schedulePreprocessingLog.Printf("Using dev mode seed for fuzzy schedule scattering: %s", seed)
 		}
 		scatteredCron, err := parser.ScatterSchedule(parsedCron, seed)
 		if err != nil {
@@ -66,18 +75,19 @@ func (c *Compiler) normalizeScheduleString(scheduleStr string, itemIndex int) (p
 			parsedCron = scatteredCron
 			// Update the friendly format to show the scattering
 			if original != "" {
-				original = fmt.Sprintf("%s (scattered)", original)
+				original = original + " (scattered)"
 			}
 		}
 	}
 
 	// Validate final cron expression has correct syntax (5 fields)
 	// FUZZY cron expressions are not supported by GitHub Actions
+	// R-SAFE-003: missing workflow identifier causes fuzzy schedule to remain unscattered; fail with a descriptive error.
 	if parser.IsFuzzyCron(parsedCron) {
 		if itemIndex >= 0 {
-			return "", "", fmt.Errorf("fuzzy cron expression '%s' in item %d must be scattered to proper cron format before compilation (ensure workflow identifier is set)", parsedCron, itemIndex)
+			return "", "", fmt.Errorf("fuzzy cron expression '%s' in item %d must be scattered to proper cron format before compilation (missing workflow identifier: ensure the workflow identifier is set)", parsedCron, itemIndex)
 		}
-		return "", "", fmt.Errorf("fuzzy cron expression '%s' must be scattered to proper cron format before compilation (ensure workflow identifier is set)", parsedCron)
+		return "", "", fmt.Errorf("fuzzy cron expression '%s' must be scattered to proper cron format before compilation (missing workflow identifier: ensure the workflow identifier is set)", parsedCron)
 	}
 	if !parser.IsCronExpression(parsedCron) {
 		if itemIndex >= 0 {
@@ -119,6 +129,18 @@ func (c *Compiler) preprocessScheduleFields(frontmatter map[string]any, markdown
 			return nil
 		}
 
+		// Check if it's a label-command shorthand (starts with "label-command ")
+		if labelName, ok := strings.CutPrefix(onStr, "label-command "); ok {
+			labelName = strings.TrimSpace(labelName)
+			if labelName == "" {
+				return errors.New("label-command shorthand requires a label name after 'label-command'")
+			}
+			schedulePreprocessingLog.Printf("Converting shorthand 'on: %s' to label_command + workflow_dispatch", onStr)
+			onMap := expandLabelCommandShorthand(labelName)
+			frontmatter["on"] = onMap
+			return nil
+		}
+
 		// Check if it's a label trigger shorthand (labeled label1 label2...)
 		entityType, labelNames, isLabelTrigger, err := parseLabelTriggerShorthand(onStr)
 		if err != nil {
@@ -147,6 +169,19 @@ func (c *Compiler) preprocessScheduleFields(frontmatter map[string]any, markdown
 			onMap := triggerIR.ToYAMLMap()
 			frontmatter["on"] = onMap
 
+			// Propagate any job-level conditions into the frontmatter if: field
+			if len(triggerIR.Conditions) > 0 {
+				condition := strings.Join(triggerIR.Conditions, " && ")
+				schedulePreprocessingLog.Printf("Setting if condition from trigger shorthand: %s", condition)
+				// Merge with any existing if condition, stripping any ${{ }} wrapper first
+				if existing, ok := frontmatter["if"].(string); ok && existing != "" {
+					existing = stripExpressionWrapper(existing)
+					frontmatter["if"] = "(" + existing + ") && (" + condition + ")"
+				} else {
+					frontmatter["if"] = condition
+				}
+			}
+
 			return nil
 		}
 
@@ -155,6 +190,7 @@ func (c *Compiler) preprocessScheduleFields(frontmatter map[string]any, markdown
 		if err != nil {
 			// Check if this is an explicit rejection of unsupported syntax
 			// vs. just not being a valid schedule at all
+			//nolint:errstringmatch // gronx currently exposes unsupported cron syntax only as plain error text.
 			if strings.Contains(err.Error(), "syntax is not supported") {
 				// This is an explicit rejection - return the error
 				return err
@@ -242,7 +278,7 @@ func (c *Compiler) preprocessScheduleFields(frontmatter map[string]any, markdown
 	// Schedule should be an array of schedule items
 	scheduleArray, ok := scheduleValue.([]any)
 	if !ok {
-		return fmt.Errorf("schedule field must be a string or an array")
+		return errors.New("schedule field must be a string or an array")
 	}
 
 	// Initialize friendly formats map for this compilation
@@ -266,6 +302,13 @@ func (c *Compiler) preprocessScheduleFields(frontmatter map[string]any, markdown
 		cronStr, ok := cronValue.(string)
 		if !ok {
 			return fmt.Errorf("schedule item %d 'cron' field must be a string", i)
+		}
+
+		// Validate optional timezone field (IANA timezone string)
+		if tzValue, hasTimezone := itemMap["timezone"]; hasTimezone {
+			if _, ok := tzValue.(string); !ok {
+				return fmt.Errorf("schedule item %d 'timezone' field must be a string (IANA timezone, e.g. \"America/New_York\")", i)
+			}
 		}
 
 		// Try to parse as human-friendly schedule
@@ -350,7 +393,7 @@ func (c *Compiler) createTriggerParseError(filePath, content, triggerStr string,
 				Column: onColumn,
 			},
 			Type:    "error",
-			Message: fmt.Sprintf("trigger syntax error: %s", err.Error()),
+			Message: "trigger syntax error: " + err.Error(),
 			Context: context,
 		}
 

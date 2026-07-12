@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🔍"
 description: Inspects MCP (Model Context Protocol) server configurations and validates their functionality
 on:
   schedule: weekly on monday around 18:00
@@ -8,26 +10,25 @@ permissions:
   issues: read
   pull-requests: read
   actions: read
-engine: copilot
+engine:
+  id: copilot
+  copilot-sdk: true
 network:
   allowed:
     - defaults
     - containers
     - node
-    - "cdn.jsdelivr.net"        # npm package CDN
-    - "fonts.googleapis.com"    # Google Fonts API
-    - "fonts.gstatic.com"       # Google Fonts static content
+    - node-cdns
+    - fonts
 sandbox:
   agent: awf  # Firewall enabled (migrated from network.firewall)
-safe-outputs:
-  create-discussion:
-    category: "audits"
-    max: 1
-    close-older-discussions: true
 timeout-minutes: 20
-strict: true
+strict: false
 imports:
-  - shared/mood.md
+  - uses: shared/daily-audit-base.md
+    with:
+      title-prefix: "[mcp-inspector] "
+      expires: 1d
   - shared/mcp/arxiv.md
   - shared/mcp/ast-grep.md
   # Note: azure.md excluded due to schema validation issue with entrypointArgs
@@ -43,15 +44,17 @@ imports:
   - shared/mcp/server-memory.md
   - shared/mcp/slack.md
   - shared/mcp/tavily.md
-  - shared/reporting.md
+  - shared/mcp/serena-go.md
+  - shared/otlp.md
 tools:
+  cli-proxy: true
   agentic-workflows:
-  serena: ["go"]
   edit:
   bash: true
   cache-memory: true
----
 
+
+---
 # MCP Inspector Agent
 
 Systematically investigate and document all MCP server configurations in `.github/workflows/shared/mcp/*.md`.
@@ -94,3 +97,5 @@ Generate:
 ```
 
 Save to `/tmp/gh-aw/cache-memory/mcp-inspections/[DATE].json` and create discussion in "audits" category.
+
+{{#runtime-import shared/noop-reminder.md}}

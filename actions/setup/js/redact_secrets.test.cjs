@@ -46,7 +46,7 @@ describe("redact_secrets.cjs", () => {
     describe("main function integration", () => {
       (it("should scan for built-in patterns even when GH_AW_SECRET_NAMES is not set", async () => {
         (await eval(`(async () => { ${redactScript}; await main(); })()`),
-          expect(mockCore.info).toHaveBeenCalledWith("Starting secret redaction in /tmp/gh-aw and /opt/gh-aw directories"),
+          expect(mockCore.info).toHaveBeenCalledWith(`Starting secret redaction in /tmp/gh-aw and ${process.env.RUNNER_TEMP}/gh-aw directories`),
           expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Scanning for built-in credential patterns")));
       }),
         it("should redact secrets from files in /tmp using exact matching", async () => {
@@ -56,8 +56,8 @@ describe("redact_secrets.cjs", () => {
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redactedContent = fs.readFileSync(testFile, "utf8");
-          (expect(redactedContent).toBe("Secret: ghp************************************* and another ghp*************************************"),
-            expect(mockCore.info).toHaveBeenCalledWith("Starting secret redaction in /tmp/gh-aw and /opt/gh-aw directories"),
+          (expect(redactedContent).toBe("Secret: ***REDACTED*** and another ***REDACTED***"),
+            expect(mockCore.info).toHaveBeenCalledWith(`Starting secret redaction in /tmp/gh-aw and ${process.env.RUNNER_TEMP}/gh-aw directories`),
             expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Secret redaction complete")));
         }),
         it("should handle multiple file types", async () => {
@@ -70,9 +70,9 @@ describe("redact_secrets.cjs", () => {
             (process.env.SECRET_API_KEY3 = "api-key-789"));
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           (await eval(`(async () => { ${modifiedScript}; await main(); })()`),
-            expect(fs.readFileSync(path.join(tempDir, "test1.txt"), "utf8")).toBe("Secret: api********"),
-            expect(fs.readFileSync(path.join(tempDir, "test2.json"), "utf8")).toBe('{"key": "api********"}'),
-            expect(fs.readFileSync(path.join(tempDir, "test3.log"), "utf8")).toBe("Log: api********"));
+            expect(fs.readFileSync(path.join(tempDir, "test1.txt"), "utf8")).toBe("Secret: ***REDACTED***"),
+            expect(fs.readFileSync(path.join(tempDir, "test2.json"), "utf8")).toBe('{"key": "***REDACTED***"}'),
+            expect(fs.readFileSync(path.join(tempDir, "test3.log"), "utf8")).toBe("Log: ***REDACTED***"));
         }),
         it("should use core.info for logging hits", async () => {
           const testFile = path.join(tempDir, "test.txt"),
@@ -95,11 +95,18 @@ describe("redact_secrets.cjs", () => {
             expect(callString).not.toContain(secretValue);
           }
         }),
-        it("should skip very short values", async () => {
+        it("should skip very short values (less than 6 characters)", async () => {
           const testFile = path.join(tempDir, "test.txt");
-          (fs.writeFileSync(testFile, "Short: abc123"), (process.env.GH_AW_SECRET_NAMES = "SHORT_SECRET"), (process.env.SECRET_SHORT_SECRET = "abc"));
+          (fs.writeFileSync(testFile, "Short: 12345"), (process.env.GH_AW_SECRET_NAMES = "SHORT_SECRET"), (process.env.SECRET_SHORT_SECRET = "12345"));
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
-          (await eval(`(async () => { ${modifiedScript}; await main(); })()`), expect(fs.readFileSync(testFile, "utf8")).toBe("Short: abc123"));
+          (await eval(`(async () => { ${modifiedScript}; await main(); })()`), expect(fs.readFileSync(testFile, "utf8")).toBe("Short: 12345"));
+        }),
+        it("should redact 6-character secrets", async () => {
+          const testFile = path.join(tempDir, "test.txt");
+          const secretValue = "abc123";
+          (fs.writeFileSync(testFile, `Secret: ${secretValue} test`), (process.env.GH_AW_SECRET_NAMES = "SIX_CHAR_SECRET"), (process.env.SECRET_SIX_CHAR_SECRET = secretValue));
+          const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
+          (await eval(`(async () => { ${modifiedScript}; await main(); })()`), expect(fs.readFileSync(testFile, "utf8")).toBe("Secret: ***REDACTED*** test"));
         }),
         it("should handle multiple secrets in same file", async () => {
           const testFile = path.join(tempDir, "test.txt"),
@@ -109,14 +116,14 @@ describe("redact_secrets.cjs", () => {
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toBe("Token1: ghp*************************************\nToken2: sk-*********************\nToken1 again: ghp*************************************");
+          expect(redacted).toBe("Token1: ***REDACTED***\nToken2: ***REDACTED***\nToken1 again: ***REDACTED***");
         }),
         it("should handle empty secret values gracefully", async () => {
           const testFile = path.join(tempDir, "test.txt");
           (fs.writeFileSync(testFile, "No secrets here"), (process.env.GH_AW_SECRET_NAMES = "EMPTY_SECRET"), (process.env.SECRET_EMPTY_SECRET = ""));
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           (await eval(`(async () => { ${modifiedScript}; await main(); })()`),
-            expect(mockCore.info).toHaveBeenCalledWith("Starting secret redaction in /tmp/gh-aw and /opt/gh-aw directories"),
+            expect(mockCore.info).toHaveBeenCalledWith(`Starting secret redaction in /tmp/gh-aw and ${process.env.RUNNER_TEMP}/gh-aw directories`),
             expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("no secrets found")));
         }),
         it("should handle new file extensions (.md, .mdx, .yml, .jsonl)", async () => {
@@ -131,10 +138,10 @@ describe("redact_secrets.cjs", () => {
             (process.env.SECRET_API_JSONL = "api-key-jsonl123"));
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           (await eval(`(async () => { ${modifiedScript}; await main(); })()`),
-            expect(fs.readFileSync(path.join(tempDir, "test.md"), "utf8")).toBe("# Markdown\nSecret: api**********"),
-            expect(fs.readFileSync(path.join(tempDir, "test.mdx"), "utf8")).toBe("# MDX\nSecret: api***********"),
-            expect(fs.readFileSync(path.join(tempDir, "test.yml"), "utf8")).toBe("# YAML\nkey: api***********"),
-            expect(fs.readFileSync(path.join(tempDir, "test.jsonl"), "utf8")).toBe('{"key": "api*************"}'));
+            expect(fs.readFileSync(path.join(tempDir, "test.md"), "utf8")).toBe("# Markdown\nSecret: ***REDACTED***"),
+            expect(fs.readFileSync(path.join(tempDir, "test.mdx"), "utf8")).toBe("# MDX\nSecret: ***REDACTED***"),
+            expect(fs.readFileSync(path.join(tempDir, "test.yml"), "utf8")).toBe("# YAML\nkey: ***REDACTED***"),
+            expect(fs.readFileSync(path.join(tempDir, "test.jsonl"), "utf8")).toBe('{"key": "***REDACTED***"}'));
         }));
     }),
     describe("built-in pattern detection", () => {
@@ -147,7 +154,7 @@ describe("redact_secrets.cjs", () => {
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toBe("Using token: ghp************************************* in this file");
+          expect(redacted).toBe("Using token: ***REDACTED*** in this file");
           expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("GitHub Personal Access Token"));
         });
 
@@ -159,7 +166,56 @@ describe("redact_secrets.cjs", () => {
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toBe("Server token: ghs*************************************");
+          expect(redacted).toBe("Server token: ***REDACTED***");
+          expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("GitHub Server-to-Server Token"));
+        });
+
+        it("should redact long JWT-like GitHub Server-to-Server Token (ghs_)", async () => {
+          const testFile = path.join(tempDir, "test.txt");
+          const tokenSegments = [
+            Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+            Buffer.from(JSON.stringify({ installation_id: 123, repository: "gh-aw", scope: "read_write" })).toString("base64url"),
+            `sig_${"A".repeat(40)}`,
+          ];
+          const ghToken = `${["gh", "s_"].join("")}${tokenSegments.join(".")}`;
+          expect(ghToken).toMatch(/^ghs_[0-9A-Za-z._-]{36,}$/);
+          fs.writeFileSync(testFile, `Long server token: ${ghToken}`);
+          process.env.GH_AW_SECRET_NAMES = "";
+          const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
+          await eval(`(async () => { ${modifiedScript}; await main(); })()`);
+          const redacted = fs.readFileSync(testFile, "utf8");
+          expect(redacted).toBe("Long server token: ***REDACTED***");
+          expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("GitHub Server-to-Server Token"));
+        });
+
+        it("should redact boundary-length JWT-like GitHub Server-to-Server Token (ghs_)", async () => {
+          const testFile = path.join(tempDir, "test.txt");
+          const ghToken = "ghs_abcdefghijk.lmnopqrstuv.wxyzABCDEFGH";
+          expect(ghToken.slice(4)).toHaveLength(36);
+          expect(ghToken).toMatch(/^ghs_[0-9A-Za-z._-]{36,}$/);
+          fs.writeFileSync(testFile, `Boundary server token: ${ghToken}`);
+          process.env.GH_AW_SECRET_NAMES = "";
+          const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
+          await eval(`(async () => { ${modifiedScript}; await main(); })()`);
+          const redacted = fs.readFileSync(testFile, "utf8");
+          expect(redacted).toBe("Boundary server token: ***REDACTED***");
+          expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("GitHub Server-to-Server Token"));
+        });
+
+        it("should redact dash-containing GitHub Server-to-Server Token (ghs_)", async () => {
+          const testFile = path.join(tempDir, "test.txt");
+          const ghToken = "ghs_abcd-efghij.klmn_opqr.stuvwxyz012345";
+          expect(ghToken.slice(4)).toHaveLength(36);
+          expect(ghToken).toContain("-");
+          expect(ghToken).toContain(".");
+          expect(ghToken).toContain("_");
+          expect(ghToken).toMatch(/^ghs_[0-9A-Za-z._-]{36,}$/);
+          fs.writeFileSync(testFile, `Dashed server token: ${ghToken}`);
+          process.env.GH_AW_SECRET_NAMES = "";
+          const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
+          await eval(`(async () => { ${modifiedScript}; await main(); })()`);
+          const redacted = fs.readFileSync(testFile, "utf8");
+          expect(redacted).toBe("Dashed server token: ***REDACTED***");
           expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("GitHub Server-to-Server Token"));
         });
 
@@ -171,7 +227,7 @@ describe("redact_secrets.cjs", () => {
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toBe("OAuth: gho*************************************");
+          expect(redacted).toBe("OAuth: ***REDACTED***");
           expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("GitHub OAuth Access Token"));
         });
 
@@ -183,7 +239,7 @@ describe("redact_secrets.cjs", () => {
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toBe("User token: ghu*************************************");
+          expect(redacted).toBe("User token: ***REDACTED***");
           expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("GitHub User Access Token"));
         });
 
@@ -195,7 +251,7 @@ describe("redact_secrets.cjs", () => {
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toBe("Fine-grained PAT: git******************************************************************************************");
+          expect(redacted).toBe("Fine-grained PAT: ***REDACTED***");
           expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("GitHub Fine-grained PAT"));
         });
 
@@ -207,7 +263,7 @@ describe("redact_secrets.cjs", () => {
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toBe("Refresh: ghr*************************************");
+          expect(redacted).toBe("Refresh: ***REDACTED***");
           expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("GitHub Refresh Token"));
         });
 
@@ -221,21 +277,35 @@ describe("redact_secrets.cjs", () => {
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toBe("PAT: ghp*************************************\nServer: ghs*************************************\nOAuth: gho*************************************");
+          expect(redacted).toBe("PAT: ***REDACTED***\nServer: ***REDACTED***\nOAuth: ***REDACTED***");
         });
       });
 
       describe("Azure tokens", () => {
-        it("should redact Azure Storage Account Key", async () => {
+        it("should redact Azure Storage Account Key in connection string context", async () => {
           const testFile = path.join(tempDir, "test.txt");
-          const azureKey = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWX==";
-          fs.writeFileSync(testFile, `Azure Key: ${azureKey}`);
+          // Azure Storage Account Keys are 64-byte (512-bit) values = 86 base64 chars + "==" padding
+          const azureKey = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUV==";
+          fs.writeFileSync(testFile, `DefaultEndpointsProtocol=https;AccountName=myaccount;AccountKey=${azureKey};EndpointSuffix=core.windows.net`);
           process.env.GH_AW_SECRET_NAMES = "";
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toBe("Azure Key: ABC***************************************************************************************");
+          expect(redacted).toBe("DefaultEndpointsProtocol=https;AccountName=myaccount;***REDACTED***;EndpointSuffix=core.windows.net");
           expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Azure Storage Account Key"));
+        });
+
+        it("should not falsely redact plain base64 strings without AccountKey= context", async () => {
+          const testFile = path.join(tempDir, "test.txt");
+          // A different 86-char base64 string (not prefixed with AccountKey=) should NOT be redacted
+          const plainBase64 = "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA9876543210/+zyxwvutsrqponmlkjiha==";
+          const content = `some log output with base64: ${plainBase64} and more text`;
+          fs.writeFileSync(testFile, content);
+          process.env.GH_AW_SECRET_NAMES = "";
+          const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
+          await eval(`(async () => { ${modifiedScript}; await main(); })()`);
+          const result = fs.readFileSync(testFile, "utf8");
+          expect(result).toBe(content);
         });
 
         it("should redact Azure SAS Token", async () => {
@@ -260,7 +330,7 @@ describe("redact_secrets.cjs", () => {
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toBe("Google API Key: AIz************************************");
+          expect(redacted).toBe("Google API Key: ***REDACTED***");
           expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Google API Key"));
         });
 
@@ -272,7 +342,7 @@ describe("redact_secrets.cjs", () => {
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toBe("OAuth Token: ya2********************************************");
+          expect(redacted).toBe("OAuth Token: ***REDACTED***");
           expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Google OAuth Access Token"));
         });
       });
@@ -286,7 +356,7 @@ describe("redact_secrets.cjs", () => {
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toBe("AWS Key: AKI*****************");
+          expect(redacted).toBe("AWS Key: ***REDACTED***");
           expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("AWS Access Key ID"));
         });
       });
@@ -300,7 +370,7 @@ describe("redact_secrets.cjs", () => {
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toBe("OpenAI Key: sk-************************************************");
+          expect(redacted).toBe("OpenAI Key: ***REDACTED***");
           expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("OpenAI API Key"));
         });
 
@@ -312,7 +382,7 @@ describe("redact_secrets.cjs", () => {
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toBe("OpenAI Project Key: sk-************************************************************");
+          expect(redacted).toBe("OpenAI Project Key: ***REDACTED***");
           expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("OpenAI Project API Key"));
         });
       });
@@ -326,7 +396,7 @@ describe("redact_secrets.cjs", () => {
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toBe("Anthropic Key: sk-*********************************************************************************************************");
+          expect(redacted).toBe("Anthropic Key: ***REDACTED***");
           expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Anthropic API Key"));
         });
       });
@@ -342,7 +412,7 @@ describe("redact_secrets.cjs", () => {
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toBe("GitHub: ghp*************************************\nCustom: my-**************************");
+          expect(redacted).toBe("GitHub: ***REDACTED***\nCustom: ***REDACTED***");
           expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("GitHub Personal Access Token"));
           expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("occurrence(s) of a secret"));
         });
@@ -357,7 +427,7 @@ describe("redact_secrets.cjs", () => {
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
           // Built-in pattern should redact it first
-          expect(redacted).toBe("Token: ghp************************************* repeated: ghp*************************************");
+          expect(redacted).toBe("Token: ***REDACTED*** repeated: ***REDACTED***");
         });
       });
 
@@ -380,7 +450,7 @@ describe("redact_secrets.cjs", () => {
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toBe("First: ghp*************************************\nSecond: ghp*************************************\nThird: ghp*************************************");
+          expect(redacted).toBe("First: ***REDACTED***\nSecond: ***REDACTED***\nThird: ***REDACTED***");
         });
 
         it("should handle secrets in JSON content", async () => {
@@ -392,8 +462,8 @@ describe("redact_secrets.cjs", () => {
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toContain("ghp*************************************");
-          expect(redacted).toContain("AIz************************************");
+          expect(redacted).toContain("***REDACTED***");
+          expect(redacted).toContain("***REDACTED***");
         });
 
         it("should handle secrets in log files with timestamps", async () => {
@@ -404,19 +474,19 @@ describe("redact_secrets.cjs", () => {
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toBe("[2024-01-01 12:00:00] INFO: Using token ghp************************************* for authentication");
+          expect(redacted).toBe("[2024-01-01 12:00:00] INFO: Using token ***REDACTED*** for authentication");
         });
 
         it("should not redact partial matches", async () => {
           const testFile = path.join(tempDir, "test.txt");
           // These should NOT be redacted (not valid token formats)
-          fs.writeFileSync(testFile, "ghp_short ghs_toolong_this_is_not_a_valid_token_because_its_way_too_long");
+          fs.writeFileSync(testFile, "ghp_short ghs_invalid*token_because_it_has_disallowed_characters_and_is_long_enough ghs_short.segment.other ghs_12345678901234567890123456789012345 ghs_abcdefghij.klmnopqrst");
           process.env.GH_AW_SECRET_NAMES = "";
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const content = fs.readFileSync(testFile, "utf8");
-          // These should remain unchanged since they don't match the exact pattern
-          expect(content).toBe("ghp_short ghs_toolong_this_is_not_a_valid_token_because_its_way_too_long");
+          // Includes a 35-char ghs_ token (below the 36-char minimum) and a short dot-separated variant.
+          expect(content).toBe("ghp_short ghs_invalid*token_because_it_has_disallowed_characters_and_is_long_enough ghs_short.segment.other ghs_12345678901234567890123456789012345 ghs_abcdefghij.klmnopqrst");
         });
 
         it("should handle URLs with secrets", async () => {
@@ -427,7 +497,7 @@ describe("redact_secrets.cjs", () => {
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toBe("https://api.github.com?token=ghp*************************************");
+          expect(redacted).toBe("https://api.github.com?token=***REDACTED***");
         });
 
         it("should handle multiline content with various token types", async () => {
@@ -446,12 +516,243 @@ Custom secret: my-secret-123456789012`;
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const redacted = fs.readFileSync(testFile, "utf8");
-          expect(redacted).toContain("ghp*************************************");
-          expect(redacted).toContain("ABC***************************************************************************************");
-          expect(redacted).toContain("AIz************************************");
-          expect(redacted).toContain("AKI*****************");
-          expect(redacted).toContain("my-*******************");
+          expect(redacted).toContain("***REDACTED***");
+          expect(redacted).toContain("***REDACTED***");
+          expect(redacted).toContain("***REDACTED***");
+          expect(redacted).toContain("***REDACTED***");
+          expect(redacted).toContain("***REDACTED***");
+        });
+
+        describe("ReDoS protection", () => {
+          it("should handle pathological Azure SAS Token input without timing out", async () => {
+            const testFile = path.join(tempDir, "test.txt");
+            // Create pathological input that would cause ReDoS with unbounded quantifiers
+            const pathological = `?sv=${"9".repeat(1000)}&srt=${"w".repeat(1000)}&sig=${"A".repeat(1000)}`;
+            fs.writeFileSync(testFile, `Pathological: ${pathological}`);
+            process.env.GH_AW_SECRET_NAMES = "";
+            const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
+
+            // This should complete quickly (< 1 second) without hanging
+            const startTime = Date.now();
+            await eval(`(async () => { ${modifiedScript}; await main(); })()`);
+            const duration = Date.now() - startTime;
+
+            // Verify it completed quickly (should be < 1000ms, but allow 5000ms for slower CI)
+            expect(duration).toBeLessThan(5000);
+
+            // The pattern shouldn't match due to length bounds
+            const content = fs.readFileSync(testFile, "utf8");
+            expect(content).toBe(`Pathological: ${pathological}`);
+          });
+
+          it("should handle pathological Google OAuth token input without timing out", async () => {
+            const testFile = path.join(tempDir, "test.txt");
+            // Create pathological input that would cause ReDoS with unbounded quantifiers
+            const pathological = `ya29.${"A".repeat(5000)}`;
+            fs.writeFileSync(testFile, `Token: ${pathological}`);
+            process.env.GH_AW_SECRET_NAMES = "";
+            const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
+
+            // This should complete quickly (< 1 second) without hanging
+            const startTime = Date.now();
+            await eval(`(async () => { ${modifiedScript}; await main(); })()`);
+            const duration = Date.now() - startTime;
+
+            // Verify it completed quickly (should be < 1000ms, but allow 5000ms for slower CI)
+            expect(duration).toBeLessThan(5000);
+
+            // The pattern should match up to 800 chars and redact it
+            const content = fs.readFileSync(testFile, "utf8");
+            expect(content).toContain("***REDACTED***");
+            expect(content).not.toBe(`Token: ${pathological}`);
+            // Should still have unredacted 'A' chars at the end beyond 800 char limit
+            expect(content).toMatch(/\*\*\*REDACTED\*\*\*A+$/);
+          });
+
+          it("should still match valid Azure SAS tokens within bounds", async () => {
+            const testFile = path.join(tempDir, "test.txt");
+            // Valid Azure SAS token within bounds
+            const validSAS = "?sv=2021-06-08&sr=b&sig=AbCdEf0123456789+/=";
+            fs.writeFileSync(testFile, `SAS: ${validSAS}`);
+            process.env.GH_AW_SECRET_NAMES = "";
+            const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
+            await eval(`(async () => { ${modifiedScript}; await main(); })()`);
+            const redacted = fs.readFileSync(testFile, "utf8");
+            // Should be redacted since it's a valid pattern within bounds
+            expect(redacted).toBe("SAS: ***REDACTED***");
+          });
+
+          it("should still match valid Google OAuth tokens within bounds", async () => {
+            const testFile = path.join(tempDir, "test.txt");
+            // Valid Google OAuth token within bounds (typical length ~100-200 chars)
+            const validToken = "ya29." + "a".repeat(150);
+            fs.writeFileSync(testFile, `Token: ${validToken}`);
+            process.env.GH_AW_SECRET_NAMES = "";
+            const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
+            await eval(`(async () => { ${modifiedScript}; await main(); })()`);
+            const redacted = fs.readFileSync(testFile, "utf8");
+            // Should be redacted since it's a valid pattern within bounds
+            expect(redacted).toBe("Token: ***REDACTED***");
+            expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Google OAuth Access Token"));
+          });
         });
       });
     }));
+
+  describe("extractMCPGatewayTokens", () => {
+    it("should extract Authorization tokens from gateway-output.json", () => {
+      const configDir = path.join(tempDir, "mcp-config");
+      fs.mkdirSync(configDir, { recursive: true });
+      const gatewayOutput = path.join(configDir, "gateway-output.json");
+      fs.writeFileSync(
+        gatewayOutput,
+        JSON.stringify({
+          mcpServers: {
+            github: {
+              type: "http",
+              url: "http://host.docker.internal:8080/mcp/github",
+              headers: { Authorization: "my-gateway-token-abc123" },
+            },
+          },
+        })
+      );
+
+      const script = redactScript
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/gateway-output.json")', `"${gatewayOutput.replace(/\\/g, "\\\\")}"`)
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/mcp-servers.json")', `"${path.join(configDir, "mcp-servers.json").replace(/\\/g, "\\\\")}"`);
+      let tokens;
+      eval(`(function() { ${script}; tokens = extractMCPGatewayTokens(MCP_GATEWAY_CONFIG_PATHS); })()`);
+      expect(tokens).toContain("my-gateway-token-abc123");
+    });
+
+    it("should extract Authorization tokens from mcp-servers.json", () => {
+      const configDir = path.join(tempDir, "mcp-config");
+      fs.mkdirSync(configDir, { recursive: true });
+      const mcpServers = path.join(configDir, "mcp-servers.json");
+      fs.writeFileSync(
+        mcpServers,
+        JSON.stringify({
+          mcpServers: {
+            safeoutputs: {
+              type: "http",
+              url: "http://host.docker.internal:8080/mcp/safeoutputs",
+              headers: { Authorization: "safe-output-token-xyz789" },
+            },
+          },
+        })
+      );
+
+      const script = redactScript
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/gateway-output.json")', `"${path.join(configDir, "gateway-output.json").replace(/\\/g, "\\\\")}"`)
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/mcp-servers.json")', `"${mcpServers.replace(/\\/g, "\\\\")}"`);
+      let tokens;
+      eval(`(function() { ${script}; tokens = extractMCPGatewayTokens(MCP_GATEWAY_CONFIG_PATHS); })()`);
+      expect(tokens).toContain("safe-output-token-xyz789");
+    });
+
+    it("should extract both the full Bearer header value and the bare token", () => {
+      const configDir = path.join(tempDir, "mcp-config");
+      fs.mkdirSync(configDir, { recursive: true });
+      const gatewayOutput = path.join(configDir, "gateway-output.json");
+      fs.writeFileSync(
+        gatewayOutput,
+        JSON.stringify({
+          mcpServers: {
+            github: {
+              type: "http",
+              url: "http://host.docker.internal:8080/mcp/github",
+              headers: { Authorization: "Bearer tok-abc123def456" },
+            },
+          },
+        })
+      );
+
+      const script = redactScript
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/gateway-output.json")', `"${gatewayOutput.replace(/\\/g, "\\\\")}"`)
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/mcp-servers.json")', `"${path.join(configDir, "mcp-servers.json").replace(/\\/g, "\\\\")}"`);
+      let tokens;
+      eval(`(function() { ${script}; tokens = extractMCPGatewayTokens(MCP_GATEWAY_CONFIG_PATHS); })()`);
+      expect(tokens).toContain("Bearer tok-abc123def456");
+      expect(tokens).toContain("tok-abc123def456");
+    });
+
+    it("should deduplicate tokens shared across multiple servers", () => {
+      const configDir = path.join(tempDir, "mcp-config");
+      fs.mkdirSync(configDir, { recursive: true });
+      const gatewayOutput = path.join(configDir, "gateway-output.json");
+      const sharedToken = "shared-token-same-for-all";
+      fs.writeFileSync(
+        gatewayOutput,
+        JSON.stringify({
+          mcpServers: {
+            github: { type: "http", url: "http://host.docker.internal:8080/mcp/github", headers: { Authorization: sharedToken } },
+            safeoutputs: { type: "http", url: "http://host.docker.internal:8080/mcp/safeoutputs", headers: { Authorization: sharedToken } },
+          },
+        })
+      );
+
+      const script = redactScript
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/gateway-output.json")', `"${gatewayOutput.replace(/\\/g, "\\\\")}"`)
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/mcp-servers.json")', `"${path.join(configDir, "mcp-servers.json").replace(/\\/g, "\\\\")}"`);
+      let tokens;
+      eval(`(function() { ${script}; tokens = extractMCPGatewayTokens(MCP_GATEWAY_CONFIG_PATHS); })()`);
+      expect(tokens.filter(t => t === sharedToken)).toHaveLength(1);
+    });
+
+    it("should return empty array when config files do not exist", () => {
+      const nonExistent = path.join(tempDir, "nonexistent.json");
+      const script = redactScript
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/gateway-output.json")', `"${nonExistent.replace(/\\/g, "\\\\")}"`)
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/mcp-servers.json")', `"${nonExistent.replace(/\\/g, "\\\\")}"`);
+      let tokens;
+      eval(`(function() { ${script}; tokens = extractMCPGatewayTokens(MCP_GATEWAY_CONFIG_PATHS); })()`);
+      expect(tokens).toEqual([]);
+    });
+
+    it("should silently ignore malformed JSON config files", () => {
+      const configDir = path.join(tempDir, "mcp-config");
+      fs.mkdirSync(configDir, { recursive: true });
+      const gatewayOutput = path.join(configDir, "gateway-output.json");
+      fs.writeFileSync(gatewayOutput, "not valid json {{{");
+
+      const script = redactScript
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/gateway-output.json")', `"${gatewayOutput.replace(/\\/g, "\\\\")}"`)
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/mcp-servers.json")', `"${path.join(configDir, "mcp-servers.json").replace(/\\/g, "\\\\")}"`);
+      let tokens;
+      expect(() => {
+        eval(`(function() { ${script}; tokens = extractMCPGatewayTokens(MCP_GATEWAY_CONFIG_PATHS); })()`);
+      }).not.toThrow();
+      expect(tokens).toEqual([]);
+    });
+
+    it("should redact MCP gateway token from agent-stdio.log in main()", async () => {
+      const configDir = path.join(tempDir, "mcp-config");
+      fs.mkdirSync(configDir, { recursive: true });
+      const gatewayOutput = path.join(configDir, "gateway-output.json");
+      const gatewayToken = "super-secret-gateway-token-98765";
+      fs.writeFileSync(
+        gatewayOutput,
+        JSON.stringify({
+          mcpServers: {
+            github: { type: "http", url: "http://host.docker.internal:8080/mcp/github", headers: { Authorization: gatewayToken } },
+          },
+        })
+      );
+
+      // Write a log file that contains the gateway token (simulating the leak)
+      const logFile = path.join(tempDir, "agent-stdio.log");
+      fs.writeFileSync(logFile, `{"type":"tool_result","content":"Authorization: ${gatewayToken}"}`);
+
+      let modifiedScript = redactScript
+        .replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`)
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/gateway-output.json")', `"${gatewayOutput.replace(/\\/g, "\\\\")}"`)
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/mcp-servers.json")', `"${path.join(configDir, "mcp-servers.json").replace(/\\/g, "\\\\")}"`);
+
+      await eval(`(async () => { ${modifiedScript}; await main(); })()`);
+
+      const redacted = fs.readFileSync(logFile, "utf8");
+      expect(redacted).not.toContain(gatewayToken);
+      expect(redacted).toContain("***REDACTED***");
+    });
+  });
 });

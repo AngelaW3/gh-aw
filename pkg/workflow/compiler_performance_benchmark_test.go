@@ -21,10 +21,8 @@ func BenchmarkCompileSimpleWorkflow(b *testing.B) {
 on: issues
 permissions:
   contents: read
-  issues: write
+  issues: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 tools:
   bash: ["echo", "cat"]
 timeout-minutes: 5
@@ -32,7 +30,7 @@ timeout-minutes: 5
 
 # Simple Issue Handler
 
-Analyze the issue: ${{ needs.activation.outputs.text }}
+Analyze the issue: ${{ steps.sanitized.outputs.text }}
 `
 
 	testFile := filepath.Join(tmpDir, "simple.md")
@@ -40,11 +38,16 @@ Analyze the issue: ${{ needs.activation.outputs.text }}
 		b.Fatal(err)
 	}
 
-	compiler := NewCompiler()
+	compiler := NewCompiler(WithNoEmit(true))
+	compiler.SetQuiet(true)
+	compiler.SetApprove(true)
+
+	// Warm up: run once before timing to prime one-time caches (schema compilation, etc.)
+	_ = compiler.CompileWorkflow(testFile)
 
 	b.ResetTimer()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_ = compiler.CompileWorkflow(testFile)
 	}
 }
@@ -64,24 +67,22 @@ on:
     types: [opened, synchronize, reopened]
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
-engine:
-  id: copilot
-  max-turns: 5
-mcp-servers:
+  issues: read
+  pull-requests: read
+  actions: read
+engine: copilot
+tools:
   github:
     mode: remote
     toolsets: [default, actions]
-network:
-  allowed:
-    - defaults
-    - python
-tools:
   edit:
   bash:
     - "git status"
     - "git diff"
+network:
+  allowed:
+    - defaults
+    - python
 safe-outputs:
   create-pull-request:
     title-prefix: "[ai] "
@@ -101,11 +102,14 @@ Review the pull request: ${{ github.event.pull_request.number }}
 		b.Fatal(err)
 	}
 
-	compiler := NewCompiler()
+	compiler := NewCompiler(WithNoEmit(true))
+
+	// Warm up: run once before timing to prime one-time caches (schema compilation, etc.)
+	_ = compiler.CompileWorkflow(testFile)
 
 	b.ResetTimer()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_ = compiler.CompileWorkflow(testFile)
 	}
 }
@@ -123,20 +127,18 @@ func BenchmarkCompileMCPWorkflow(b *testing.B) {
 on: pull_request
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: read
+  actions: read
 engine: copilot
-features:
-  dangerous-permissions-write: true
-mcp-servers:
+tools:
   github:
     mode: remote
     toolsets: [default, actions, discussions]
   playwright:
-    container: "mcr.microsoft.com/playwright:v1.41.0"
-    allowed-domains: ["github.com"]
+    mode: cli
+    version: "v1.41.0"
   cache-memory:
     key: pr-${{ github.run_id }}
-tools:
   edit:
   bash: ["git status", "git diff"]
 timeout-minutes: 15
@@ -152,11 +154,14 @@ Review and test the pull request with multiple tools.
 		b.Fatal(err)
 	}
 
-	compiler := NewCompiler()
+	compiler := NewCompiler(WithNoEmit(true))
+
+	// Warm up: run once before timing to prime one-time caches (schema compilation, etc.)
+	_ = compiler.CompileWorkflow(testFile)
 
 	b.ResetTimer()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_ = compiler.CompileWorkflow(testFile)
 	}
 }
@@ -176,19 +181,17 @@ on:
     types: [opened, synchronize]
 permissions:
   contents: read
-  pull-requests: write
+  issues: read
+  pull-requests: read
 engine: copilot
-features:
-  dangerous-permissions-write: true
-mcp-servers:
+tools:
   github:
     mode: remote
     toolsets: [default]
-network:
-  allowed: [defaults]
-tools:
   edit:
   bash: ["git status"]
+network:
+  allowed: [defaults]
 safe-outputs:
   add-comment:
     max: 2
@@ -205,13 +208,14 @@ Standard workflow for memory profiling.
 		b.Fatal(err)
 	}
 
-	compiler := NewCompiler()
+	compiler := NewCompiler(WithNoEmit(true))
+
+	// Warm up: run once before timing to prime one-time caches (schema compilation, etc.)
+	_ = compiler.CompileWorkflow(testFile)
 
 	b.ResetTimer()
 	b.ReportAllocs()
-
-	// Track memory allocations
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_ = compiler.CompileWorkflow(testFile)
 	}
 }
@@ -228,10 +232,8 @@ func BenchmarkParseWorkflow(b *testing.B) {
 on: issues
 permissions:
   contents: read
-  issues: write
+  issues: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 tools:
   bash: ["echo"]
 ---
@@ -248,9 +250,12 @@ Test parsing performance.
 
 	compiler := NewCompiler()
 
+	// Warm up: run once before timing to prime one-time caches (schema compilation, etc.)
+	_, _ = compiler.ParseWorkflowFile(testFile)
+
 	b.ResetTimer()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = compiler.ParseWorkflowFile(testFile)
 	}
 }
@@ -267,17 +272,15 @@ func BenchmarkValidation(b *testing.B) {
 on: pull_request
 permissions:
   contents: read
-  pull-requests: write
+  issues: read
+  pull-requests: read
 engine: copilot
-features:
-  dangerous-permissions-write: true
-mcp-servers:
+tools:
   github:
     mode: remote
     toolsets: [default]
-strict: true
-tools:
   bash: ["git status"]
+strict: true
 timeout-minutes: 10
 ---
 
@@ -291,13 +294,26 @@ Test validation performance.
 		b.Fatal(err)
 	}
 
-	compiler := NewCompiler()
+	compiler := NewCompiler(WithNoEmit(true))
 	compiler.SetStrictMode(true)
+	compiler.SetQuiet(true)
+
+	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	// Warm up: run once before timing to prime one-time caches (schema compilation, etc.)
+	if err := compiler.validateWorkflowData(workflowData, testFile); err != nil {
+		b.Fatal(err)
+	}
 
 	b.ResetTimer()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		_ = compiler.CompileWorkflow(testFile)
+	for b.Loop() {
+		if err := compiler.validateWorkflowData(workflowData, testFile); err != nil {
+			b.Fatalf("validateWorkflowData failed: %v", err)
+		}
 	}
 }
 
@@ -328,12 +344,16 @@ Test YAML generation.
 		b.Fatal(err)
 	}
 
-	compiler := NewCompiler()
-	compiler.SetNoEmit(true)
+	compiler := NewCompiler(WithNoEmit(true))
+	compiler.SetQuiet(true)
+	compiler.SetApprove(true)
+
+	// Warm up: run once before timing to prime one-time caches (schema compilation, etc.)
+	_ = compiler.CompileWorkflow(testFile)
 
 	b.ResetTimer()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_ = compiler.CompileWorkflow(testFile)
 	}
 }

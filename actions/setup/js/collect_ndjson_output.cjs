@@ -2,8 +2,12 @@
 /// <reference types="@actions/github-script" />
 
 const { getErrorMessage } = require("./error_helpers.cjs");
-const { repairJson } = require("./json_repair_helpers.cjs");
+const { repairJson, sanitizePrototypePollution } = require("./json_repair_helpers.cjs");
 const { AGENT_OUTPUT_FILENAME, TMP_GH_AW_PATH } = require("./constants.cjs");
+const { ERR_API, ERR_PARSE } = require("./error_codes.cjs");
+const { isPayloadUserBot } = require("./resolve_mentions.cjs");
+const { parseIntTemplatable } = require("./templatable.cjs");
+const { parseAllowedRepos, validateTargetRepo } = require("./repo_helpers.cjs");
 
 async function main() {
   try {
@@ -13,7 +17,7 @@ async function main() {
     const { resolveAllowedMentionsFromPayload } = require("./resolve_mentions_from_payload.cjs");
 
     // Load validation config from file and set it in environment for the validator to read
-    const validationConfigPath = process.env.GH_AW_VALIDATION_CONFIG_PATH || "/opt/gh-aw/safeoutputs/validation.json";
+    const validationConfigPath = process.env.GH_AW_VALIDATION_CONFIG_PATH || `${process.env.RUNNER_TEMP}/gh-aw/safeoutputs/validation.json`;
     let validationConfig = null;
     try {
       if (fs.existsSync(validationConfigPath)) {
@@ -33,6 +37,10 @@ async function main() {
     // Resolve allowed mentions for the output collector
     // This determines which @mentions are allowed in the agent output
     const allowedMentions = await resolveAllowedMentionsFromPayload(context, github, core, mentionsConfig);
+
+    // maxBotMentions is populated after safeOutputsConfig is read below
+    /** @type {number | undefined} */
+    let maxBotMentions;
 
     function validateFieldWithInputSchema(value, fieldName, inputSchema, lineNum) {
       if (inputSchema.required && (value === undefined || value === null)) {
@@ -57,7 +65,7 @@ async function main() {
               error: `Line ${lineNum}: ${fieldName} must be a string`,
             };
           }
-          normalizedValue = sanitizeContent(value, { allowedAliases: allowedMentions });
+          normalizedValue = sanitizeContent(value, { allowedAliases: allowedMentions, maxBotMentions });
           break;
         case "boolean":
           if (typeof value !== "boolean") {
@@ -88,11 +96,11 @@ async function main() {
               error: `Line ${lineNum}: ${fieldName} must be one of: ${inputSchema.options.join(", ")}`,
             };
           }
-          normalizedValue = sanitizeContent(value, { allowedAliases: allowedMentions });
+          normalizedValue = sanitizeContent(value, { allowedAliases: allowedMentions, maxBotMentions });
           break;
         default:
           if (typeof value === "string") {
-            normalizedValue = sanitizeContent(value, { allowedAliases: allowedMentions });
+            normalizedValue = sanitizeContent(value, { allowedAliases: allowedMentions, maxBotMentions });
           }
           break;
       }
@@ -128,22 +136,26 @@ async function main() {
     }
     function parseJsonWithRepair(jsonStr) {
       try {
-        return JSON.parse(jsonStr);
+        const parsed = JSON.parse(jsonStr);
+        // Sanitize the parsed object to prevent prototype pollution
+        return sanitizePrototypePollution(parsed);
       } catch (originalError) {
         try {
           const repairedJson = repairJson(jsonStr);
-          return JSON.parse(repairedJson);
+          const parsed = JSON.parse(repairedJson);
+          // Sanitize the parsed object to prevent prototype pollution
+          return sanitizePrototypePollution(parsed);
         } catch (repairError) {
           core.info(`invalid input json: ${jsonStr}`);
           const originalMsg = originalError instanceof Error ? originalError.message : String(originalError);
           const repairMsg = repairError instanceof Error ? repairError.message : String(repairError);
-          throw new Error(`JSON parsing failed. Original: ${originalMsg}. After attempted repair: ${repairMsg}`);
+          throw new Error(`${ERR_PARSE}: JSON parsing failed. Original: ${originalMsg}. After attempted repair: ${repairMsg}`);
         }
       }
     }
     const outputFile = process.env.GH_AW_SAFE_OUTPUTS;
     // Read config from file instead of environment variable
-    const configPath = process.env.GH_AW_SAFE_OUTPUTS_CONFIG_PATH || "/opt/gh-aw/safeoutputs/config.json";
+    const configPath = process.env.GH_AW_SAFE_OUTPUTS_CONFIG_PATH || `${process.env.RUNNER_TEMP}/gh-aw/safeoutputs/config.json`;
     let safeOutputsConfig;
     core.info(`[INGESTION] Reading config from: ${configPath}`);
     try {
@@ -163,11 +175,30 @@ async function main() {
     if (!outputFile) {
       core.info("GH_AW_SAFE_OUTPUTS not set, no output to collect");
       core.setOutput("output", "");
+      core.setOutput("output_types", "");
+      core.setOutput("has_patch", "false");
       return;
     }
     if (!fs.existsSync(outputFile)) {
-      core.info(`Output file does not exist: ${outputFile}`);
-      core.setOutput("output", "");
+      core.info(`Output file does not exist: ${outputFile} — no safe-output items were emitted; treating as empty collection (graceful no-op)`);
+      const emptyOutput = { items: [], errors: [] };
+      const emptyOutputJson = JSON.stringify(emptyOutput);
+      // Write agent_output.json for consistent downstream handling so the safe_outputs job
+      // always finds a valid (empty) collection file even when the agent emitted nothing.
+      try {
+        fs.mkdirSync(TMP_GH_AW_PATH, { recursive: true });
+        const agentOutputFile = require("path").join(TMP_GH_AW_PATH, AGENT_OUTPUT_FILENAME);
+        fs.writeFileSync(agentOutputFile, emptyOutputJson, "utf8");
+        core.info(`Stored empty collection to: ${agentOutputFile}`);
+        core.exportVariable("GH_AW_AGENT_OUTPUT", agentOutputFile);
+      } catch (writeError) {
+        core.error(`Failed to write empty agent output file: ${getErrorMessage(writeError)}`);
+      }
+      // Always set the step output even if the artifact write failed;
+      // downstream steps reading GH_AW_AGENT_OUTPUT must handle the var being absent.
+      core.setOutput("output", emptyOutputJson);
+      core.setOutput("output_types", "");
+      core.setOutput("has_patch", "false");
       return;
     }
     const outputContent = fs.readFileSync(outputFile, "utf8");
@@ -185,6 +216,13 @@ async function main() {
         expectedOutputTypes = Object.fromEntries(Object.entries(safeOutputsConfig).map(([key, value]) => [key.replace(/-/g, "_"), value]));
         core.info(`[INGESTION] Expected output types after normalization: ${JSON.stringify(Object.keys(expectedOutputTypes))}`);
         core.info(`[INGESTION] Expected output types full config: ${JSON.stringify(expectedOutputTypes)}`);
+        // Extract max-bot-mentions from config (defaults to undefined, using neutralizeBotTriggers default)
+        const rawMaxBotMentions = parseIntTemplatable(expectedOutputTypes.max_bot_mentions, 0);
+        if (rawMaxBotMentions > 0) {
+          maxBotMentions = rawMaxBotMentions;
+        }
+        // Remove global config keys so they are not treated as valid output types
+        delete expectedOutputTypes.max_bot_mentions;
       } catch (error) {
         const errorMsg = getErrorMessage(error);
         core.info(`Warning: Could not parse safe-outputs config: ${errorMsg}`);
@@ -194,6 +232,61 @@ async function main() {
     // CRITICAL: This expects one JSON object per line. If JSON is formatted with
     // indentation/pretty-printing, parsing will fail.
     const lines = outputContent.trim().split("\n");
+
+    // Resolve allowed repos for cross-repo targeting validation in the pre-scan loop.
+    // The triggering repository is always allowed; additional repos come from config.
+    const defaultTargetRepo = `${context.repo.owner}/${context.repo.repo}`;
+    const allowedRepos = parseAllowedRepos(safeOutputsConfig?.allowed_repos || safeOutputsConfig?.["allowed-repos"]);
+
+    // Pre-scan: collect target issue authors from add_comment items with explicit item_number
+    // so they are included in the first sanitization pass.
+    // We do this before the main loop so the allowed mentions array can be extended.
+    for (const line of lines) {
+      const trimmedLine = line.trim();
+      if (!trimmedLine) continue;
+      try {
+        const preview = JSON.parse(trimmedLine);
+        const previewType = (preview?.type || "").replace(/-/g, "_");
+        if (previewType === "add_comment" && preview.item_number != null && typeof preview.item_number === "number") {
+          // Determine which repo to query (use explicit repo field or fall back to triggering repo)
+          let targetOwner = context.repo.owner;
+          let targetRepo = context.repo.repo;
+          if (typeof preview.repo === "string") {
+            const candidateRepo = preview.repo.trim();
+            if (candidateRepo.includes("/")) {
+              // Validate the user-supplied repo against allowedRepos before making API calls
+              const repoValidation = validateTargetRepo(candidateRepo, defaultTargetRepo, allowedRepos);
+              if (repoValidation.valid) {
+                const parts = candidateRepo.split("/");
+                targetOwner = parts[0];
+                targetRepo = parts[1];
+              } else {
+                core.info(`[MENTIONS] Skipping cross-repo mention lookup for '${candidateRepo}': ${repoValidation.error}`);
+              }
+            }
+          }
+          try {
+            const { data: issueData } = await github.rest.issues.get({
+              owner: targetOwner,
+              repo: targetRepo,
+              issue_number: preview.item_number,
+            });
+            if (issueData.user?.login && !isPayloadUserBot(issueData.user)) {
+              const issueAuthor = issueData.user.login;
+              if (!allowedMentions.some(m => m.toLowerCase() === issueAuthor.toLowerCase())) {
+                allowedMentions.push(issueAuthor);
+                core.info(`[MENTIONS] Added target issue #${preview.item_number} author '${issueAuthor}' to allowed mentions`);
+              }
+            }
+          } catch (fetchErr) {
+            core.info(`[MENTIONS] Could not fetch issue #${preview.item_number} author for mention allowlist: ${getErrorMessage(fetchErr)}`);
+          }
+        }
+      } catch {
+        // Ignore parse errors - main loop will report them
+      }
+    }
+
     const parsedItems = [];
     const errors = [];
     for (let i = 0; i < lines.length; i++) {
@@ -229,17 +322,26 @@ async function main() {
         }
         core.info(`Line ${i + 1}: type '${itemType}'`);
 
+        const typeConfig = expectedOutputTypes[itemType];
+        const normalizeIssueClosingKeywords = typeConfig !== null && typeof typeConfig === "object" && typeConfig.normalize_closing_keywords === true;
+
         // Use the validation engine to validate the item
         if (hasValidationConfig(itemType)) {
-          const validationResult = validateItem(item, itemType, i + 1, { allowedAliases: allowedMentions });
+          const validationResult = validateItem(item, itemType, i + 1, {
+            allowedAliases: allowedMentions,
+            maxBotMentions,
+            normalizeIssueClosingKeywords,
+          });
           if (!validationResult.isValid) {
             if (validationResult.error) {
               errors.push(validationResult.error);
             }
             continue;
           }
-          // Update item with normalized values
-          Object.assign(item, validationResult.normalizedItem);
+          // Use the normalized item (with sanitized/validated fields) rather
+          // than the raw input, so downstream consumers see the canonical form.
+          core.info(`Line ${i + 1}: Valid ${itemType} item`);
+          parsedItems.push(validationResult.normalizedItem);
         } else {
           // Fall back to validateItemWithSafeJobConfig for unknown types
           const jobOutputType = expectedOutputTypes[itemType];
@@ -256,10 +358,9 @@ async function main() {
             }
             Object.assign(item, validation.normalizedItem);
           }
+          core.info(`Line ${i + 1}: Valid ${itemType} item`);
+          parsedItems.push(item);
         }
-
-        core.info(`Line ${i + 1}: Valid ${itemType} item`);
-        parsedItems.push(item);
       } catch (error) {
         const errorMsg = getErrorMessage(error);
         errors.push(`Line ${i + 1}: Invalid JSON - ${errorMsg}`);
@@ -301,10 +402,30 @@ async function main() {
     core.info(`output_types: ${outputTypes.join(", ")}`);
     core.setOutput("output_types", outputTypes.join(","));
 
-    // Check if patch file exists for detection job conditional
-    const patchPath = "/tmp/gh-aw/aw.patch";
-    const hasPatch = fs.existsSync(patchPath);
-    core.info(`Patch file ${hasPatch ? "exists" : "does not exist"} at: ${patchPath}`);
+    // Check if any patch or bundle files exist for detection job conditional
+    // Patches are named aw-{branch}.patch (format-patch transport, one per branch)
+    // Bundles are named aw-{branch}.bundle (git bundle transport, preserves merge topology)
+    const patchDir = "/tmp/gh-aw";
+    let hasPatch = false;
+    const patchFiles = [];
+    try {
+      if (fs.existsSync(patchDir)) {
+        const dirEntries = fs.readdirSync(patchDir);
+        for (const entry of dirEntries) {
+          if (/^aw-.+\.(patch|bundle)$/.test(entry)) {
+            patchFiles.push(entry);
+            hasPatch = true;
+          }
+        }
+      }
+    } catch {
+      // If we can't read the directory, assume no patch
+    }
+    if (hasPatch) {
+      core.info(`Found ${patchFiles.length} patch/bundle file(s): ${patchFiles.join(", ")}`);
+    } else {
+      core.info(`No patch or bundle files found in: ${patchDir}`);
+    }
 
     // Check if allow-empty is enabled for create_pull_request (reuse already loaded config)
     let allowEmptyPR = false;
@@ -330,7 +451,11 @@ async function main() {
     if (error instanceof Error && error.stack) {
       core.error(`Stack trace: ${error.stack}`);
     }
-    core.setFailed(`Agent output ingestion failed: ${errorMsg}`);
+    // Set outputs to empty/false even on error to ensure they are always defined
+    core.setOutput("output", "");
+    core.setOutput("output_types", "");
+    core.setOutput("has_patch", "false");
+    core.setFailed(`${ERR_API}: Agent output ingestion failed: ${errorMsg}`);
     throw error;
   }
 }

@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/github/gh-aw/pkg/constants"
 )
@@ -74,8 +76,8 @@ This should inherit the engine from the included file.
 	lockStr := string(lockContent)
 
 	// Should contain references to codex installation and execution
-	if !strings.Contains(lockStr, "Install Codex") {
-		t.Error("Expected lock file to contain 'Install Codex' step")
+	if !strings.Contains(lockStr, "Install Codex CLI") {
+		t.Error("Expected lock file to contain 'Install Codex CLI' step")
 	}
 	if !strings.Contains(lockStr, "codex") || !strings.Contains(lockStr, "exec") {
 		t.Error("Expected lock file to contain 'codex exec' command")
@@ -251,7 +253,7 @@ This should use the default engine.
 	lockStr := string(lockContent)
 
 	// Should contain references to copilot CLI (default engine) using install script wrapper
-	if !strings.Contains(lockStr, "/opt/gh-aw/actions/install_copilot_cli.sh") {
+	if !strings.Contains(lockStr, "${RUNNER_TEMP}/gh-aw/actions/install_copilot_cli.sh") {
 		t.Error("Expected lock file to contain copilot CLI installation using install script wrapper")
 	}
 
@@ -303,8 +305,8 @@ This workflow specifies claude engine directly without any includes.
 	if !strings.Contains(lockStr, "claude --print") {
 		t.Error("Expected lock file to contain claude command reference")
 	}
-	if !strings.Contains(lockStr, "npm install -g --silent @anthropic-ai/claude-code") {
-		t.Error("Expected lock file to contain npm install command")
+	if !strings.Contains(lockStr, "npm install -g @anthropic-ai/claude-code") {
+		t.Error("Expected lock file to contain npm install command (without --ignore-scripts)")
 	}
 }
 
@@ -377,7 +379,7 @@ This should fail due to multiple engine specifications in includes.
 	}
 }
 
-// TestImportedEngineWithCustomSteps tests importing a custom engine configuration with steps
+// TestImportedEngineWithCustomSteps tests importing a codex engine configuration with top-level steps
 func TestImportedEngineWithCustomSteps(t *testing.T) {
 	// Create temporary directory for test files
 	tmpDir := testutil.TempDir(t, "test-*")
@@ -387,20 +389,20 @@ func TestImportedEngineWithCustomSteps(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Create shared file with custom engine and steps
+	// Create shared file with codex engine and top-level steps
 	sharedContent := `---
 engine:
-  id: custom
-  steps:
-    - name: Run AI Inference
-      uses: actions/ai-inference@v1
-      with:
-        prompt-file: ${{ env.GH_AW_PROMPT }}
-        model: gpt-4o-mini
+  id: codex
+steps:
+  - name: Run AI Inference
+    uses: actions/ai-inference@v1
+    with:
+      prompt-file: ${{ env.GH_AW_PROMPT }}
+      model: gpt-4o-mini
 ---
 
 <!--
-This shared configuration sets up a custom agentic engine using GitHub's AI inference action.
+This shared configuration sets up a codex agentic engine using GitHub's AI inference action.
 -->
 `
 	sharedFile := filepath.Join(sharedDir, "actions-ai-inference.md")
@@ -410,7 +412,7 @@ This shared configuration sets up a custom agentic engine using GitHub's AI infe
 
 	// Create main workflow that imports the shared engine config
 	mainContent := `---
-name: Test Imported Custom Engine
+name: Test Imported Codex Engine
 on:
   issues:
     types: [opened]
@@ -425,7 +427,7 @@ imports:
 
 # Test Workflow
 
-This workflow imports a custom engine with steps.
+This workflow imports a codex engine with steps.
 `
 	mainFile := filepath.Join(workflowsDir, "test-imported-engine.md")
 	if err := os.WriteFile(mainFile, []byte(mainContent), 0644); err != nil {
@@ -445,7 +447,7 @@ This workflow imports a custom engine with steps.
 		t.Fatal("Expected lock file to be created")
 	}
 
-	// Verify lock file contains the custom step
+	// Verify lock file contains the codex step
 	lockContent, err := os.ReadFile(lockFile)
 	if err != nil {
 		t.Fatal(err)
@@ -469,7 +471,7 @@ This workflow imports a custom engine with steps.
 	}
 }
 
-// TestImportedEngineWithEnvVars tests importing an engine configuration with environment variables
+// TestImportedEngineWithEnvVars tests importing a codex engine configuration with environment variables
 func TestImportedEngineWithEnvVars(t *testing.T) {
 	// Create temporary directory for test files
 	tmpDir := testutil.TempDir(t, "test-*")
@@ -479,21 +481,18 @@ func TestImportedEngineWithEnvVars(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Create shared file with custom engine, steps, and env vars
+	// Create shared file with codex engine and env vars
 	sharedContent := `---
 engine:
-  id: custom
+  id: codex
   env:
     CUSTOM_VAR: "test-value"
     ANOTHER_VAR: "another-value"
-  steps:
-    - name: Test Step
-      run: echo "Testing with env vars"
 ---
 
 # Shared Config
 `
-	sharedFile := filepath.Join(sharedDir, "custom-with-env.md")
+	sharedFile := filepath.Join(sharedDir, "codex-with-env.md")
 	if err := os.WriteFile(sharedFile, []byte(sharedContent), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -503,12 +502,12 @@ engine:
 name: Test Imported Engine With Env
 on: push
 imports:
-  - shared/custom-with-env.md
+  - shared/codex-with-env.md
 ---
 
 # Test Workflow
 
-This workflow imports a custom engine with env vars.
+This workflow imports a codex engine with env vars.
 `
 	mainFile := filepath.Join(workflowsDir, "test-env.md")
 	if err := os.WriteFile(mainFile, []byte(mainContent), 0644); err != nil {
@@ -549,41 +548,37 @@ func TestExtractEngineConfigFromJSON(t *testing.T) {
 	compiler := NewCompiler()
 
 	tests := []struct {
-		name          string
-		engineJSON    string
-		expectedID    string
-		expectedSteps int
-		expectedEnv   map[string]string
-		expectError   bool
+		name        string
+		engineJSON  string
+		expectedID  string
+		expectedEnv map[string]string
+		expectError bool
 	}{
 		{
-			name:          "simple string engine",
-			engineJSON:    `"claude"`,
-			expectedID:    "claude",
-			expectedSteps: 0,
-			expectError:   false,
+			name:        "simple string engine",
+			engineJSON:  `"claude"`,
+			expectedID:  "claude",
+			expectError: false,
 		},
 		{
-			name:          "object with id only",
-			engineJSON:    `{"id": "custom"}`,
-			expectedID:    "custom",
-			expectedSteps: 0,
-			expectError:   false,
+			name:        "object with id only",
+			engineJSON:  `{"id": "codex"}`,
+			expectedID:  "codex",
+			expectError: false,
 		},
 		{
-			name:          "custom engine with steps",
-			engineJSON:    `{"id": "custom", "steps": [{"name": "Test", "run": "echo test"}]}`,
-			expectedID:    "custom",
-			expectedSteps: 1,
-			expectError:   false,
+			name:        "codex engine with env vars",
+			engineJSON:  `{"id": "codex", "env": {"VAR1": "value1", "VAR2": "value2"}}`,
+			expectedID:  "codex",
+			expectedEnv: map[string]string{"VAR1": "value1", "VAR2": "value2"},
+			expectError: false,
 		},
 		{
-			name:          "custom engine with env vars",
-			engineJSON:    `{"id": "custom", "env": {"VAR1": "value1", "VAR2": "value2"}, "steps": [{"name": "Test", "run": "echo test"}]}`,
-			expectedID:    "custom",
-			expectedSteps: 1,
-			expectedEnv:   map[string]string{"VAR1": "value1", "VAR2": "value2"},
-			expectError:   false,
+			name:        "codex engine with non-string scalar env vars",
+			engineJSON:  `{"id": "codex", "env": {"STRING_VAR": "value1", "INT_VAR": 1, "FLOAT_VAR": 1000, "LARGE_FLOAT_VAR": 1000000, "BOOL_VAR": true}}`,
+			expectedID:  "codex",
+			expectedEnv: map[string]string{"STRING_VAR": "value1", "INT_VAR": "1", "FLOAT_VAR": "1000", "LARGE_FLOAT_VAR": "1000000", "BOOL_VAR": "true"},
+			expectError: false,
 		},
 		{
 			name:        "invalid JSON",
@@ -628,10 +623,6 @@ func TestExtractEngineConfigFromJSON(t *testing.T) {
 				t.Errorf("Expected ID %q, got %q", tt.expectedID, config.ID)
 			}
 
-			if len(config.Steps) != tt.expectedSteps {
-				t.Errorf("Expected %d steps, got %d", tt.expectedSteps, len(config.Steps))
-			}
-
 			if tt.expectedEnv != nil {
 				if config.Env == nil {
 					t.Error("Expected env vars but got nil")
@@ -647,4 +638,67 @@ func TestExtractEngineConfigFromJSON(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestImportedInlineEngineDefinition tests that an inline engine definition
+// (engine.runtime sub-object) in a shared/imported workflow is correctly
+// validated and registered when the importing workflow compiles.
+func TestImportedInlineEngineDefinition(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-inline-engine-import-*")
+	workflowsDir := filepath.Join(tmpDir, constants.GetWorkflowDir())
+	sharedDir := filepath.Join(workflowsDir, "shared")
+	require.NoError(t, os.MkdirAll(sharedDir, 0755))
+
+	// Shared file defines a custom engine via engine.runtime (inline definition)
+	sharedContent := `---
+engine:
+  runtime:
+    id: codex
+  provider:
+    id: openai
+    auth:
+      secret: CODEX_API_KEY
+---
+
+# Shared custom engine config
+`
+	sharedFile := filepath.Join(sharedDir, "custom-engine.md")
+	require.NoError(t, os.WriteFile(sharedFile, []byte(sharedContent), 0644))
+
+	// Main workflow imports the shared file; it has no engine key of its own
+	mainContent := `---
+name: Test Imported Inline Engine
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+  issues: read
+imports:
+  - shared/custom-engine.md
+---
+
+# Test Workflow
+
+Imports a custom inline engine definition from a shared workflow.
+`
+	mainFile := filepath.Join(workflowsDir, "test-imported-inline-engine.md")
+	require.NoError(t, os.WriteFile(mainFile, []byte(mainContent), 0644))
+
+	compiler := NewCompiler()
+	err := compiler.CompileWorkflow(mainFile)
+	require.NoError(t, err, "compilation should succeed when inline engine is imported from shared workflow")
+
+	lockFile := filepath.Join(workflowsDir, "test-imported-inline-engine.lock.yml")
+	lockContent, err := os.ReadFile(lockFile)
+	require.NoError(t, err, "lock file should be created")
+
+	// Lock file should reference codex execution (inline definition resolved to codex runtime)
+	lockStr := string(lockContent)
+	assert.Contains(t, lockStr, "Install Codex CLI",
+		"lock file should contain Codex installation step")
+	assert.Contains(t, lockStr, `GH_AW_INFO_ENGINE_ID: "codex"`,
+		"lock file should set engine ID to codex")
+	assert.Contains(t, lockStr, "codex exec${",
+		"lock file should contain codex exec invocation")
 }

@@ -2,6 +2,7 @@ package parser
 
 import (
 	"encoding/json"
+	"maps"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
@@ -12,10 +13,10 @@ var contentExtractorLog = logger.New("parser:content_extractor")
 
 // extractToolsFromContent extracts tools and mcp-servers sections from frontmatter as JSON string
 func extractToolsFromContent(content string) (string, error) {
-	log.Printf("Extracting tools from content: size=%d bytes", len(content))
+	parserLog.Printf("Extracting tools from content: size=%d bytes", len(content))
 	result, err := ExtractFrontmatterFromContent(content)
 	if err != nil {
-		log.Printf("Failed to extract frontmatter: %v", err)
+		parserLog.Printf("Failed to extract frontmatter: %v", err)
 		return "{}", nil // Return empty object on error to match bash behavior
 	}
 
@@ -26,9 +27,7 @@ func extractToolsFromContent(content string) (string, error) {
 	mergeField := func(fieldName string) {
 		if fieldValue, exists := result.Frontmatter[fieldName]; exists {
 			if fieldMap, ok := fieldValue.(map[string]any); ok {
-				for key, value := range fieldMap {
-					extracted[key] = value
-				}
+				maps.Copy(extracted, fieldMap)
 			}
 		}
 	}
@@ -41,11 +40,11 @@ func extractToolsFromContent(content string) (string, error) {
 
 	// If nothing was extracted, return empty object
 	if len(extracted) == 0 {
-		log.Print("No tools or mcp-servers found in content")
+		parserLog.Print("No tools or mcp-servers found in content")
 		return "{}", nil
 	}
 
-	log.Printf("Extracted %d tool/server configurations", len(extracted))
+	parserLog.Printf("Extracted %d tool/server configurations", len(extracted))
 	// Convert to JSON string
 	extractedJSON, err := json.Marshal(extracted)
 	if err != nil {
@@ -55,131 +54,43 @@ func extractToolsFromContent(content string) (string, error) {
 	return strings.TrimSpace(string(extractedJSON)), nil
 }
 
-// extractSafeOutputsFromContent extracts safe-outputs section from frontmatter as JSON string
-func extractSafeOutputsFromContent(content string) (string, error) {
-	contentExtractorLog.Print("Extracting safe-outputs from content")
-	return extractFrontmatterField(content, "safe-outputs", "{}")
-}
+// extractToolsFromFrontmatter extracts tools and mcp-servers sections from an already-parsed
+// frontmatter map as a JSON string. This avoids re-parsing YAML when the frontmatter has
+// already been parsed, which is the common case for imported files (both builtin and local).
+func extractToolsFromFrontmatter(frontmatter map[string]any) (string, error) {
+	// Create a map to hold the merged result
+	extracted := make(map[string]any)
 
-// extractSafeInputsFromContent extracts safe-inputs section from frontmatter as JSON string
-func extractSafeInputsFromContent(content string) (string, error) {
-	return extractFrontmatterField(content, "safe-inputs", "{}")
-}
+	// Helper function to merge a field into extracted map.
+	// Non-map values (e.g. arrays in custom-agent format) are skipped here;
+	// schema validation elsewhere will report them as invalid if appropriate.
+	mergeField := func(fieldName string) {
+		if fieldValue, exists := frontmatter[fieldName]; exists {
+			if fieldMap, ok := fieldValue.(map[string]any); ok {
+				maps.Copy(extracted, fieldMap)
+			}
+		}
+	}
 
-// extractMCPServersFromContent extracts mcp-servers section from frontmatter as JSON string
-func extractMCPServersFromContent(content string) (string, error) {
-	return extractFrontmatterField(content, "mcp-servers", "{}")
-}
+	// Extract and merge tools section (tools are stored as tool_name: tool_config)
+	mergeField("tools")
 
-// extractStepsFromContent extracts steps section from frontmatter as YAML string
-func extractStepsFromContent(content string) (string, error) {
-	result, err := ExtractFrontmatterFromContent(content)
+	// Extract and merge mcp-servers section (mcp-servers are stored as server_name: server_config)
+	mergeField("mcp-servers")
+
+	// If nothing was extracted, return empty object
+	if len(extracted) == 0 {
+		return "{}", nil
+	}
+
+	// Convert to JSON string. On marshal failure, return an empty object to
+	// match the behaviour of extractToolsFromContent (defensive, not a hard error).
+	extractedJSON, err := json.Marshal(extracted)
 	if err != nil {
-		return "", nil // Return empty string on error
+		return "{}", nil
 	}
 
-	// Extract steps section
-	steps, exists := result.Frontmatter["steps"]
-	if !exists {
-		return "", nil
-	}
-
-	// Convert to YAML string (similar to how CustomSteps are handled in compiler)
-	stepsYAML, err := yaml.Marshal(steps)
-	if err != nil {
-		return "", nil
-	}
-
-	return strings.TrimSpace(string(stepsYAML)), nil
-}
-
-// extractEngineFromContent extracts engine section from frontmatter as JSON string
-func extractEngineFromContent(content string) (string, error) {
-	return extractFrontmatterField(content, "engine", "")
-}
-
-// extractRuntimesFromContent extracts runtimes section from frontmatter as JSON string
-func extractRuntimesFromContent(content string) (string, error) {
-	return extractFrontmatterField(content, "runtimes", "{}")
-}
-
-// extractServicesFromContent extracts services section from frontmatter as YAML string
-func extractServicesFromContent(content string) (string, error) {
-	result, err := ExtractFrontmatterFromContent(content)
-	if err != nil {
-		return "", nil // Return empty string on error
-	}
-
-	// Extract services section
-	services, exists := result.Frontmatter["services"]
-	if !exists {
-		return "", nil
-	}
-
-	// Convert to YAML string (similar to how steps are handled)
-	servicesYAML, err := yaml.Marshal(services)
-	if err != nil {
-		return "", nil
-	}
-
-	return strings.TrimSpace(string(servicesYAML)), nil
-}
-
-// extractNetworkFromContent extracts network section from frontmatter as JSON string
-func extractNetworkFromContent(content string) (string, error) {
-	return extractFrontmatterField(content, "network", "{}")
-}
-
-// ExtractPermissionsFromContent extracts permissions section from frontmatter as JSON string
-func ExtractPermissionsFromContent(content string) (string, error) {
-	return extractFrontmatterField(content, "permissions", "{}")
-}
-
-// extractSecretMaskingFromContent extracts secret-masking section from frontmatter as JSON string
-func extractSecretMaskingFromContent(content string) (string, error) {
-	return extractFrontmatterField(content, "secret-masking", "{}")
-}
-
-// extractBotsFromContent extracts bots section from frontmatter as JSON string
-func extractBotsFromContent(content string) (string, error) {
-	return extractFrontmatterField(content, "bots", "[]")
-}
-
-// extractPluginsFromContent extracts plugins section from frontmatter as JSON string
-func extractPluginsFromContent(content string) (string, error) {
-	return extractFrontmatterField(content, "plugins", "[]")
-}
-
-// extractPostStepsFromContent extracts post-steps section from frontmatter as YAML string
-func extractPostStepsFromContent(content string) (string, error) {
-	result, err := ExtractFrontmatterFromContent(content)
-	if err != nil {
-		return "", nil // Return empty string on error
-	}
-
-	// Extract post-steps section
-	postSteps, exists := result.Frontmatter["post-steps"]
-	if !exists {
-		return "", nil
-	}
-
-	// Convert to YAML string (similar to how steps are handled)
-	postStepsYAML, err := yaml.Marshal(postSteps)
-	if err != nil {
-		return "", nil
-	}
-
-	return strings.TrimSpace(string(postStepsYAML)), nil
-}
-
-// extractLabelsFromContent extracts labels section from frontmatter as JSON string
-func extractLabelsFromContent(content string) (string, error) {
-	return extractFrontmatterField(content, "labels", "[]")
-}
-
-// extractCacheFromContent extracts cache section from frontmatter as JSON string
-func extractCacheFromContent(content string) (string, error) {
-	return extractFrontmatterField(content, "cache", "{}")
+	return strings.TrimSpace(string(extractedJSON)), nil
 }
 
 // extractFrontmatterField extracts a specific field from frontmatter as JSON string
@@ -191,8 +102,16 @@ func extractFrontmatterField(content, fieldName, emptyValue string) (string, err
 		return emptyValue, nil // Return empty value on error
 	}
 
+	return extractFieldJSONFromMap(result.Frontmatter, fieldName, emptyValue)
+}
+
+// extractFieldJSONFromMap extracts a specific field from an already-parsed frontmatter map as a JSON string.
+// This avoids re-parsing YAML when the frontmatter has already been parsed.
+func extractFieldJSONFromMap(frontmatter map[string]any, fieldName, emptyValue string) (string, error) {
+	contentExtractorLog.Printf("Extracting field from map: %s", fieldName)
+
 	// Extract the requested field
-	fieldValue, exists := result.Frontmatter[fieldName]
+	fieldValue, exists := frontmatter[fieldName]
 	if !exists {
 		contentExtractorLog.Printf("Field %s not found in frontmatter", fieldName)
 		return emptyValue, nil
@@ -207,4 +126,95 @@ func extractFrontmatterField(content, fieldName, emptyValue string) (string, err
 
 	contentExtractorLog.Printf("Successfully extracted field %s: size=%d bytes", fieldName, len(fieldJSON))
 	return strings.TrimSpace(string(fieldJSON)), nil
+}
+
+// extractYAMLFieldFromMap extracts a specific field from an already-parsed frontmatter map as a YAML string.
+// This avoids re-parsing YAML when the frontmatter has already been parsed.
+func extractYAMLFieldFromMap(frontmatter map[string]any, fieldName string) (string, error) {
+	contentExtractorLog.Printf("Extracting YAML field from map: %s", fieldName)
+
+	fieldValue, exists := frontmatter[fieldName]
+	if !exists {
+		return "", nil
+	}
+
+	fieldYAML, err := yaml.Marshal(fieldValue)
+	if err != nil {
+		return "", nil
+	}
+
+	return strings.TrimSpace(string(fieldYAML)), nil
+}
+
+// extractOnSectionFieldFromMap extracts a specific field from the on: section in an already-parsed
+// frontmatter map as a JSON string. This avoids re-parsing YAML when the frontmatter has already been parsed.
+func extractOnSectionFieldFromMap(frontmatter map[string]any, fieldName string) (string, error) {
+	contentExtractorLog.Printf("Extracting on: section field from map: %s", fieldName)
+
+	onValue, exists := frontmatter["on"]
+	if !exists {
+		return "[]", nil
+	}
+
+	onMap, ok := onValue.(map[string]any)
+	if !ok {
+		return "[]", nil
+	}
+
+	fieldValue, exists := onMap[fieldName]
+	if !exists {
+		return "[]", nil
+	}
+
+	var normalizedValue []any
+	switch v := fieldValue.(type) {
+	case string:
+		if v != "" {
+			normalizedValue = []any{v}
+		}
+	case []any:
+		normalizedValue = v
+	case []string:
+		for _, s := range v {
+			normalizedValue = append(normalizedValue, s)
+		}
+	default:
+		return "[]", nil
+	}
+
+	jsonData, err := json.Marshal(normalizedValue)
+	if err != nil {
+		return "[]", nil
+	}
+
+	return string(jsonData), nil
+}
+
+// extractOnSectionAnyFieldFromMap extracts a specific field from the on: section in an already-parsed
+// frontmatter map as a JSON string, handling any value type.
+// This avoids re-parsing YAML when the frontmatter has already been parsed.
+func extractOnSectionAnyFieldFromMap(frontmatter map[string]any, fieldName string) (string, error) {
+	contentExtractorLog.Printf("Extracting on: section field (any) from map: %s", fieldName)
+
+	onValue, exists := frontmatter["on"]
+	if !exists {
+		return "", nil
+	}
+
+	onMap, ok := onValue.(map[string]any)
+	if !ok {
+		return "", nil
+	}
+
+	fieldValue, exists := onMap[fieldName]
+	if !exists {
+		return "", nil
+	}
+
+	jsonData, err := json.Marshal(fieldValue)
+	if err != nil {
+		return "", nil
+	}
+
+	return string(jsonData), nil
 }

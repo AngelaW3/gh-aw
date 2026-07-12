@@ -38,12 +38,14 @@ describe("close_older_issues", () => {
               title: "Weekly Report - 2024-01",
               html_url: "https://github.com/owner/repo/issues/123",
               labels: [],
+              body: "<!-- gh-aw-workflow-id: test-workflow -->",
             },
             {
               number: 124,
               title: "Weekly Report - 2024-02",
               html_url: "https://github.com/owner/repo/issues/124",
               labels: [],
+              body: "<!-- gh-aw-workflow-id: test-workflow -->",
             },
           ],
         },
@@ -69,12 +71,14 @@ describe("close_older_issues", () => {
               title: "Weekly Report - 2024-01",
               html_url: "https://github.com/owner/repo/issues/123",
               labels: [],
+              body: "<!-- gh-aw-workflow-id: test-workflow -->",
             },
             {
               number: 124,
               title: "Weekly Report - 2024-02",
               html_url: "https://github.com/owner/repo/issues/124",
               labels: [],
+              body: "<!-- gh-aw-workflow-id: test-workflow -->",
             },
           ],
         },
@@ -102,6 +106,7 @@ describe("close_older_issues", () => {
               title: "Issue",
               html_url: "https://github.com/owner/repo/issues/123",
               labels: [],
+              body: "<!-- gh-aw-workflow-id: test-workflow -->",
             },
             {
               number: 124,
@@ -109,6 +114,7 @@ describe("close_older_issues", () => {
               html_url: "https://github.com/owner/repo/pull/124",
               labels: [],
               pull_request: {},
+              body: "<!-- gh-aw-workflow-id: test-workflow -->",
             },
           ],
         },
@@ -130,6 +136,178 @@ describe("close_older_issues", () => {
       const results = await searchOlderIssues(mockGithub, "owner", "repo", "test-workflow", 125);
 
       expect(results).toHaveLength(0);
+    });
+
+    it("should exclude issues whose body does not contain the exact marker", async () => {
+      mockGithub.rest.search.issuesAndPullRequests.mockResolvedValue({
+        data: {
+          items: [
+            {
+              number: 123,
+              title: "Matching issue",
+              html_url: "https://github.com/owner/repo/issues/123",
+              labels: [],
+              body: "Some content\n<!-- gh-aw-workflow-id: test-workflow -->",
+            },
+            {
+              number: 124,
+              title: "Substring match - should be excluded",
+              html_url: "https://github.com/owner/repo/issues/124",
+              labels: [],
+              // Body has a related-but-longer workflow ID - GitHub search may match this
+              // but exact filtering should exclude it
+              body: "Some content\n<!-- gh-aw-workflow-id: test-workflow-extended -->",
+            },
+            {
+              number: 125,
+              title: "No marker - should be excluded",
+              html_url: "https://github.com/owner/repo/issues/125",
+              labels: [],
+              body: "Issue without any marker",
+            },
+          ],
+        },
+      });
+
+      const results = await searchOlderIssues(mockGithub, "owner", "repo", "test-workflow", 999);
+
+      expect(results).toHaveLength(1);
+      expect(results[0].number).toBe(123);
+    });
+
+    it("should filter by gh-aw-workflow-call-id when callerWorkflowId is provided", async () => {
+      mockGithub.rest.search.issuesAndPullRequests.mockResolvedValue({
+        data: {
+          items: [
+            {
+              number: 123,
+              title: "Same caller - should be included",
+              html_url: "https://github.com/owner/repo/issues/123",
+              labels: [],
+              body: "<!-- gh-aw-workflow-id: my-reusable-workflow -->\n<!-- gh-aw-workflow-call-id: owner/repo/CallerA -->",
+            },
+            {
+              number: 124,
+              title: "Different caller - should be excluded",
+              html_url: "https://github.com/owner/repo/issues/124",
+              labels: [],
+              // Different caller shares the same reusable workflow-id but has a different call-id
+              body: "<!-- gh-aw-workflow-id: my-reusable-workflow -->\n<!-- gh-aw-workflow-call-id: owner/repo/CallerB -->",
+            },
+            {
+              number: 125,
+              title: "Old issue without call-id - should be excluded",
+              html_url: "https://github.com/owner/repo/issues/125",
+              labels: [],
+              body: "<!-- gh-aw-workflow-id: my-reusable-workflow -->",
+            },
+          ],
+        },
+      });
+
+      const results = await searchOlderIssues(mockGithub, "owner", "repo", "my-reusable-workflow", 999, "owner/repo/CallerA");
+
+      expect(results).toHaveLength(1);
+      expect(results[0].number).toBe(123);
+    });
+
+    it("should use close-key marker as primary search term when closeOlderKey is provided", async () => {
+      mockGithub.rest.search.issuesAndPullRequests.mockResolvedValue({
+        data: {
+          items: [
+            {
+              number: 123,
+              title: "Has close-key marker - should be included",
+              html_url: "https://github.com/owner/repo/issues/123",
+              labels: [],
+              body: "<!-- gh-aw-workflow-id: some-workflow -->\n<!-- gh-aw-close-key: my-stable-key -->",
+            },
+            {
+              number: 124,
+              title: "Missing close-key marker - should be excluded",
+              html_url: "https://github.com/owner/repo/issues/124",
+              labels: [],
+              body: "<!-- gh-aw-workflow-id: some-workflow -->",
+            },
+          ],
+        },
+      });
+
+      const results = await searchOlderIssues(mockGithub, "owner", "repo", "some-workflow", 999, undefined, "my-stable-key");
+
+      expect(results).toHaveLength(1);
+      expect(results[0].number).toBe(123);
+      // Should search by the close-key marker, not the workflow-id marker
+      expect(mockGithub.rest.search.issuesAndPullRequests).toHaveBeenCalledWith({
+        q: 'repo:owner/repo is:issue is:open "gh-aw-close-key: my-stable-key" in:body',
+        per_page: 50,
+      });
+    });
+
+    it("should work with close-key when workflowId is empty", async () => {
+      mockGithub.rest.search.issuesAndPullRequests.mockResolvedValue({
+        data: {
+          items: [
+            {
+              number: 123,
+              title: "Has close-key marker",
+              html_url: "https://github.com/owner/repo/issues/123",
+              labels: [],
+              body: "<!-- gh-aw-close-key: team-report -->",
+            },
+          ],
+        },
+      });
+
+      const results = await searchOlderIssues(mockGithub, "owner", "repo", "", 999, undefined, "team-report");
+
+      expect(results).toHaveLength(1);
+      expect(results[0].number).toBe(123);
+      expect(mockGithub.rest.search.issuesAndPullRequests).toHaveBeenCalledWith({
+        q: 'repo:owner/repo is:issue is:open "gh-aw-close-key: team-report" in:body',
+        per_page: 50,
+      });
+    });
+
+    it("should return empty array when neither workflowId nor closeOlderKey is provided", async () => {
+      const results = await searchOlderIssues(mockGithub, "owner", "repo", "", 999, undefined, undefined);
+
+      expect(results).toHaveLength(0);
+      expect(mockGithub.rest.search.issuesAndPullRequests).not.toHaveBeenCalled();
+    });
+
+    it("should prefer close-key marker over callerWorkflowId when both are provided", async () => {
+      mockGithub.rest.search.issuesAndPullRequests.mockResolvedValue({
+        data: {
+          items: [
+            {
+              number: 123,
+              title: "Has both markers - close-key should win",
+              html_url: "https://github.com/owner/repo/issues/123",
+              labels: [],
+              body: "<!-- gh-aw-workflow-call-id: owner/repo/CallerA -->\n<!-- gh-aw-close-key: shared-key -->",
+            },
+            {
+              number: 124,
+              title: "Has only caller marker - should be excluded (close-key takes priority)",
+              html_url: "https://github.com/owner/repo/issues/124",
+              labels: [],
+              body: "<!-- gh-aw-workflow-call-id: owner/repo/CallerA -->",
+            },
+          ],
+        },
+      });
+
+      // Both callerWorkflowId and closeOlderKey provided - close-key should take priority
+      const results = await searchOlderIssues(mockGithub, "owner", "repo", "my-workflow", 999, "owner/repo/CallerA", "shared-key");
+
+      expect(results).toHaveLength(1);
+      expect(results[0].number).toBe(123);
+      // close-key should be used for search query
+      expect(mockGithub.rest.search.issuesAndPullRequests).toHaveBeenCalledWith({
+        q: 'repo:owner/repo is:issue is:open "gh-aw-close-key: shared-key" in:body',
+        per_page: 50,
+      });
     });
   });
 
@@ -208,6 +386,7 @@ describe("close_older_issues", () => {
               title: "Prefix - Old Issue",
               html_url: "https://github.com/owner/repo/issues/123",
               labels: [],
+              body: "<!-- gh-aw-workflow-id: test-workflow -->",
             },
           ],
         },
@@ -238,6 +417,7 @@ describe("close_older_issues", () => {
           title: `Issue ${i}`,
           html_url: `https://github.com/owner/repo/issues/${i}`,
           labels: [],
+          body: "<!-- gh-aw-workflow-id: test-workflow -->",
         });
       }
 
@@ -269,12 +449,14 @@ describe("close_older_issues", () => {
               title: "Issue 1",
               html_url: "https://github.com/owner/repo/issues/123",
               labels: [],
+              body: "<!-- gh-aw-workflow-id: test-workflow -->",
             },
             {
               number: 124,
               title: "Issue 2",
               html_url: "https://github.com/owner/repo/issues/124",
               labels: [],
+              body: "<!-- gh-aw-workflow-id: test-workflow -->",
             },
           ],
         },

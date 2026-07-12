@@ -1,15 +1,19 @@
 package cli
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
-	"strings"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/gitutil"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/workflow"
 	"github.com/spf13/cobra"
 )
 
@@ -36,18 +40,16 @@ Shows health metrics for workflows including:
 - Success/failure rates over time period
 - Trend indicators (↑ improving, → stable, ↓ degrading)
 - Average execution duration
-- Alerts when success rate drops below threshold
+- Warnings when success rate drops below threshold
 
 When called without a workflow name, displays summary for all workflows.
 When called with a specific workflow name, displays detailed metrics for that workflow.
 
-` + WorkflowIDExplanation + `
-
-Examples:
-  ` + string(constants.CLIExtensionPrefix) + ` health                       # Summary of all workflows (last 7 days)
+` + WorkflowIDExplanation,
+		Example: `  ` + string(constants.CLIExtensionPrefix) + ` health                       # Summary of all workflows (last 7 days)
   ` + string(constants.CLIExtensionPrefix) + ` health issue-monster         # Detailed metrics for specific workflow
   ` + string(constants.CLIExtensionPrefix) + ` health --days 30             # Summary for last 30 days
-  ` + string(constants.CLIExtensionPrefix) + ` health --threshold 90        # Alert if below 90% success rate
+  ` + string(constants.CLIExtensionPrefix) + ` health --threshold 90        # Warn if below 90% success rate
   ` + string(constants.CLIExtensionPrefix) + ` health --json                # Output in JSON format
   ` + string(constants.CLIExtensionPrefix) + ` health issue-monster --days 90  # 90-day metrics for workflow`,
 		Args: cobra.MaximumNArgs(1),
@@ -97,22 +99,62 @@ func RunHealth(config HealthConfig) error {
 		return fmt.Errorf("invalid days value: %d. Must be 7, 30, or 90", config.Days)
 	}
 
+	// workflowAPIName is used for gh run list API calls. Using the lock file name
+	// (e.g. "smoke-copilot.lock.yml") is more reliable than the display name because
+	// the GitHub CLI matches by filename directly, avoiding "workflow not found" errors
+	// that can occur when the workflow's display name doesn't match the registry.
+	var workflowAPIName string
+
+	// Resolve workflow name from workflow ID to GitHub Actions display name
+	if config.WorkflowName != "" {
+		resolvedName, err := workflow.FindWorkflowName(config.WorkflowName)
+		if err != nil {
+			return fmt.Errorf("workflow '%s' not found: %w", config.WorkflowName, err)
+		}
+
+		lockFileName, lockErr := workflow.GetWorkflowLockFileName(config.WorkflowName)
+		if lockErr == nil {
+			workflowAPIName = lockFileName
+		} else {
+			// Fall back to resolved display name if lock file lookup fails
+			workflowAPIName = resolvedName
+		}
+
+		healthLog.Printf("Resolved workflow name: %s -> %s (API name: %s)", config.WorkflowName, resolvedName, workflowAPIName)
+		config.WorkflowName = resolvedName
+	}
+
 	// Calculate start date
 	startDate := time.Now().AddDate(0, 0, -config.Days).Format("2006-01-02")
 
 	if config.Verbose {
-		fmt.Fprintln(os.Stderr, console.FormatVerboseMessage(fmt.Sprintf("Fetching workflow runs since %s", startDate)))
+		fmt.Fprintln(os.Stderr, console.FormatVerboseMessage("Fetching workflow runs since "+startDate))
 	}
 
 	// Fetch workflow runs from GitHub
-	runs, err := fetchWorkflowRuns(config.WorkflowName, startDate, config.RepoOverride, config.Verbose)
+	runs, err := fetchWorkflowRuns(workflowAPIName, startDate, config.RepoOverride, config.Verbose)
 	if err != nil {
+		if gitutil.IsRateLimitError(err.Error()) {
+			// Rate limiting is a transient infrastructure condition, not a code error.
+			// Warn and exit cleanly so CI jobs are not marked as failed.
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Skipping health check: GitHub API rate limit exceeded"))
+			if config.JSONOutput && config.WorkflowName != "" {
+				// Emit an empty-run JSON structure so callers can still parse the output.
+				return displayDetailedHealth(nil, config)
+			}
+			return nil
+		}
 		return fmt.Errorf("failed to fetch workflow runs: %w", err)
 	}
 
 	if len(runs) == 0 {
 		if config.WorkflowName != "" {
 			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("No runs found for workflow '%s' in the last %d days", config.WorkflowName, config.Days)))
+			// When JSON output is requested for a specific workflow, still output a valid
+			// zero-run JSON structure so callers can parse the result programmatically.
+			if config.JSONOutput {
+				return displayDetailedHealth(runs, config)
+			}
 		} else {
 			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("No workflow runs found in the last %d days", config.Days)))
 		}
@@ -143,7 +185,7 @@ func fetchWorkflowRuns(workflowName, startDate, repoOverride string, verbose boo
 	allRuns := make([]WorkflowRun, 0)
 
 	// Fetch runs in batches
-	for i := 0; i < MaxIterations; i++ {
+	for i := range MaxIterations {
 		runs, totalCount, err := listWorkflowRunsWithPagination(opts)
 		if err != nil {
 			return nil, err
@@ -153,15 +195,13 @@ func fetchWorkflowRuns(workflowName, startDate, repoOverride string, verbose boo
 			break
 		}
 
-		// Filter to only agentic workflow runs (those ending in .lock.yml)
+		// Accumulate runs; duration calculation is done here since the GitHub API
+		// does not return a pre-computed duration field.
 		for _, run := range runs {
-			if strings.HasSuffix(run.WorkflowPath, ".lock.yml") {
-				// Calculate duration if not set
-				if run.Duration == 0 && !run.StartedAt.IsZero() && !run.UpdatedAt.IsZero() {
-					run.Duration = run.UpdatedAt.Sub(run.StartedAt)
-				}
-				allRuns = append(allRuns, run)
+			if run.Duration == 0 && !run.StartedAt.IsZero() && !run.UpdatedAt.IsZero() {
+				run.Duration = run.UpdatedAt.Sub(run.StartedAt)
 			}
+			allRuns = append(allRuns, run)
 		}
 
 		healthLog.Printf("Fetched batch %d: got %d runs, total agentic runs so far: %d", i+1, len(runs), len(allRuns))
@@ -201,15 +241,10 @@ func displayHealthSummary(runs []WorkflowRun, config HealthConfig) error {
 		workflowHealths = append(workflowHealths, health)
 	}
 
-	// Sort by success rate (lowest first to highlight issues)
-	// Using a simple bubble sort for simplicity
-	for i := 0; i < len(workflowHealths); i++ {
-		for j := i + 1; j < len(workflowHealths); j++ {
-			if workflowHealths[i].SuccessRate > workflowHealths[j].SuccessRate {
-				workflowHealths[i], workflowHealths[j] = workflowHealths[j], workflowHealths[i]
-			}
-		}
-	}
+	// Sort by success rate ascending (lowest first to highlight issues)
+	slices.SortFunc(workflowHealths, func(a, b WorkflowHealth) int {
+		return cmp.Compare(a.SuccessRate, b.SuccessRate)
+	})
 
 	// Calculate summary
 	summary := CalculateHealthSummary(workflowHealths, fmt.Sprintf("Last %d Days", config.Days), config.Threshold)
@@ -235,7 +270,7 @@ func displayDetailedHealth(runs []WorkflowRun, config HealthConfig) error {
 		if err != nil {
 			return fmt.Errorf("failed to marshal JSON: %w", err)
 		}
-		fmt.Println(string(jsonBytes))
+		fmt.Fprintln(os.Stdout, string(jsonBytes))
 		return nil
 	}
 
@@ -250,15 +285,13 @@ func displayDetailedHealth(runs []WorkflowRun, config HealthConfig) error {
 	}
 
 	details := []DetailedHealth{
-		{"Total Runs", fmt.Sprintf("%d", health.TotalRuns)},
-		{"Successful", fmt.Sprintf("%d", health.SuccessCount)},
-		{"Failed", fmt.Sprintf("%d", health.FailureCount)},
+		{"Total Runs", strconv.Itoa(health.TotalRuns)},
+		{"Successful", strconv.Itoa(health.SuccessCount)},
+		{"Failed", strconv.Itoa(health.FailureCount)},
 		{"Success Rate", health.DisplayRate},
 		{"Trend", health.Trend},
 		{"Avg Duration", health.DisplayDur},
 		{"Avg Tokens", health.DisplayTokens},
-		{"Avg Cost", fmt.Sprintf("$%s", health.DisplayCost)},
-		{"Total Cost", fmt.Sprintf("$%.3f", health.TotalCost)},
 	}
 
 	fmt.Fprint(os.Stderr, console.RenderStruct(details))
@@ -280,7 +313,7 @@ func outputHealthJSON(summary HealthSummary) error {
 	if err != nil {
 		return fmt.Errorf("failed to marshal JSON: %w", err)
 	}
-	fmt.Println(string(jsonBytes))
+	fmt.Fprintln(os.Stdout, string(jsonBytes))
 	return nil
 }
 

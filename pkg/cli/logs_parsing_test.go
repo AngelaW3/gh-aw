@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/typeutil"
 	"github.com/github/gh-aw/pkg/workflow"
 )
 
@@ -165,7 +166,7 @@ func TestConvertToInt(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		result := workflow.ConvertToInt(tt.value)
+		result := typeutil.ConvertToInt(tt.value)
 		if result != tt.expected {
 			t.Errorf("ConvertToInt(%v) = %d, expected %d", tt.value, result, tt.expected)
 		}
@@ -186,7 +187,7 @@ func TestConvertToFloat(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		result := workflow.ConvertToFloat(tt.value)
+		result := typeutil.ConvertToFloat(tt.value)
 		if result != tt.expected {
 			t.Errorf("ConvertToFloat(%v) = %f, expected %f", tt.value, result, tt.expected)
 		}
@@ -542,7 +543,6 @@ func TestExtractEngineFromAwInfoNestedDirectory(t *testing.T) {
 		"workflow_name": "Test Claude",
 		"experimental": false,
 		"supports_tools_allowlist": true,
-		"supports_http_transport": false,
 		"run_id": 123456789,
 		"run_number": 42,
 		"run_attempt": "1",
@@ -587,7 +587,6 @@ func TestExtractEngineFromAwInfoNestedDirectory(t *testing.T) {
 		"workflow_name": "Test Codex",
 		"experimental": true,
 		"supports_tools_allowlist": true,
-		"supports_http_transport": false,
 		"run_id": 987654321,
 		"run_number": 7,
 		"run_attempt": "1",
@@ -760,34 +759,4 @@ func TestExtractLogMetricsWithAwOutputFile(t *testing.T) {
 
 	// Note: estimated cost and turns are engine/log-format specific
 	// For this test, we're just verifying basic token parsing works
-}
-
-func TestCustomEngineParseLogMetrics(t *testing.T) {
-	// Create a temporary log file with custom engine format
-	tmpDir := testutil.TempDir(t, "test-*")
-	logFile := filepath.Join(tmpDir, "test-custom.log")
-
-	logContent := `2024-01-15T10:30:00Z Starting custom engine execution
-Custom engine processing...
-Tokens used: 3456
-Estimated cost: $0.067
-2024-01-15T10:31:30Z Workflow completed`
-
-	err := os.WriteFile(logFile, []byte(logContent), 0644)
-	if err != nil {
-		t.Fatalf("Failed to create test log file: %v", err)
-	}
-
-	// Test with custom engine
-	customEngine := workflow.NewCustomEngine()
-	metrics, err := parseLogFileWithEngine(logFile, customEngine, false, false)
-	if err != nil {
-		t.Fatalf("parseLogFileWithEngine failed: %v", err)
-	}
-
-	// Custom engine should extract basic token info
-	// Note: The actual behavior depends on the custom engine implementation
-	if metrics.TokenUsage < 0 {
-		t.Errorf("Expected non-negative token usage, got %d", metrics.TokenUsage)
-	}
 }

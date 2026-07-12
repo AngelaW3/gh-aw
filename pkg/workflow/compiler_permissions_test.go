@@ -219,7 +219,7 @@ This is a test workflow with empty network permissions (deny all).
 		}
 	})
 
-	t.Run("network with allowed domains and firewall enabled should use AWF", func(t *testing.T) {
+	t.Run("network with allowed domains should use AWF", func(t *testing.T) {
 		testContent := `---
 on: push
 strict: false
@@ -227,7 +227,6 @@ engine:
   id: claude
 network:
   allowed: ["example.com", "api.github.com"]
-  firewall: true
 ---
 
 # Test Workflow
@@ -252,12 +251,12 @@ This is a test workflow with explicit network permissions.
 			t.Fatalf("Failed to read lock file: %v", err)
 		}
 
-		// Should contain AWF wrapper with --allow-domains
+		// Should contain AWF wrapper with domains in config JSON
 		if !strings.Contains(string(lockContent), "sudo -E awf") {
-			t.Error("Should contain AWF wrapper with explicit network permissions and firewall: true")
+			t.Error("Should contain AWF wrapper with explicit network permissions")
 		}
-		if !strings.Contains(string(lockContent), "--allow-domains") {
-			t.Error("Should contain --allow-domains flag in AWF command")
+		if !strings.Contains(string(lockContent), "allowDomains") {
+			t.Error("Should contain allowDomains in AWF config JSON")
 		}
 		if !strings.Contains(string(lockContent), "example.com") {
 			t.Error("Should contain example.com in allowed domains")
@@ -301,6 +300,111 @@ This is a test workflow with network permissions and codex engine.
 		// Should not contain claude-specific network hook setup
 		if strings.Contains(string(lockContent), "Generate Network Permissions Hook") {
 			t.Error("Should not contain network hook setup for non-claude engines")
+		}
+	})
+}
+
+// TestCopilotRequestsPermissions verifies that when permissions explicitly include
+// copilot-requests: write alongside broad read permissions, the agent and detection jobs
+// retain both the read scopes and copilot-requests: write.
+func TestCopilotRequestsPermissions(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "copilot-requests-permissions-test")
+
+	compiler := NewCompiler()
+
+	t.Run("agent job keeps read scopes with copilot-requests: write", func(t *testing.T) {
+		testContent := `---
+on:
+  issues:
+    types: [opened]
+engine: copilot
+permissions:
+  all: read
+  copilot-requests: write
+---
+
+# Test Workflow
+
+This is a test workflow with read permissions and copilot-requests permission.
+`
+		testFile := filepath.Join(tmpDir, "copilot-requests-agent.md")
+		if err := os.WriteFile(testFile, []byte(testContent), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		err := compiler.CompileWorkflow(testFile)
+		if err != nil {
+			t.Fatalf("Unexpected compilation error: %v", err)
+		}
+
+		lockFile := stringutil.MarkdownToLockFile(testFile)
+		lockContent, err := os.ReadFile(lockFile)
+		if err != nil {
+			t.Fatalf("Failed to read lock file: %v", err)
+		}
+
+		content := string(lockContent)
+
+		// The agent job must include copilot-requests: write.
+		if !strings.Contains(content, "copilot-requests: write") {
+			t.Error("Agent job should contain 'copilot-requests: write'")
+		}
+		// The agent job must also include the read-all-derived permissions.
+		if !strings.Contains(content, "contents: read") {
+			t.Error("Agent job should contain 'contents: read' (preserved from read-all)")
+		}
+		if !strings.Contains(content, "issues: read") {
+			t.Error("Agent job should contain 'issues: read' (preserved from read-all)")
+		}
+		if !strings.Contains(content, "pull-requests: read") {
+			t.Error("Agent job should contain 'pull-requests: read' (preserved from read-all)")
+		}
+	})
+
+	t.Run("detection job gets copilot-requests: write when permission is set", func(t *testing.T) {
+		testContent := `---
+on:
+  issues:
+    types: [opened]
+engine: copilot
+permissions:
+  all: read
+  copilot-requests: write
+safe-outputs:
+  threat-detection: true
+---
+
+# Test Workflow With Detection
+
+This is a test workflow with explicit copilot-requests permission and threat detection.
+`
+		testFile := filepath.Join(tmpDir, "copilot-requests-detection.md")
+		if err := os.WriteFile(testFile, []byte(testContent), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		err := compiler.CompileWorkflow(testFile)
+		if err != nil {
+			t.Fatalf("Unexpected compilation error: %v", err)
+		}
+
+		lockFile := stringutil.MarkdownToLockFile(testFile)
+		lockContent, err := os.ReadFile(lockFile)
+		if err != nil {
+			t.Fatalf("Failed to read lock file: %v", err)
+		}
+
+		content := string(lockContent)
+
+		// The detection job section must include copilot-requests: write.
+		// We verify this by checking that the key appears in the detection job block.
+		detectionIdx := strings.Index(content, "  detection:")
+		if detectionIdx == -1 {
+			t.Fatal("Lock file should contain a 'detection:' job")
+		}
+		detectionSection := content[detectionIdx:]
+		if !strings.Contains(detectionSection, "copilot-requests: write") {
+			t.Error("Detection job should contain 'copilot-requests: write' when permissions.copilot-requests is write")
 		}
 	})
 }

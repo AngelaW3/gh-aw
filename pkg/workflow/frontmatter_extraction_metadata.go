@@ -2,10 +2,14 @@ package workflow
 
 import (
 	"fmt"
-	"math"
+	"maps"
+	"path/filepath"
+	"strconv"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/typeutil"
 )
 
 var frontmatterMetadataLog = logger.New("workflow:frontmatter_extraction_metadata")
@@ -13,24 +17,23 @@ var frontmatterMetadataLog = logger.New("workflow:frontmatter_extraction_metadat
 // extractFeatures extracts the features field from frontmatter
 // Returns a map of feature flags and configuration options (supports boolean flags and string values)
 func (c *Compiler) extractFeatures(frontmatter map[string]any) map[string]any {
+	frontmatterMetadataLog.Print("Extracting features from frontmatter")
 	value, exists := frontmatter["features"]
 	if !exists {
+		frontmatterMetadataLog.Print("No features field found in frontmatter")
 		return nil
 	}
 
 	// Features should be an object with any values (boolean or string)
 	if featuresMap, ok := value.(map[string]any); ok {
 		result := make(map[string]any)
-		for key, val := range featuresMap {
-			// Accept any value type (boolean, string, etc.)
-			result[key] = val
-		}
-		if log.Enabled() {
-			frontmatterLog.Printf("Extracted %d features", len(result))
-		}
+		// Accept any value type (boolean, string, etc.)
+		maps.Copy(result, featuresMap)
+		frontmatterMetadataLog.Printf("Extracted %d features", len(result))
 		return result
 	}
 
+	frontmatterMetadataLog.Print("Features field is not a map")
 	return nil
 }
 
@@ -43,15 +46,33 @@ func (c *Compiler) extractDescription(frontmatter map[string]any) string {
 
 	// Convert the value to string
 	if strValue, ok := value.(string); ok {
-		return strings.TrimSpace(strValue)
+		desc := strings.TrimSpace(strValue)
+		frontmatterMetadataLog.Printf("Extracted description: %d characters", len(desc))
+		return desc
 	}
 
+	frontmatterMetadataLog.Printf("Description field is not a string: type=%T", value)
 	return ""
 }
 
 // extractSource extracts the source field from frontmatter
 func (c *Compiler) extractSource(frontmatter map[string]any) string {
 	value, exists := frontmatter["source"]
+	if !exists {
+		return ""
+	}
+
+	// Convert the value to string
+	if strValue, ok := value.(string); ok {
+		return strings.TrimSpace(strValue)
+	}
+
+	return ""
+}
+
+// extractRedirect extracts the redirect field from frontmatter
+func (c *Compiler) extractRedirect(frontmatter map[string]any) string {
+	value, exists := frontmatter["redirect"]
 	if !exists {
 		return ""
 	}
@@ -88,6 +109,12 @@ func (c *Compiler) extractTrackerID(frontmatter map[string]any) (string, error) 
 		return "", fmt.Errorf("tracker-id must be at least 8 characters long (got %d)", len(trackerID))
 	}
 
+	// Validate maximum length
+	if len(trackerID) > 128 {
+		frontmatterMetadataLog.Printf("tracker-id too long: %d characters", len(trackerID))
+		return "", fmt.Errorf("tracker-id exceeds maximum length of 128 characters (got %d)", len(trackerID))
+	}
+
 	// Validate that it's a valid identifier (alphanumeric, hyphens, underscores)
 	for i, char := range trackerID {
 		if (char < 'a' || char > 'z') && (char < 'A' || char > 'Z') &&
@@ -104,6 +131,7 @@ func (c *Compiler) extractTrackerID(frontmatter map[string]any) (string, error) 
 // buildSourceURL converts a source string (owner/repo/path@ref) to a GitHub URL
 // For enterprise deployments, the URL will use the GitHub server URL from the workflow context
 func buildSourceURL(source string) string {
+	frontmatterMetadataLog.Printf("Building source URL from: %s", source)
 	if source == "" {
 		return ""
 	}
@@ -122,9 +150,11 @@ func buildSourceURL(source string) string {
 
 	// Build GitHub URL using server URL from GitHub Actions context
 	// The pathPart is "owner/repo/workflows/file.md", we need to convert it to
-	// "${GITHUB_SERVER_URL}/owner/repo/tree/ref/workflows/file.md"
+	// "${GITHUB_SERVER_URL}/owner/repo/blob/ref/workflows/file.md"
+	// Using /blob/ renders the markdown file (rendered view) instead of /tree/ (directory listing)
 	pathComponents := strings.SplitN(pathPart, "/", 3)
 	if len(pathComponents) < 3 {
+		frontmatterMetadataLog.Printf("Invalid source path format: %s (expected owner/repo/path)", pathPart)
 		return ""
 	}
 
@@ -132,79 +162,116 @@ func buildSourceURL(source string) string {
 	repo := pathComponents[1]
 	filePath := pathComponents[2]
 
+	url := fmt.Sprintf("${{ github.server_url }}/%s/%s/blob/%s/%s", owner, repo, refPart, filePath)
+	frontmatterMetadataLog.Printf("Built source URL: %s/%s blob %s", owner, repo, refPart)
 	// Use github.server_url for enterprise GitHub deployments
-	return fmt.Sprintf("${{ github.server_url }}/%s/%s/tree/%s/%s", owner, repo, refPart, filePath)
+	return url
 }
 
-// safeUintToInt safely converts uint to int, returning 0 if overflow would occur
-func safeUintToInt(u uint) int {
-	if u > math.MaxInt {
-		return 0 // Return 0 (engine default) if value would overflow
+// buildLocalWorkflowSourceURL builds a GitHub URL for a local workflow markdown file.
+// It uses github.server_url, github.repository, and github.ref_name expressions so the URL
+// is resolved correctly at runtime, including on GitHub Enterprise Server.
+// Returns an empty string when the markdown path does not contain a ".github/" directory
+// component (e.g. for temporary test files), since a valid repo-relative URL cannot be derived.
+func buildLocalWorkflowSourceURL(markdownPath string) string {
+	if markdownPath == "" {
+		return ""
 	}
-	return int(u)
-}
 
-// safeUint64ToInt safely converts uint64 to int, returning 0 if overflow would occur
-func safeUint64ToInt(u uint64) int {
-	if u > math.MaxInt {
-		return 0 // Return 0 (engine default) if value would overflow
+	// Normalise path separators to forward slashes for consistent matching.
+	normalised := filepath.ToSlash(markdownPath)
+
+	// Extract the repo-relative path by finding the ".github/" directory component.
+	// Use LastIndex so paths like "/username.github.io/.github/workflows/x.md" resolve
+	// to ".github/workflows/x.md" rather than the outer username.github.io portion.
+	const githubDirPattern = "/.github/"
+	idx := strings.LastIndex(normalised, githubDirPattern)
+	var relPath string
+	if idx != -1 {
+		// Skip the leading slash to get ".github/workflows/...".
+		relPath = normalised[idx+1:]
+	} else if strings.HasPrefix(normalised, constants.GithubDir) {
+		// Already a relative path starting with ".github/".
+		relPath = normalised
+	} else {
+		// Non-standard path (e.g. /tmp/test.md) — cannot derive a valid URL.
+		return ""
 	}
-	return int(u)
+
+	url := "${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/" + relPath
+	frontmatterMetadataLog.Printf("Built local workflow source URL for %s", relPath)
+	return url
 }
 
 // extractToolsTimeout extracts the timeout setting from tools
-// Returns 0 if not set (engines will use their own defaults)
-// Returns error if timeout is explicitly set but invalid (< 1)
-func (c *Compiler) extractToolsTimeout(tools map[string]any) (int, error) {
+// Returns "" if not set (engines will use their own defaults)
+// Returns error if timeout is explicitly set but invalid (< 1 for literals, or non-expression string)
+func (c *Compiler) extractToolsTimeout(tools map[string]any) (string, error) {
 	if tools == nil {
-		return 0, nil // Use engine defaults
+		return "", nil // Use engine defaults
 	}
 
 	// Check if timeout is explicitly set in tools
 	if timeoutValue, exists := tools["timeout"]; exists {
 		frontmatterMetadataLog.Printf("Extracting tools.timeout value: type=%T", timeoutValue)
-		var timeout int
+		// Handle GitHub Actions expression strings
+		if strVal, ok := timeoutValue.(string); ok {
+			if isExpression(strVal) {
+				frontmatterMetadataLog.Printf("Extracted tools.timeout as expression: %s", strVal)
+				return strVal, nil
+			}
+			frontmatterMetadataLog.Printf("Invalid tools.timeout string (not an expression): %s", strVal)
+			return "", fmt.Errorf("tools.timeout must be an integer or a GitHub Actions expression (e.g. '${{ inputs.tool-timeout }}'), got string %q", strVal)
+		}
 		// Handle different numeric types with safe conversions to prevent overflow
+		var timeout int
 		switch v := timeoutValue.(type) {
 		case int:
 			timeout = v
 		case int64:
 			timeout = int(v)
 		case uint:
-			timeout = safeUintToInt(v) // Safe conversion to prevent overflow (alert #418)
+			timeout = typeutil.SafeUintToInt(v) // Safe conversion to prevent overflow (alert #418)
 		case uint64:
-			timeout = safeUint64ToInt(v) // Safe conversion to prevent overflow (alert #416)
+			timeout = typeutil.SafeUint64ToInt(v) // Safe conversion to prevent overflow (alert #416)
 		case float64:
 			timeout = int(v)
 		default:
 			frontmatterMetadataLog.Printf("Invalid tools.timeout type: %T", timeoutValue)
-			return 0, fmt.Errorf("tools.timeout must be an integer, got %T", timeoutValue)
+			return "", fmt.Errorf("tools.timeout must be an integer or a GitHub Actions expression, got %T", timeoutValue)
 		}
 
 		// Validate minimum value per schema constraint
 		if timeout < 1 {
 			frontmatterMetadataLog.Printf("Invalid tools.timeout value: %d (must be >= 1)", timeout)
-			return 0, fmt.Errorf("tools.timeout must be at least 1 second, got %d. Example:\ntools:\n  timeout: 60", timeout)
+			return "", fmt.Errorf("tools.timeout must be at least 1 second, got %d. Example:\ntools:\n  timeout: 60", timeout)
 		}
 
 		frontmatterMetadataLog.Printf("Extracted tools.timeout: %d seconds", timeout)
-		return timeout, nil
+		return strconv.Itoa(timeout), nil
 	}
 
-	// Default to 0 (use engine defaults)
-	return 0, nil
+	// Default to "" (use engine defaults)
+	return "", nil
 }
 
 // extractToolsStartupTimeout extracts the startup-timeout setting from tools
-// Returns 0 if not set (engines will use their own defaults)
-// Returns error if startup-timeout is explicitly set but invalid (< 1)
-func (c *Compiler) extractToolsStartupTimeout(tools map[string]any) (int, error) {
+// Returns "" if not set (engines will use their own defaults)
+// Returns error if startup-timeout is explicitly set but invalid (< 1 for literals, or non-expression string)
+func (c *Compiler) extractToolsStartupTimeout(tools map[string]any) (string, error) {
 	if tools == nil {
-		return 0, nil // Use engine defaults
+		return "", nil // Use engine defaults
 	}
 
 	// Check if startup-timeout is explicitly set in tools
 	if timeoutValue, exists := tools["startup-timeout"]; exists {
+		// Handle GitHub Actions expression strings
+		if strVal, ok := timeoutValue.(string); ok {
+			if isExpression(strVal) {
+				return strVal, nil
+			}
+			return "", fmt.Errorf("tools.startup-timeout must be an integer or a GitHub Actions expression (e.g. '${{ inputs.startup-timeout }}'), got string %q", strVal)
+		}
 		var timeout int
 		// Handle different numeric types with safe conversions to prevent overflow
 		switch v := timeoutValue.(type) {
@@ -213,31 +280,25 @@ func (c *Compiler) extractToolsStartupTimeout(tools map[string]any) (int, error)
 		case int64:
 			timeout = int(v)
 		case uint:
-			timeout = safeUintToInt(v) // Safe conversion to prevent overflow (alert #417)
+			timeout = typeutil.SafeUintToInt(v) // Safe conversion to prevent overflow (alert #417)
 		case uint64:
-			timeout = safeUint64ToInt(v) // Safe conversion to prevent overflow (alert #415)
+			timeout = typeutil.SafeUint64ToInt(v) // Safe conversion to prevent overflow (alert #415)
 		case float64:
 			timeout = int(v)
 		default:
-			return 0, fmt.Errorf("tools.startup-timeout must be an integer, got %T", timeoutValue)
+			return "", fmt.Errorf("tools.startup-timeout must be an integer or a GitHub Actions expression, got %T", timeoutValue)
 		}
 
 		// Validate minimum value per schema constraint
 		if timeout < 1 {
-			return 0, fmt.Errorf("tools.startup-timeout must be at least 1 second, got %d. Example:\ntools:\n  startup-timeout: 120", timeout)
+			return "", fmt.Errorf("tools.startup-timeout must be at least 1 second, got %d. Example:\ntools:\n  startup-timeout: 120", timeout)
 		}
 
-		return timeout, nil
+		return strconv.Itoa(timeout), nil
 	}
 
-	// Default to 0 (use engine defaults)
-	return 0, nil
-}
-
-// extractMapFromFrontmatter is a generic helper to extract a map[string]any from frontmatter
-// This now uses the structured extraction helper for better error handling
-func extractMapFromFrontmatter(frontmatter map[string]any, key string) map[string]any {
-	return ExtractMapField(frontmatter, key)
+	// Default to "" (use engine defaults)
+	return "", nil
 }
 
 // extractToolsFromFrontmatter extracts tools section from frontmatter map
@@ -253,107 +314,4 @@ func extractMCPServersFromFrontmatter(frontmatter map[string]any) map[string]any
 // extractRuntimesFromFrontmatter extracts runtimes section from frontmatter map
 func extractRuntimesFromFrontmatter(frontmatter map[string]any) map[string]any {
 	return ExtractMapField(frontmatter, "runtimes")
-}
-
-// extractPluginsFromFrontmatter extracts plugins configuration from frontmatter map
-// Returns: PluginInfo with plugins list, custom token, and per-plugin MCP configs
-// Supports both array format and object format with optional github-token
-// Each plugin item can be either a string (repository slug) or an object with id and optional mcp config
-func extractPluginsFromFrontmatter(frontmatter map[string]any) *PluginInfo {
-	value, exists := frontmatter["plugins"]
-	if !exists {
-		return nil
-	}
-
-	pluginInfo := &PluginInfo{
-		MCPConfigs: make(map[string]*PluginMCPConfig),
-	}
-
-	// Helper function to parse plugin items (can be string or object)
-	parsePluginItem := func(item any) (string, *PluginMCPConfig) {
-		// Try string format first: "org/repo"
-		if pluginStr, ok := item.(string); ok {
-			return pluginStr, nil
-		}
-
-		// Try object format: { "id": "org/repo", "mcp": {...} }
-		if pluginObj, ok := item.(map[string]any); ok {
-			// Extract ID (required)
-			id, hasID := pluginObj["id"]
-			if !hasID {
-				return "", nil
-			}
-			idStr, ok := id.(string)
-			if !ok {
-				return "", nil
-			}
-
-			// Extract MCP configuration (optional)
-			var mcpConfig *PluginMCPConfig
-			if mcpAny, hasMCP := pluginObj["mcp"]; hasMCP {
-				if mcpMap, ok := mcpAny.(map[string]any); ok {
-					mcpConfig = &PluginMCPConfig{}
-
-					// Extract env variables
-					if envAny, hasEnv := mcpMap["env"]; hasEnv {
-						if envMap, ok := envAny.(map[string]any); ok {
-							mcpConfig.Env = make(map[string]string)
-							for k, v := range envMap {
-								if vStr, ok := v.(string); ok {
-									mcpConfig.Env[k] = vStr
-								}
-							}
-						}
-					}
-				}
-			}
-
-			return idStr, mcpConfig
-		}
-
-		return "", nil
-	}
-
-	// Try array format first: ["org/repo1", { "id": "org/repo2", "mcp": {...} }]
-	if pluginsArray, ok := value.([]any); ok {
-		for _, p := range pluginsArray {
-			id, mcpConfig := parsePluginItem(p)
-			if id != "" {
-				pluginInfo.Plugins = append(pluginInfo.Plugins, id)
-				if mcpConfig != nil {
-					pluginInfo.MCPConfigs[id] = mcpConfig
-				}
-			}
-		}
-		return pluginInfo
-	}
-
-	// Try object format: { "repos": [...], "github-token": "..." }
-	if pluginsMap, ok := value.(map[string]any); ok {
-		// Extract repos array (items can be strings or objects)
-		if reposAny, hasRepos := pluginsMap["repos"]; hasRepos {
-			if reposArray, ok := reposAny.([]any); ok {
-				for _, r := range reposArray {
-					id, mcpConfig := parsePluginItem(r)
-					if id != "" {
-						pluginInfo.Plugins = append(pluginInfo.Plugins, id)
-						if mcpConfig != nil {
-							pluginInfo.MCPConfigs[id] = mcpConfig
-						}
-					}
-				}
-			}
-		}
-
-		// Extract github-token (optional)
-		if tokenAny, hasToken := pluginsMap["github-token"]; hasToken {
-			if tokenStr, ok := tokenAny.(string); ok {
-				pluginInfo.CustomToken = tokenStr
-			}
-		}
-
-		return pluginInfo
-	}
-
-	return nil
 }

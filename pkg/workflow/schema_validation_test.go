@@ -3,8 +3,12 @@
 package workflow
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 func TestExtractFieldPath(t *testing.T) {
@@ -62,7 +66,7 @@ func TestGetFieldExample(t *testing.T) {
 			name:          "engine",
 			fieldPath:     "engine",
 			errorMsg:      "invalid value",
-			expectedParts: []string{"Valid engines are:", "copilot", "claude", "codex", "custom", "Example:"},
+			expectedParts: []string{"Valid engines are:", "copilot", "claude", "codex", "Example:"},
 		},
 		{
 			name:          "permissions",
@@ -209,6 +213,21 @@ jobs:
 `,
 			expectError: false,
 		},
+		{
+			name: "vulnerability-alerts permission in job permissions passes",
+			yamlContent: `
+name: Test
+on: push
+jobs:
+  test:
+    permissions:
+      vulnerability-alerts: read
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hello
+`,
+			expectError: false,
+		},
 		// Note: We can't easily test invalid YAML here because the schema validation
 		// happens after YAML parsing, and most errors would be caught by the parser first.
 		// The enhancement is verified through the unit tests above.
@@ -232,6 +251,50 @@ jobs:
 						t.Errorf("error %q missing expected part %q", errStr, part)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestExtractSchemaErrorField(t *testing.T) {
+	tests := []struct {
+		name     string
+		err      error
+		expected string
+	}{
+		{
+			name: "top-level field from ValidationError",
+			err: fmt.Errorf("wrapped: %w", &jsonschema.ValidationError{
+				InstanceLocation: []string{"timeout-minutes"},
+			}),
+			expected: "timeout-minutes",
+		},
+		{
+			name: "nested field returns top-level",
+			err: fmt.Errorf("wrapped: %w", &jsonschema.ValidationError{
+				InstanceLocation: []string{"jobs", "build", "runs-on"},
+			}),
+			expected: "jobs",
+		},
+		{
+			name:     "non-ValidationError returns empty",
+			err:      errors.New("some other error"),
+			expected: "",
+		},
+		{
+			name: "ValidationError with empty location returns empty",
+			err: fmt.Errorf("wrapped: %w", &jsonschema.ValidationError{
+				InstanceLocation: []string{},
+			}),
+			expected: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := extractSchemaErrorField(tt.err)
+			if result != tt.expected {
+				t.Errorf("extractSchemaErrorField() = %q, want %q", result, tt.expected)
 			}
 		})
 	}

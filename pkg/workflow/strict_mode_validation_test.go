@@ -3,6 +3,7 @@
 package workflow
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -288,6 +289,25 @@ func TestValidateStrictNetwork(t *testing.T) {
 	}
 }
 
+func TestValidateStrictNetwork_ReturnsValidationErrorWithSuggestion(t *testing.T) {
+	compiler := NewCompiler()
+	err := compiler.validateStrictNetwork(&NetworkPermissions{Allowed: []string{"*"}})
+	if err == nil {
+		t.Fatal("expected error for wildcard network permission")
+	}
+
+	var validationErr *WorkflowValidationError
+	if !errors.As(err, &validationErr) {
+		t.Fatalf("expected WorkflowValidationError, got %T", err)
+	}
+	if validationErr.Suggestion == "" {
+		t.Fatal("expected non-empty suggestion")
+	}
+	if !strings.Contains(validationErr.Suggestion, "network:") || !strings.Contains(validationErr.Suggestion, "allowed:") {
+		t.Fatalf("expected YAML suggestion, got: %s", validationErr.Suggestion)
+	}
+}
+
 // TestValidateStrictMode tests the main validateStrictMode orchestrator function
 func TestValidateStrictMode(t *testing.T) {
 	tests := []struct {
@@ -538,6 +558,227 @@ func TestValidateStrictModeEdgeCases(t *testing.T) {
 			compiler := NewCompiler()
 			compiler.SetStrictMode(true)
 			err := compiler.validateStrictMode(tt.frontmatter, tt.networkPermissions)
+
+			if tt.expectError && err == nil {
+				t.Error("Expected validation to fail but it succeeded")
+			} else if !tt.expectError && err != nil {
+				t.Errorf("Expected validation to succeed but it failed: %v", err)
+			} else if tt.expectError && err != nil && tt.errorMsg != "" {
+				if !strings.Contains(err.Error(), tt.errorMsg) {
+					t.Errorf("Expected error containing '%s', got '%s'", tt.errorMsg, err.Error())
+				}
+			}
+		})
+	}
+}
+
+// TestValidateStrictCacheMemoryScope tests that cache-memory with scope: repo is rejected in strict mode
+func TestValidateStrictCacheMemoryScope(t *testing.T) {
+	tests := []struct {
+		name        string
+		frontmatter map[string]any
+		expectError bool
+		errorMsg    string
+	}{
+		{
+			name: "cache-memory with workflow scope is allowed",
+			frontmatter: map[string]any{
+				"on": "push",
+				"tools": map[string]any{
+					"cache-memory": map[string]any{
+						"key":   "memory-test",
+						"scope": "workflow",
+					},
+				},
+			},
+			expectError: false,
+		},
+		{
+			name: "cache-memory without scope (defaults to workflow) is allowed",
+			frontmatter: map[string]any{
+				"on": "push",
+				"tools": map[string]any{
+					"cache-memory": map[string]any{
+						"key": "memory-test",
+					},
+				},
+			},
+			expectError: false,
+		},
+		{
+			name: "cache-memory with repo scope is rejected",
+			frontmatter: map[string]any{
+				"on": "push",
+				"tools": map[string]any{
+					"cache-memory": map[string]any{
+						"key":   "memory-test",
+						"scope": "repo",
+					},
+				},
+			},
+			expectError: true,
+			errorMsg:    "strict mode: cache-memory with 'scope: repo' is not allowed for security reasons",
+		},
+		{
+			name: "cache-memory array with repo scope is rejected",
+			frontmatter: map[string]any{
+				"on": "push",
+				"tools": map[string]any{
+					"cache-memory": []any{
+						map[string]any{
+							"id":    "default",
+							"key":   "memory-default",
+							"scope": "workflow",
+						},
+						map[string]any{
+							"id":    "shared",
+							"key":   "memory-shared",
+							"scope": "repo",
+						},
+					},
+				},
+			},
+			expectError: true,
+			errorMsg:    "strict mode: cache-memory with 'scope: repo' is not allowed for security reasons",
+		},
+		{
+			name: "cache-memory array with all workflow scope is allowed",
+			frontmatter: map[string]any{
+				"on": "push",
+				"tools": map[string]any{
+					"cache-memory": []any{
+						map[string]any{
+							"id":    "default",
+							"key":   "memory-default",
+							"scope": "workflow",
+						},
+						map[string]any{
+							"id":  "logs",
+							"key": "memory-logs",
+						},
+					},
+				},
+			},
+			expectError: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			compiler := NewCompiler()
+			compiler.strictMode = true
+
+			err := compiler.validateStrictTools(tt.frontmatter)
+
+			if tt.expectError && err == nil {
+				t.Error("Expected validation to fail but it succeeded")
+			} else if !tt.expectError && err != nil {
+				t.Errorf("Expected validation to succeed but it failed: %v", err)
+			} else if tt.expectError && err != nil && tt.errorMsg != "" {
+				if !strings.Contains(err.Error(), tt.errorMsg) {
+					t.Errorf("Expected error containing '%s', got '%s'", tt.errorMsg, err.Error())
+				}
+			}
+		})
+	}
+}
+
+// TestValidateStrictDisableXPIA tests the validateStrictDisableXPIA function
+func TestValidateStrictDisableXPIA(t *testing.T) {
+	tests := []struct {
+		name        string
+		frontmatter map[string]any
+		expectError bool
+		errorMsg    string
+	}{
+		{
+			name:        "no features field - allowed",
+			frontmatter: map[string]any{"on": "push"},
+			expectError: false,
+		},
+		{
+			name: "features without disable-xpia-prompt - allowed",
+			frontmatter: map[string]any{
+				"on": "push",
+				"features": map[string]any{
+					"action-tag": "v0",
+				},
+			},
+			expectError: false,
+		},
+		{
+			name: "disable-xpia-prompt: false - allowed",
+			frontmatter: map[string]any{
+				"on": "push",
+				"features": map[string]any{
+					"disable-xpia-prompt": false,
+				},
+			},
+			expectError: false,
+		},
+		{
+			name: "disable-xpia-prompt: true - rejected",
+			frontmatter: map[string]any{
+				"on": "push",
+				"features": map[string]any{
+					"disable-xpia-prompt": true,
+				},
+			},
+			expectError: true,
+			errorMsg:    "strict mode: 'disable-xpia-prompt: true' is not allowed",
+		},
+		{
+			name: "disable-xpia-prompt: true with bash tool - rejected (bash state irrelevant)",
+			frontmatter: map[string]any{
+				"on": "push",
+				"features": map[string]any{
+					"disable-xpia-prompt": true,
+				},
+				"tools": map[string]any{
+					"bash": true,
+				},
+			},
+			expectError: true,
+			errorMsg:    "strict mode: 'disable-xpia-prompt: true' is not allowed",
+		},
+		{
+			name: "disable-xpia-prompt: true without bash tool - still rejected",
+			frontmatter: map[string]any{
+				"on": "push",
+				"features": map[string]any{
+					"disable-xpia-prompt": true,
+				},
+			},
+			expectError: true,
+			errorMsg:    "strict mode: 'disable-xpia-prompt: true' is not allowed",
+		},
+		{
+			name: "disable-xpia-prompt as non-empty string - rejected",
+			frontmatter: map[string]any{
+				"on": "push",
+				"features": map[string]any{
+					"disable-xpia-prompt": "yes",
+				},
+			},
+			expectError: true,
+			errorMsg:    "strict mode: 'disable-xpia-prompt: true' is not allowed",
+		},
+		{
+			name: "disable-xpia-prompt as empty string - allowed",
+			frontmatter: map[string]any{
+				"on": "push",
+				"features": map[string]any{
+					"disable-xpia-prompt": "",
+				},
+			},
+			expectError: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			compiler := NewCompiler()
+			err := compiler.validateStrictDisableXPIA(tt.frontmatter)
 
 			if tt.expectError && err == nil {
 				t.Error("Expected validation to fail but it succeeded")

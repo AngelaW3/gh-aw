@@ -1,10 +1,11 @@
 ---
+private: true
+emoji: "⚡"
 name: Daily Safe Output Tool Optimizer
 description: Analyzes gateway logs for errored safe output tool calls and creates issues to improve tool descriptions
 on:
   schedule: daily
   workflow_dispatch:
-  skip-if-match: 'is:issue is:open in:title "[safeoutputs]"'
 
 permissions:
   contents: read
@@ -13,17 +14,6 @@ permissions:
   actions: read
 
 engine: claude
-tools:
-  agentic-workflows:
-  cache-memory: true
-  timeout: 300
-
-steps:
-  - name: Download logs from last 24 hours
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    run: ./gh-aw logs --start-date -1d -o /tmp/gh-aw/aw-mcp/logs
-
 safe-outputs:
   create-issue:
     expires: 2d
@@ -32,12 +22,44 @@ safe-outputs:
     max: 1
 
 timeout-minutes: 30
+max-turns: 200
+max-ai-credits: 1500
 strict: true
 
 imports:
-  - shared/mood.md
-  - shared/jqschema.md
-  - shared/reporting.md
+  - uses: shared/skip-if-issue-open.md
+    with:
+      title-prefix: "[safeoutputs]"
+  - uses: shared/aw-logs-24h-fetch-setup.md
+  - shared/activation-app.md
+  - ../skills/jqschema/SKILL.md
+  - uses: shared/daily-audit-base.md
+    with:
+      title-prefix: "[safe-output-optimizer] "
+      expires: 3d
+  - shared/otlp.md
+tools:
+  cli-proxy: true
+  agentic-workflows:
+  cache-memory: true
+
+experiments:
+  log_fetch_strategy:
+    variants: [eager, lazy]
+    description: "Tests whether using a pre-fetched 24h log bundle (eager) vs. forcing on-demand gh-aw MCP log downloads (lazy) affects run duration and AI credit consumption"
+    hypothesis: "H0: no change in run_duration_ms. H1: eager reduces run duration by >=15% by avoiding MCP log-fetch turns"
+    metric: run_duration_ms
+    secondary_metrics: [ai_credits_consumed, mcp_tool_call_count]
+    guardrail_metrics:
+      - name: issue_creation_success_rate
+        direction: min
+        threshold: 0.80
+    analysis_type: mann_whitney
+    tags: [daily, log-fetching, efficiency, claude]
+    min_samples: 20
+    weight: [50, 50]
+    start_date: "2026-06-09"
+
 ---
 
 # Safe Output Tool Optimizer
@@ -68,7 +90,10 @@ Create issues to improve tool descriptions when the workflow prompt is correct b
 
 ### Phase 1: Collect Workflow Logs with Safe Output Errors
 
-The gh-aw binary has been built and configured as an MCP server. Use the MCP tools directly.
+{{#if experiments.log_fetch_strategy == "eager"}}
+{{#runtime-import? shared/aw-logs-24h-fetch-prompt.md}}
+{{else}}
+The gh-aw binary has been built and configured as an MCP server. Ignore any pre-downloaded log bundle and use the MCP tools directly.
 
 1. **Download Logs with Safe Output Filter**:
    Use the `logs` tool from the gh-aw MCP server:
@@ -83,6 +108,7 @@ The gh-aw binary has been built and configured as an MCP server. Use the MCP too
    - Check that logs were downloaded successfully in `/tmp/gh-aw/aw-mcp/logs`
    - Note how many workflow runs were found
    - Look for `summary.json` with aggregated data
+{{/if}}
 
 ### Phase 2: Parse Logs for Safe Output Tool Errors
 
@@ -229,13 +255,16 @@ Use the cache memory folder `/tmp/gh-aw/cache-memory/` to build persistent knowl
 **Issue Structure:**
 
 ```markdown
-# Improve [Tool Name] Description to Prevent Agent Errors
+### Improve [Tool Name] Description to Prevent Agent Errors
 
-## Summary
+### Summary
 
 Analysis of the last 24 hours of workflow runs identified **[N] errors** where agents incorrectly used the `[tool_name]` safe output tool. The workflow prompts appear correct, indicating the tool description needs improvement.
 
-## Error Analysis
+<details>
+<summary>🔍 Error Analysis Details</summary>
+
+### Error Analysis
 
 ### Error Pattern 1: [Description]
 
@@ -269,10 +298,12 @@ Analysis of the last 24 hours of workflow runs identified **[N] errors** where a
 
 [Repeat structure above for additional patterns]
 
-## Current Tool Description
+</details>
+
+### Current Tool Description
 
 <details>
-<summary><b>Current description from safe_outputs_tools.json</b></summary>
+<summary>Current description from safe_outputs_tools.json</summary>
 
 ```json
 [Include relevant excerpt from pkg/workflow/js/safe_outputs_tools.json]
@@ -280,16 +311,16 @@ Analysis of the last 24 hours of workflow runs identified **[N] errors** where a
 
 </details>
 
-## Root Cause Analysis
+### Root Cause Analysis
 
 The tool description issues:
 1. [Specific problem 1 - e.g., "Field description is ambiguous"]
 2. [Specific problem 2 - e.g., "Required fields not clearly marked"]
 3. [Specific problem 3 - e.g., "Similar field names cause confusion"]
 
-## Recommended Improvements
+### Recommended Improvements
 
-### Update Tool Description
+#### Update Tool Description
 
 Modify the description in `pkg/workflow/js/safe_outputs_tools.json`:
 
@@ -307,13 +338,13 @@ Modify the description in `pkg/workflow/js/safe_outputs_tools.json`:
    - Make it clearer that `[field_name]` is required
    - Add note about what happens if omitted
 
-### Update Field Descriptions
+#### Update Field Descriptions
 
 For inputSchema properties:
 - **`[field_1]`**: [Current description] → [Improved description]
 - **`[field_2]`**: [Current description] → [Improved description]
 
-## Affected Workflows
+### Affected Workflows
 
 The following workflows had errors with this tool:
 
@@ -321,7 +352,7 @@ The following workflows had errors with this tool:
 - `[workflow-2]` - [N] errors
 - `[workflow-3]` - [N] errors
 
-## Testing Plan
+### Testing Plan
 
 After updating the tool description:
 
@@ -330,7 +361,7 @@ After updating the tool description:
 3. Monitor logs for 2-3 days to verify error rate decreases
 4. Check if agents correctly use the updated descriptions
 
-## Implementation Checklist
+### Implementation Checklist
 
 - [ ] Update tool description in `pkg/workflow/js/safe_outputs_tools.json`
 - [ ] Update field descriptions in inputSchema
@@ -340,7 +371,7 @@ After updating the tool description:
 - [ ] Run `make test` to ensure no regressions
 - [ ] Deploy and monitor error rates
 
-## References
+### References
 
 - Tool schema: `pkg/workflow/js/safe_outputs_tools.json`
 - MCP server loader: `actions/setup/js/safe_outputs_tools_loader.cjs`
@@ -366,6 +397,8 @@ After updating the tool description:
 - **Be specific**: Provide exact field names, workflow names, run IDs
 - **Be evidence-based**: Show actual error examples, not assumptions
 - **Be actionable**: Recommend specific description improvements
+
+- **Report Formatting**: Use h3 (###) or lower for all headers in your report to maintain proper document hierarchy. Wrap long sections in `<details><summary>Section Name</summary>` tags to improve readability and reduce scrolling.
 
 ### Issue Creation Rules
 
@@ -393,54 +426,6 @@ Organize persistent data in `/tmp/gh-aw/cache-memory/safe-output-optimizer/`:
 └── historical-trends.json     # Trend analysis over time
 ```
 
-## 📝 Report Formatting Guidelines
-
-**CRITICAL**: Follow these formatting guidelines to create well-structured, readable reports:
-
-### 1. Header Levels
-**Use h3 (###) or lower for all headers in your report to maintain proper document hierarchy.**
-
-The issue or discussion title serves as h1, so all content headers should start at h3:
-- Use `###` for main sections (e.g., "### Executive Summary", "### Key Metrics")
-- Use `####` for subsections (e.g., "#### Detailed Analysis", "#### Recommendations")
-- Never use `##` (h2) or `#` (h1) in the report body
-
-### 2. Progressive Disclosure
-**Wrap long sections in `<details><summary><b>Section Name</b></summary>` tags to improve readability and reduce scrolling.**
-
-Use collapsible sections for:
-- Detailed analysis and verbose data
-- Per-item breakdowns when there are many items
-- Complete logs, traces, or raw data
-- Secondary information and extra context
-
-Example:
-```markdown
-<details>
-<summary><b>View Detailed Analysis</b></summary>
-
-[Long detailed content here...]
-
-</details>
-```
-
-### 3. Report Structure Pattern
-
-Your report should follow this structure for optimal readability:
-
-1. **Brief Summary** (always visible): 1-2 paragraph overview of key findings
-2. **Key Metrics/Highlights** (always visible): Critical information and important statistics
-3. **Detailed Analysis** (in `<details>` tags): In-depth breakdowns, verbose data, complete lists
-4. **Recommendations** (always visible): Actionable next steps and suggestions
-
-### Design Principles
-
-Create reports that:
-- **Build trust through clarity**: Most important info immediately visible
-- **Exceed expectations**: Add helpful context, trends, comparisons
-- **Create delight**: Use progressive disclosure to reduce overwhelm
-- **Maintain consistency**: Follow the same patterns as other reporting workflows
-
 ## Output Requirements
 
 Your output must:
@@ -464,3 +449,5 @@ A successful run:
 - ✅ Skips issue creation if no tool description issues found
 
 Begin your analysis now. Download logs, identify safe output tool errors, classify root causes, and create an issue if tool description improvements are needed.
+
+{{#runtime-import shared/noop-reminder.md}}

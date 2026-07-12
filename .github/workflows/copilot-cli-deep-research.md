@@ -1,51 +1,72 @@
 ---
-description: Deep research analyzing Copilot CLI current state, available features, and missed optimization opportunities
+private: true
 on:
   schedule:
-    - cron: daily
+  - cron: daily
+max-daily-ai-credits: 10000
 permissions:
+  actions: read
   contents: read
+  discussions: read
   issues: read
   pull-requests: read
-  actions: read
-  discussions: read
-
-engine: copilot
-
+  copilot-requests: write
 network:
   allowed:
-    - defaults
-    - github
-
-tools:
-  github:
-    toolsets: [default, actions]
-  repo-memory:
-    branch-name: memory/copilot-cli-research
-    description: "Copilot CLI research notes and analysis history"
-    file-glob: ["memory/copilot-cli-research/*.json", "memory/copilot-cli-research/*.md"]
-    max-file-size: 204800  # 200KB
-  bash:
-    - "find .github -name '*.md'"
-    - "find .github -type f -exec cat {} +"
-    - "find pkg -name 'copilot*.go'"
-    - "cat pkg/workflow/copilot*.go"
-    - "grep -r *"
-    - "git log --oneline"
-    - "git diff"
-
+  - defaults
+  - github
+imports:
+- shared/reporting.md
+- shared/otlp.md
 safe-outputs:
   create-discussion:
-    title-prefix: "[copilot-cli-research] "
-    category: "research"
-    max: 1
+    category: research
     close-older-discussions: true
-
-timeout-minutes: 20
+    expires: 1d
+    max: 1
+    title-prefix: "[copilot-cli-research] "
+description: Deep research analyzing Copilot CLI current state, available features, and missed optimization opportunities
+emoji: 🔬
+engine:
+  id: copilot
+  copilot-sdk: true
 strict: true
-imports:
-  - shared/mood.md
-  - shared/reporting.md
+timeout-minutes: 20
+tools:
+  bash:
+  - "*"
+  - find .github -name "*.md"
+  - find .github -type f -exec cat {} +
+  - find pkg -name "copilot*.go"
+  - cat pkg/workflow/copilot*.go
+  - grep -r *
+  - git log --oneline
+  - git diff
+  - grep
+  - sort
+  - wc
+  - xargs
+  - basename
+  - echo
+  - cat
+  - ls
+  - head
+  - tail
+  cli-proxy: true
+  github:
+    mode: gh-proxy
+    toolsets:
+    - default
+    - actions
+  repo-memory:
+    branch-name: memory/copilot-cli-research
+    description: Copilot CLI research notes and analysis history
+    file-glob:
+    - "*.json"
+    - "*.md"
+    max-file-size: 204800
+features:
+  gh-aw-detection: true
 ---
 
 # Copilot CLI Deep Research Agent
@@ -63,6 +84,12 @@ You are a research agent tasked with performing a comprehensive analysis of GitH
 Conduct a thorough investigation comparing the **current state of Copilot CLI** (as documented and implemented) with **how it's actually being used** in this repository's agentic workflows.
 
 ## Research Phases
+
+### Tool Guardrails (Required)
+
+- Do **not** use inline Python shell one-liners (for example `shell(python3 -c "...")`) to read or parse repository files.
+- Prefer structured workflow tools for repository inspection (`glob`, `grep`, `view`) before falling back to shell commands.
+- Keep shell usage focused on simple allowed commands; avoid ad-hoc scripting patterns that trigger tool-denial guardrails.
 
 ### Phase 1: Inventory Current Copilot CLI Capabilities
 
@@ -201,77 +228,6 @@ Use the repo-memory tool to maintain research history:
    - Track which recommendations have been implemented
    - Note new features as they're added
 
-## Report Formatting Guidelines
-
-### Header Levels
-**Use h3 (###) or lower for all headers in research reports to maintain proper document hierarchy.**
-
-Research reports have complex structures (executive summary, detailed findings, methodology, appendices). Proper header levels prevent breaking the document hierarchy.
-
-### Progressive Disclosure
-**Wrap detailed research sections in `<details><summary><b>Section Name</b></summary>` tags to improve readability and focus.**
-
-Research reports are naturally long and detailed. Progressive disclosure allows readers to get the executive summary and key findings quickly, while deep-dive sections remain accessible but hidden by default.
-
-Example:
-```markdown
-<details>
-<summary><b>View Complete Research Methodology</b></summary>
-
-[Detailed explanation of research methods, data collection, analysis techniques]
-
-</details>
-```
-
-### Research Report Structure Pattern
-
-Use this structure for comprehensive research reports:
-
-```markdown
-### Executive Summary
-- **Research Topic**: [topic]
-- **Key Findings**: [3-5 main discoveries]
-- **Recommendation**: [primary recommendation]
-
-### Critical Findings
-[Most important discoveries - always visible for quick scanning]
-
-<details>
-<summary><b>View Detailed Analysis</b></summary>
-
-[In-depth analysis with data, charts, technical details]
-
-</details>
-
-<details>
-<summary><b>View Supporting Evidence</b></summary>
-
-[Raw data, code examples, test results, screenshots]
-
-</details>
-
-<details>
-<summary><b>View Research Methodology</b></summary>
-
-[How the research was conducted, tools used, data sources]
-
-</details>
-
-### Recommendations
-[Actionable next steps based on findings - keep visible]
-
-### Future Research
-[Suggested follow-up topics and questions]
-```
-
-### Design Principles
-
-Create reports that:
-1. **Build trust through clarity**: Executive summary and critical findings immediately visible
-2. **Exceed expectations**: Include methodology, supporting evidence, future research directions
-3. **Create delight**: Use progressive disclosure to accommodate both quick readers and deep divers
-4. **Maintain consistency**: Follow the same patterns as other research/analysis workflows
-
 ## Output Format
 
 Create a GitHub discussion with your comprehensive findings:
@@ -282,15 +238,13 @@ Create a GitHub discussion with your comprehensive findings:
 ### Discussion Structure
 
 ```markdown
-# 🔍 Copilot CLI Deep Research Report
-
 **Analysis Date**: [Date]
 **Repository**: ${{ github.repository }}
 **Scope**: [X] total workflows, [Y] using Copilot engine
 
 ---
 
-## 📊 Executive Summary
+### 📊 Executive Summary
 
 **Research Topic**: Copilot CLI Optimization Opportunities
 **Key Findings**: [3-5 main discoveries]
@@ -300,20 +254,23 @@ Create a GitHub discussion with your comprehensive findings:
 
 ---
 
-## Critical Findings
+### Critical Findings
 
-### 🔴 High Priority Issues
+#### 🔴 High Priority Issues
 [Most important issues that need immediate attention - keep visible]
 
-### 🟡 Medium Priority Opportunities
+#### 🟡 Medium Priority Opportunities
 [Important but not urgent optimizations - keep visible]
 
 ---
 
-## 1️⃣ Current State Analysis
+<details>
+<summary><b>View Full Analysis</b></summary>
+
+### 1️⃣ Current State Analysis
 
 <details>
-<summary><b>View Copilot CLI Capabilities Inventory</b></summary>
+<summary>View Copilot CLI Capabilities Inventory</summary>
 
 ### Copilot CLI Capabilities Inventory
 - **Version Information**: [Current version used]
@@ -323,7 +280,7 @@ Create a GitHub discussion with your comprehensive findings:
 </details>
 
 <details>
-<summary><b>View Usage Statistics</b></summary>
+<summary>View Usage Statistics</summary>
 
 ### Usage Statistics
 - **Total Workflows**: [count]
@@ -335,7 +292,7 @@ Create a GitHub discussion with your comprehensive findings:
 
 ---
 
-## 2️⃣ Feature Usage Matrix
+### 2️⃣ Feature Usage Matrix
 
 | Feature Category | Available Features | Used | Not Used | Usage Rate |
 |------------------|-------------------|------|----------|------------|
@@ -347,10 +304,10 @@ Create a GitHub discussion with your comprehensive findings:
 
 ---
 
-## 3️⃣ Missed Opportunities
+### 3️⃣ Missed Opportunities
 
 <details>
-<summary><b>View High Priority Opportunities</b></summary>
+<summary>View High Priority Opportunities</summary>
 
 ### 🔴 High Priority
 
@@ -369,7 +326,7 @@ Create a GitHub discussion with your comprehensive findings:
 </details>
 
 <details>
-<summary><b>View Medium Priority Opportunities</b></summary>
+<summary>View Medium Priority Opportunities</summary>
 
 ### 🟡 Medium Priority
 
@@ -378,7 +335,7 @@ Create a GitHub discussion with your comprehensive findings:
 </details>
 
 <details>
-<summary><b>View Low Priority Opportunities</b></summary>
+<summary>View Low Priority Opportunities</summary>
 
 ### 🟢 Low Priority
 
@@ -388,10 +345,10 @@ Create a GitHub discussion with your comprehensive findings:
 
 ---
 
-## 4️⃣ Specific Workflow Recommendations
+### 4️⃣ Specific Workflow Recommendations
 
 <details>
-<summary><b>View Workflow-Specific Recommendations</b></summary>
+<summary>View Workflow-Specific Recommendations</summary>
 
 ### Workflow: `example-workflow.md`
 - **Current State**: [brief description]
@@ -404,10 +361,10 @@ Create a GitHub discussion with your comprehensive findings:
 
 ---
 
-## 5️⃣ Trends & Insights
+### 5️⃣ Trends & Insights
 
 <details>
-<summary><b>View Historical Trends</b></summary>
+<summary>View Historical Trends</summary>
 
 [If previous research exists in repo-memory]
 - **Changes Since Last Analysis**: [what's improved or changed]
@@ -421,7 +378,7 @@ Create a GitHub discussion with your comprehensive findings:
 
 ---
 
-## 6️⃣ Best Practice Guidelines
+### 6️⃣ Best Practice Guidelines
 
 Based on this research, here are recommended best practices:
 
@@ -431,7 +388,11 @@ Based on this research, here are recommended best practices:
 
 ---
 
-## 7️⃣ Action Items
+</details>
+
+---
+
+### 7️⃣ Action Items
 
 **Immediate Actions** (this week):
 - [ ] [Action 1]
@@ -448,16 +409,16 @@ Based on this research, here are recommended best practices:
 ---
 
 <details>
-<summary><b>View Supporting Evidence & Methodology</b></summary>
+<summary>View Supporting Evidence & Methodology</summary>
 
-## 📚 References
+### 📚 References
 
 - Copilot Engine Documentation: [link]
 - GitHub Agentic Workflows Instructions: [link]
 - Related Workflows: [links]
 - Previous Research: [link to repo-memory if exists]
 
-## Research Methodology
+### Research Methodology
 
 [How the research was conducted, tools used, data sources, analysis techniques]
 
@@ -507,3 +468,5 @@ A successful research report should:
 - ✅ Consider security, performance, and developer experience
 
 **Remember**: The goal is to help the team make better use of Copilot CLI's capabilities and improve the overall quality of agentic workflows in this repository.
+
+{{#runtime-import shared/noop-reminder.md}}

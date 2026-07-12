@@ -10,10 +10,9 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
-
-// Tests for artifact unfold rule implementation
-// Unfold rule: If an artifact download folder contains a single file, move the file to root and delete the folder
 
 func TestFlattenSingleFileArtifacts(t *testing.T) {
 	tests := []struct {
@@ -174,14 +173,14 @@ func TestFlattenSingleFileArtifactsInvalidDirectory(t *testing.T) {
 
 func TestFlattenSingleFileArtifactsWithAuditFiles(t *testing.T) {
 	// Test that flattening works correctly for typical audit artifact files
-	// This test uses unified agent-artifacts structure
+	// This test uses unified agent structure
 	tmpDir := testutil.TempDir(t, "test-*")
 
-	// Create unified agent-artifacts structure as it would be downloaded by gh run download
-	// All single-file artifacts are now in agent-artifacts/tmp/gh-aw/
-	nestedPath := filepath.Join(tmpDir, "agent-artifacts", "tmp", "gh-aw")
+	// Create unified agent structure as it would be downloaded by gh run download
+	// All single-file artifacts are now in agent/tmp/gh-aw/
+	nestedPath := filepath.Join(tmpDir, "agent", "tmp", "gh-aw")
 	if err := os.MkdirAll(nestedPath, 0755); err != nil {
-		t.Fatalf("Failed to create agent-artifacts directory: %v", err)
+		t.Fatalf("Failed to create agent directory: %v", err)
 	}
 
 	unifiedArtifacts := map[string]string{
@@ -268,20 +267,20 @@ func TestFlattenSingleFileArtifactsWithAuditFiles(t *testing.T) {
 		}
 	}
 
-	// Verify agent-artifacts directory is removed
-	agentArtifactsDir := filepath.Join(tmpDir, "agent-artifacts")
+	// Verify agent directory is removed
+	agentArtifactsDir := filepath.Join(tmpDir, "agent")
 	if _, err := os.Stat(agentArtifactsDir); err == nil {
-		t.Errorf("agent-artifacts directory should be removed after flattening")
+		t.Errorf("agent directory should be removed after flattening")
 	}
 }
 
 func TestAuditCanFindFlattenedArtifacts(t *testing.T) {
 	// Simulate what the audit command does - check that it can find artifacts after flattening
-	// This test uses unified agent-artifacts structure
+	// This test uses unified agent structure
 	tmpDir := testutil.TempDir(t, "test-*")
 
 	// Create realistic unified artifact structure before flattening
-	nestedPath := filepath.Join(tmpDir, "agent-artifacts", "tmp", "gh-aw")
+	nestedPath := filepath.Join(tmpDir, "agent", "tmp", "gh-aw")
 	if err := os.MkdirAll(nestedPath, 0755); err != nil {
 		t.Fatalf("Setup failed: %v", err)
 	}
@@ -353,8 +352,8 @@ func TestFlattenUnifiedArtifact(t *testing.T) {
 		{
 			name: "unified artifact with nested structure gets flattened",
 			setup: func(dir string) error {
-				// Create the structure: agent-artifacts/tmp/gh-aw/...
-				nestedPath := filepath.Join(dir, "agent-artifacts", "tmp", "gh-aw")
+				// Create the structure: agent/tmp/gh-aw/...
+				nestedPath := filepath.Join(dir, "agent", "tmp", "gh-aw")
 				if err := os.MkdirAll(nestedPath, 0755); err != nil {
 					return err
 				}
@@ -388,29 +387,57 @@ func TestFlattenUnifiedArtifact(t *testing.T) {
 				"aw-prompts",
 				"mcp-logs",
 			},
-			unexpectedDirs: []string{"agent-artifacts", "tmp", "gh-aw"},
+			unexpectedDirs: []string{"agent", "tmp", "gh-aw"},
 			unexpectedFiles: []string{
-				"agent-artifacts/tmp/gh-aw/aw_info.json",
+				"agent/tmp/gh-aw/aw_info.json",
 				"tmp/gh-aw/aw_info.json",
 			},
 		},
 		{
-			name: "no agent-artifacts directory - no-op",
+			name: "no agent directory - no-op",
 			setup: func(dir string) error {
-				// Create a regular file structure without agent-artifacts
+				// Create a regular file structure without agent
 				return os.WriteFile(filepath.Join(dir, "regular.txt"), []byte("test"), 0644)
 			},
 			expectedFiles: []string{"regular.txt"},
 		},
 		{
-			name: "agent-artifacts without tmp/gh-aw structure - flatten directly",
+			name: "new 'agent' artifact directory gets flattened",
 			setup: func(dir string) error {
-				// Create agent-artifacts with new structure (files directly in agent-artifacts/)
-				artifactDir := filepath.Join(dir, "agent-artifacts")
+				// Create the new structure: agent/ (files directly, no tmp/gh-aw prefix)
+				artifactDir := filepath.Join(dir, "agent")
 				if err := os.MkdirAll(artifactDir, 0755); err != nil {
 					return err
 				}
-				// Create file directly in agent-artifacts (new structure)
+				// agent_output.json at root of artifact
+				if err := os.WriteFile(filepath.Join(artifactDir, "agent_output.json"), []byte("{}"), 0644); err != nil {
+					return err
+				}
+				// safeoutputs.jsonl at root
+				if err := os.WriteFile(filepath.Join(artifactDir, "safeoutputs.jsonl"), []byte("{}"), 0644); err != nil {
+					return err
+				}
+				// mcp-logs subdirectory
+				mcpLogsDir := filepath.Join(artifactDir, "mcp-logs")
+				if err := os.MkdirAll(mcpLogsDir, 0755); err != nil {
+					return err
+				}
+				return os.WriteFile(filepath.Join(mcpLogsDir, "log.txt"), []byte("log"), 0644)
+			},
+			expectedFiles:   []string{"agent_output.json", "safeoutputs.jsonl", "mcp-logs/log.txt"},
+			expectedDirs:    []string{"mcp-logs"},
+			unexpectedDirs:  []string{"agent"},
+			unexpectedFiles: []string{"agent/agent_output.json"},
+		},
+		{
+			name: "agent without tmp/gh-aw structure - flatten directly",
+			setup: func(dir string) error {
+				// Create agent with new structure (files directly in agent/)
+				artifactDir := filepath.Join(dir, "agent")
+				if err := os.MkdirAll(artifactDir, 0755); err != nil {
+					return err
+				}
+				// Create file directly in agent (new structure)
 				if err := os.WriteFile(filepath.Join(artifactDir, "file.txt"), []byte("test"), 0644); err != nil {
 					return err
 				}
@@ -423,7 +450,30 @@ func TestFlattenUnifiedArtifact(t *testing.T) {
 			},
 			expectedDirs:    []string{"subdir"},
 			expectedFiles:   []string{"file.txt", "subdir/nested.txt"},
-			unexpectedFiles: []string{"agent-artifacts/file.txt"},
+			unexpectedFiles: []string{"agent/file.txt"},
+		},
+		{
+			name: "new 'agent' artifact takes precedence over legacy 'agent-artifacts'",
+			setup: func(dir string) error {
+				// Create BOTH: new 'agent' and old 'agent-artifacts'
+				// Only 'agent' should be flattened; 'agent-artifacts' should remain untouched
+				agentDir := filepath.Join(dir, "agent")
+				if err := os.MkdirAll(agentDir, 0755); err != nil {
+					return err
+				}
+				if err := os.WriteFile(filepath.Join(agentDir, "new-file.txt"), []byte("new"), 0644); err != nil {
+					return err
+				}
+				legacyDir := filepath.Join(dir, "agent-artifacts")
+				if err := os.MkdirAll(legacyDir, 0755); err != nil {
+					return err
+				}
+				return os.WriteFile(filepath.Join(legacyDir, "old-file.txt"), []byte("old"), 0644)
+			},
+			expectedFiles:   []string{"new-file.txt"},
+			unexpectedFiles: []string{"agent/new-file.txt"},
+			// agent-artifacts is NOT flattened when agent/ is present
+			unexpectedDirs: []string{"agent"},
 		},
 	}
 
@@ -480,4 +530,109 @@ func TestFlattenUnifiedArtifact(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestFlattenArtifactTree tests the shared flatten helper directly.
+
+func TestFlattenArtifactTreeBasic(t *testing.T) {
+	outputDir := t.TempDir()
+	artifactDir := filepath.Join(outputDir, "myartifact")
+	require.NoError(t, os.MkdirAll(artifactDir, 0750), "setup: create artifactDir")
+	require.NoError(t, os.WriteFile(filepath.Join(artifactDir, "file.txt"), []byte("hello"), 0600), "setup: write file")
+
+	err := flattenArtifactTree(artifactDir, artifactDir, outputDir, "test artifact", false)
+	require.NoError(t, err, "flattenArtifactTree should succeed")
+
+	content, err := os.ReadFile(filepath.Join(outputDir, "file.txt"))
+	require.NoError(t, err, "file should be moved to outputDir")
+	assert.Equal(t, "hello", string(content), "file content should be preserved")
+
+	_, err = os.Stat(artifactDir)
+	assert.True(t, os.IsNotExist(err), "artifactDir should be removed after flattening")
+}
+
+func TestFlattenArtifactTreeNestedDirs(t *testing.T) {
+	outputDir := t.TempDir()
+	artifactDir := filepath.Join(outputDir, "artifact")
+	nestedDir := filepath.Join(artifactDir, "subdir", "deeper")
+	require.NoError(t, os.MkdirAll(nestedDir, 0750), "setup: create nested dirs")
+	require.NoError(t, os.WriteFile(filepath.Join(nestedDir, "nested.txt"), []byte("nested"), 0600), "setup: write nested file")
+
+	err := flattenArtifactTree(artifactDir, artifactDir, outputDir, "nested artifact", false)
+	require.NoError(t, err, "flattenArtifactTree should succeed with nested dirs")
+
+	content, err := os.ReadFile(filepath.Join(outputDir, "subdir", "deeper", "nested.txt"))
+	require.NoError(t, err, "nested file should be moved preserving relative path")
+	assert.Equal(t, "nested", string(content), "nested file content should be preserved")
+
+	_, err = os.Stat(artifactDir)
+	assert.True(t, os.IsNotExist(err), "artifactDir should be removed")
+}
+
+func TestFlattenArtifactTreeDifferentSourceAndArtifactDir(t *testing.T) {
+	// Covers the old-structure unified artifact case where sourceDir is a subdirectory of artifactDir.
+	outputDir := t.TempDir()
+	artifactDir := filepath.Join(outputDir, "agent")
+	sourceDir := filepath.Join(artifactDir, "tmp", "gh-aw")
+	require.NoError(t, os.MkdirAll(sourceDir, 0750), "setup: create old-structure sourceDir")
+	require.NoError(t, os.WriteFile(filepath.Join(sourceDir, "session.json"), []byte(`{}`), 0600), "setup: write file")
+
+	err := flattenArtifactTree(sourceDir, artifactDir, outputDir, "unified agent artifact", false)
+	require.NoError(t, err, "flattenArtifactTree should succeed")
+
+	content, err := os.ReadFile(filepath.Join(outputDir, "session.json"))
+	require.NoError(t, err, "file should be moved to outputDir relative to sourceDir")
+	assert.Equal(t, `{}`, string(content), "file content should be preserved")
+
+	_, err = os.Stat(artifactDir)
+	assert.True(t, os.IsNotExist(err), "entire artifactDir should be removed, not just sourceDir")
+}
+
+func TestFlattenArtifactTreeEmptySource(t *testing.T) {
+	outputDir := t.TempDir()
+	artifactDir := filepath.Join(outputDir, "empty-artifact")
+	require.NoError(t, os.MkdirAll(artifactDir, 0750), "setup: create empty artifactDir")
+
+	err := flattenArtifactTree(artifactDir, artifactDir, outputDir, "empty artifact", false)
+	require.NoError(t, err, "flattenArtifactTree should succeed on empty dir")
+
+	_, err = os.Stat(artifactDir)
+	assert.True(t, os.IsNotExist(err), "empty artifactDir should be removed")
+}
+
+func TestFlattenArtifactTreeMultipleFiles(t *testing.T) {
+	outputDir := t.TempDir()
+	artifactDir := filepath.Join(outputDir, "multi")
+	require.NoError(t, os.MkdirAll(artifactDir, 0750), "setup: create artifactDir")
+
+	files := map[string]string{
+		"a.txt": "content-a",
+		"b.txt": "content-b",
+		"c.txt": "content-c",
+	}
+	for name, body := range files {
+		require.NoError(t, os.WriteFile(filepath.Join(artifactDir, name), []byte(body), 0600), "setup: write "+name)
+	}
+
+	err := flattenArtifactTree(artifactDir, artifactDir, outputDir, "multi artifact", false)
+	require.NoError(t, err, "flattenArtifactTree should succeed")
+
+	for name, expected := range files {
+		content, err := os.ReadFile(filepath.Join(outputDir, name))
+		require.NoError(t, err, "file %s should exist in outputDir", name)
+		assert.Equal(t, expected, string(content), "content of %s should be preserved", name)
+	}
+}
+
+func TestFlattenArtifactTreeVerboseMode(t *testing.T) {
+	outputDir := t.TempDir()
+	artifactDir := filepath.Join(outputDir, "verbose-artifact")
+	require.NoError(t, os.MkdirAll(artifactDir, 0750), "setup: create artifactDir")
+	require.NoError(t, os.WriteFile(filepath.Join(artifactDir, "log.txt"), []byte("log"), 0600), "setup: write file")
+
+	err := flattenArtifactTree(artifactDir, artifactDir, outputDir, "verbose artifact", true)
+	require.NoError(t, err, "flattenArtifactTree should succeed in verbose mode")
+
+	_, err = os.ReadFile(filepath.Join(outputDir, "log.txt"))
+	require.NoError(t, err, "file should be moved in verbose mode too")
 }

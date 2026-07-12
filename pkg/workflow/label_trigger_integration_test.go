@@ -39,19 +39,26 @@ func TestLabelTriggerIntegrationSimple(t *testing.T) {
 		t.Errorf("issues.types = %v, want [labeled]", types)
 	}
 
-	// Check names
-	names, ok := issues["names"].([]string)
+	// Check names (stored as []any by expandLabelTriggerShorthand)
+	namesRaw, ok := issues["names"].([]any)
 	if !ok {
-		t.Fatalf("issues.names is not a string array")
+		t.Fatalf("issues.names is not a []any array")
+	}
+	var names []string
+	for _, n := range namesRaw {
+		if s, isStr := n.(string); isStr {
+			names = append(names, s)
+		}
 	}
 	if len(names) != 2 || names[0] != "bug" || names[1] != "enhancement" {
 		t.Errorf("issues.names = %v, want [bug enhancement]", names)
 	}
 
-	// Check that the native filter marker is present
-	nativeFilter, ok := issues["__gh_aw_native_label_filter__"].(bool)
-	if !ok || !nativeFilter {
-		t.Errorf("__gh_aw_native_label_filter__ = %v, want true", nativeFilter)
+	// Check that the native filter marker is NOT present
+	// (GitHub Actions doesn't support native label filtering for issues)
+	_, hasMarker := issues["__gh_aw_native_label_filter__"]
+	if hasMarker {
+		t.Errorf("__gh_aw_native_label_filter__ should not be present (no native label filtering support)")
 	}
 
 	// Check workflow_dispatch exists
@@ -81,8 +88,8 @@ func TestLabelTriggerIntegrationSimple(t *testing.T) {
 	}
 
 	required, ok := itemNumber["required"].(bool)
-	if !ok || !required {
-		t.Errorf("item_number.required = %v, want true", required)
+	if !ok || required {
+		t.Errorf("item_number.required = %v, want false", required)
 	}
 }
 
@@ -148,10 +155,16 @@ func TestLabelTriggerIntegrationPullRequest(t *testing.T) {
 		t.Errorf("pull_request.types = %v, want [labeled]", types)
 	}
 
-	// Check names
-	names, ok := pr["names"].([]string)
+	// Check names (stored as []any by expandLabelTriggerShorthand)
+	namesRaw, ok := pr["names"].([]any)
 	if !ok {
-		t.Fatalf("pull_request.names is not a string array")
+		t.Fatalf("pull_request.names is not a []any array")
+	}
+	var names []string
+	for _, n := range namesRaw {
+		if s, isStr := n.(string); isStr {
+			names = append(names, s)
+		}
 	}
 	if len(names) != 2 || names[0] != "needs-review" || names[1] != "approved" {
 		t.Errorf("pull_request.names = %v, want [needs-review approved]", names)

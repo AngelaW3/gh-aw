@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -45,7 +46,7 @@ func (c *Compiler) extractStopAfterFromOn(frontmatter map[string]any, workflowDa
 		}
 		return "", nil
 	default:
-		return "", fmt.Errorf("invalid on: section format")
+		return "", errors.New("invalid on: section format")
 	}
 }
 
@@ -78,7 +79,7 @@ func (c *Compiler) processStopAfterConfiguration(frontmatter map[string]any, wor
 			stopAfterLog.Printf("Resolved stop time from %s to %s", originalStopTime, resolvedStopTime)
 
 			if c.verbose && isRelativeStopTime(originalStopTime) {
-				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Refreshed relative stop-after to: %s", resolvedStopTime)))
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Refreshed relative stop-after to: "+resolvedStopTime))
 			} else if c.verbose && originalStopTime != resolvedStopTime {
 				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Refreshed absolute stop-after from '%s' to: %s", originalStopTime, resolvedStopTime)))
 			}
@@ -87,7 +88,7 @@ func (c *Compiler) processStopAfterConfiguration(frontmatter map[string]any, wor
 			stopAfterLog.Printf("Preserving existing stop time from lock file: %s", existingStopTime)
 			workflowData.StopTime = existingStopTime
 			if c.verbose {
-				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Preserving existing stop time from lock file: %s", existingStopTime)))
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Preserving existing stop time from lock file: "+existingStopTime))
 			}
 		} else {
 			// First compilation or no existing stop time, generate new one
@@ -100,7 +101,7 @@ func (c *Compiler) processStopAfterConfiguration(frontmatter map[string]any, wor
 			workflowData.StopTime = resolvedStopTime
 
 			if c.verbose && isRelativeStopTime(originalStopTime) {
-				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Resolved relative stop-after to: %s", resolvedStopTime)))
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Resolved relative stop-after to: "+resolvedStopTime))
 			} else if c.verbose && originalStopTime != resolvedStopTime {
 				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Parsed absolute stop-after from '%s' to: %s", originalStopTime, resolvedStopTime)))
 			}
@@ -146,14 +147,45 @@ func ExtractStopTimeFromLockFile(lockFilePath string) string {
 		return ""
 	}
 
-	lines := strings.Split(string(content), "\n")
-	for _, line := range lines {
-		// Look for GH_AW_STOP_TIME: YYYY-MM-DD HH:MM:SS
-		// This is in the env section of the stop time check job
-		if strings.Contains(line, "GH_AW_STOP_TIME:") {
-			prefix := "GH_AW_STOP_TIME:"
-			if idx := strings.Index(line, prefix); idx != -1 {
-				return strings.TrimSpace(line[idx+len(prefix):])
+	contentStr := string(content)
+
+	// Try to extract from metadata first
+	metadata, isLegacy, err := ExtractMetadataFromLockFile(contentStr)
+
+	// If metadata extraction failed with an error (malformed JSON), log warning but don't fall back
+	// This is different from no metadata (which is intentional for legacy files)
+	if err != nil {
+		stopAfterLog.Printf("Warning: Failed to parse metadata from %s: %v. Falling back to legacy extraction.", lockFilePath, err)
+		// Malformed metadata - fall through to legacy extraction as a safety measure
+		// but this indicates a potential issue with the lock file
+	} else if metadata != nil && metadata.StopTime != "" {
+		// Successfully extracted stop time from metadata
+		stopAfterLog.Printf("Extracted stop time from metadata: %s", metadata.StopTime)
+		return metadata.StopTime
+	}
+
+	// Validate lock file schema compatibility before parsing
+	// Non-critical operation - continue even if validation fails
+	if err := ValidateLockSchemaCompatibility(contentStr, lockFilePath); err != nil {
+		stopAfterLog.Printf("Warning: Lock file schema validation failed for %s: %v", lockFilePath, err)
+		// Continue anyway for legacy compatibility
+	}
+
+	// Legacy fallback: Look for GH_AW_STOP_TIME in the workflow body
+	// Use legacy method if: no metadata, legacy format, metadata exists but stop_time is empty, or metadata was malformed
+	if err != nil || metadata == nil || isLegacy || metadata.StopTime == "" {
+		lines := strings.SplitSeq(contentStr, "\n")
+		for line := range lines {
+			// Look for GH_AW_STOP_TIME: YYYY-MM-DD HH:MM:SS
+			// This is in the env section of the stop time check job
+			if strings.Contains(line, "GH_AW_STOP_TIME:") {
+				prefix := "GH_AW_STOP_TIME:"
+				if _, after, ok := strings.Cut(line, prefix); ok {
+					extracted := strings.TrimSpace(after)
+					// Strip surrounding quotes added by newer compiler versions
+					extracted = strings.Trim(extracted, "\"")
+					return extracted
+				}
 			}
 		}
 	}
@@ -196,7 +228,7 @@ func (c *Compiler) extractSkipIfMatchFromOn(frontmatter map[string]any, workflow
 				// Object format: skip-if-match: { query: "...", max: 3 }
 				queryVal, hasQuery := skip["query"]
 				if !hasQuery {
-					return nil, fmt.Errorf("skip-if-match object must have a 'query' field. Example:\n  skip-if-match:\n    query: \"is:issue is:open\"\n    max: 3")
+					return nil, errors.New("skip-if-match object must have a 'query' field. Example:\n  skip-if-match:\n    query: \"is:issue is:open\"\n    max: 3")
 				}
 
 				queryStr, ok := queryVal.(string)
@@ -225,9 +257,16 @@ func (c *Compiler) extractSkipIfMatchFromOn(frontmatter map[string]any, workflow
 					}
 				}
 
+				// Extract scope (auth is now configured via top-level on.github-app / on.github-token)
+				scope, err := extractSkipIfScope(skip, "skip-if-match")
+				if err != nil {
+					return nil, err
+				}
+
 				return &SkipIfMatchConfig{
 					Query: queryStr,
 					Max:   maxVal,
+					Scope: scope,
 				}, nil
 			default:
 				return nil, fmt.Errorf("skip-if-match value must be a string or object, got %T. Examples:\n  skip-if-match: \"is:issue is:open\"\n  skip-if-match:\n    query: \"is:pr is:open\"\n    max: 3", skipIfMatch)
@@ -235,7 +274,7 @@ func (c *Compiler) extractSkipIfMatchFromOn(frontmatter map[string]any, workflow
 		}
 		return nil, nil
 	default:
-		return nil, fmt.Errorf("invalid on: section format")
+		return nil, errors.New("invalid on: section format")
 	}
 }
 
@@ -275,7 +314,7 @@ func (c *Compiler) extractSkipIfNoMatchFromOn(frontmatter map[string]any, workfl
 				// Object format: skip-if-no-match: { query: "...", min: 3 }
 				queryVal, hasQuery := skip["query"]
 				if !hasQuery {
-					return nil, fmt.Errorf("skip-if-no-match object must have a 'query' field. Example:\n  skip-if-no-match:\n    query: \"is:pr is:open\"\n    min: 3")
+					return nil, errors.New("skip-if-no-match object must have a 'query' field. Example:\n  skip-if-no-match:\n    query: \"is:pr is:open\"\n    min: 3")
 				}
 
 				queryStr, ok := queryVal.(string)
@@ -304,9 +343,16 @@ func (c *Compiler) extractSkipIfNoMatchFromOn(frontmatter map[string]any, workfl
 					}
 				}
 
+				// Extract scope (auth is now configured via top-level on.github-app / on.github-token)
+				scope, err := extractSkipIfScope(skip, "skip-if-no-match")
+				if err != nil {
+					return nil, err
+				}
+
 				return &SkipIfNoMatchConfig{
 					Query: queryStr,
 					Min:   minVal,
+					Scope: scope,
 				}, nil
 			default:
 				return nil, fmt.Errorf("skip-if-no-match value must be a string or object, got %T. Examples:\n  skip-if-no-match: \"is:pr is:open\"\n  skip-if-no-match:\n    query: \"is:pr is:open\"\n    min: 3", skipIfNoMatch)
@@ -314,7 +360,7 @@ func (c *Compiler) extractSkipIfNoMatchFromOn(frontmatter map[string]any, workfl
 		}
 		return nil, nil
 	default:
-		return nil, fmt.Errorf("invalid on: section format")
+		return nil, errors.New("invalid on: section format")
 	}
 }
 
@@ -327,11 +373,11 @@ func (c *Compiler) processSkipIfMatchConfiguration(frontmatter map[string]any, w
 	}
 	workflowData.SkipIfMatch = skipIfMatchConfig
 
-	if c.verbose && workflowData.SkipIfMatch != nil {
+	if workflowData.SkipIfMatch != nil {
 		if workflowData.SkipIfMatch.Max == 1 {
-			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Skip-if-match query configured: %s (max: 1 match)", workflowData.SkipIfMatch.Query)))
+			stopAfterLog.Printf("Skip-if-match query configured: %s (max: 1 match)", workflowData.SkipIfMatch.Query)
 		} else {
-			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Skip-if-match query configured: %s (max: %d matches)", workflowData.SkipIfMatch.Query, workflowData.SkipIfMatch.Max)))
+			stopAfterLog.Printf("Skip-if-match query configured: %s (max: %d matches)", workflowData.SkipIfMatch.Query, workflowData.SkipIfMatch.Max)
 		}
 	}
 
@@ -347,13 +393,147 @@ func (c *Compiler) processSkipIfNoMatchConfiguration(frontmatter map[string]any,
 	}
 	workflowData.SkipIfNoMatch = skipIfNoMatchConfig
 
-	if c.verbose && workflowData.SkipIfNoMatch != nil {
+	if workflowData.SkipIfNoMatch != nil {
 		if workflowData.SkipIfNoMatch.Min == 1 {
-			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Skip-if-no-match query configured: %s (min: 1 match)", workflowData.SkipIfNoMatch.Query)))
+			stopAfterLog.Printf("Skip-if-no-match query configured: %s (min: 1 match)", workflowData.SkipIfNoMatch.Query)
 		} else {
-			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Skip-if-no-match query configured: %s (min: %d matches)", workflowData.SkipIfNoMatch.Query, workflowData.SkipIfNoMatch.Min)))
+			stopAfterLog.Printf("Skip-if-no-match query configured: %s (min: %d matches)", workflowData.SkipIfNoMatch.Query, workflowData.SkipIfNoMatch.Min)
 		}
 	}
 
 	return nil
+}
+
+// extractSkipIfCheckFailingFromOn extracts the skip-if-check-failing value from the on: section
+func (c *Compiler) extractSkipIfCheckFailingFromOn(frontmatter map[string]any, workflowData ...*WorkflowData) (*SkipIfCheckFailingConfig, error) {
+	// Use cached On field from ParsedFrontmatter if available (when workflowData is provided)
+	var onSection any
+	var exists bool
+	if len(workflowData) > 0 && workflowData[0] != nil && workflowData[0].ParsedFrontmatter != nil && workflowData[0].ParsedFrontmatter.On != nil {
+		onSection = workflowData[0].ParsedFrontmatter.On
+		exists = true
+	} else {
+		onSection, exists = frontmatter["on"]
+	}
+
+	if !exists {
+		return nil, nil
+	}
+
+	// Handle different formats of the on: section
+	switch on := onSection.(type) {
+	case string:
+		// Simple string format like "on: push" - no skip-if-check-failing possible
+		return nil, nil
+	case map[string]any:
+		// Complex object format - look for skip-if-check-failing
+		if skipIfCheckFailing, exists := on["skip-if-check-failing"]; exists {
+			switch skip := skipIfCheckFailing.(type) {
+			case nil:
+				// Null value (bare key with no value): skip-if-check-failing:
+				return &SkipIfCheckFailingConfig{}, nil
+			case bool:
+				// Simple boolean format: skip-if-check-failing: true
+				if !skip {
+					return nil, errors.New("skip-if-check-failing: false is not valid; remove the field to disable the check")
+				}
+				return &SkipIfCheckFailingConfig{}, nil
+			case map[string]any:
+				// Object format: skip-if-check-failing: { include: [...], exclude: [...], branch: "...", allow-pending: true }
+				config := &SkipIfCheckFailingConfig{}
+
+				// Extract include list (optional)
+				if includeRaw, hasInclude := skip["include"]; hasInclude {
+					includeSlice, ok := includeRaw.([]any)
+					if !ok {
+						return nil, errors.New("skip-if-check-failing 'include' field must be a list of strings. Example:\n  skip-if-check-failing:\n    include:\n      - build\n      - test")
+					}
+					for _, item := range includeSlice {
+						s, ok := item.(string)
+						if !ok {
+							return nil, fmt.Errorf("skip-if-check-failing 'include' list items must be strings, got %T", item)
+						}
+						config.Include = append(config.Include, s)
+					}
+				}
+
+				// Extract exclude list (optional)
+				if excludeRaw, hasExclude := skip["exclude"]; hasExclude {
+					excludeSlice, ok := excludeRaw.([]any)
+					if !ok {
+						return nil, errors.New("skip-if-check-failing 'exclude' field must be a list of strings. Example:\n  skip-if-check-failing:\n    exclude:\n      - lint")
+					}
+					for _, item := range excludeSlice {
+						s, ok := item.(string)
+						if !ok {
+							return nil, fmt.Errorf("skip-if-check-failing 'exclude' list items must be strings, got %T", item)
+						}
+						config.Exclude = append(config.Exclude, s)
+					}
+				}
+
+				// Extract branch (optional)
+				if branchRaw, hasBranch := skip["branch"]; hasBranch {
+					branchStr, ok := branchRaw.(string)
+					if !ok {
+						return nil, fmt.Errorf("skip-if-check-failing 'branch' field must be a string, got %T. Example: branch: main", branchRaw)
+					}
+					config.Branch = branchStr
+				}
+
+				// Extract allow-pending (optional, defaults to false — pending counts as failing)
+				if allowPendingRaw, hasAllowPending := skip["allow-pending"]; hasAllowPending {
+					allowPending, ok := allowPendingRaw.(bool)
+					if !ok {
+						return nil, fmt.Errorf("skip-if-check-failing 'allow-pending' field must be a boolean, got %T. Example: allow-pending: true", allowPendingRaw)
+					}
+					config.AllowPending = allowPending
+				}
+
+				return config, nil
+			default:
+				return nil, fmt.Errorf("skip-if-check-failing value must be true or an object, got %T. Examples:\n  skip-if-check-failing:\n  skip-if-check-failing: true\n  skip-if-check-failing:\n    include:\n      - build\n    branch: main\n    allow-pending: true", skipIfCheckFailing)
+			}
+		}
+		return nil, nil
+	default:
+		return nil, errors.New("invalid on: section format")
+	}
+}
+
+// processSkipIfCheckFailingConfiguration extracts and processes skip-if-check-failing configuration from frontmatter
+func (c *Compiler) processSkipIfCheckFailingConfiguration(frontmatter map[string]any, workflowData *WorkflowData) error {
+	skipIfCheckFailingConfig, err := c.extractSkipIfCheckFailingFromOn(frontmatter, workflowData)
+	if err != nil {
+		return err
+	}
+	workflowData.SkipIfCheckFailing = skipIfCheckFailingConfig
+
+	if workflowData.SkipIfCheckFailing != nil {
+		stopAfterLog.Printf("Skip-if-check-failing configured: include=%v, exclude=%v, branch=%q, allow-pending=%v",
+			workflowData.SkipIfCheckFailing.Include,
+			workflowData.SkipIfCheckFailing.Exclude,
+			workflowData.SkipIfCheckFailing.Branch,
+			workflowData.SkipIfCheckFailing.AllowPending,
+		)
+	}
+
+	return nil
+}
+
+// object configuration. Auth fields (github-token, github-app) are configured at the top-level
+// on: section and are no longer accepted inside skip-if blocks.
+// conditionName is used only for error messages (e.g. "skip-if-match").
+func extractSkipIfScope(skip map[string]any, conditionName string) (string, error) {
+	if scopeRaw, hasScope := skip["scope"]; hasScope {
+		scopeStr, ok := scopeRaw.(string)
+		if !ok {
+			return "", fmt.Errorf("%s 'scope' field must be a string, got %T. Example: scope: none", conditionName, scopeRaw)
+		}
+		if scopeStr != "none" {
+			return "", fmt.Errorf("%s 'scope' field must be \"none\" or omitted, got %q", conditionName, scopeStr)
+		}
+		return scopeStr, nil
+	}
+	return "", nil
 }

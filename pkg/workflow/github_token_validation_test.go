@@ -54,6 +54,17 @@ func TestGitHubTokenValidation(t *testing.T) {
 			token:       "${{ secrets.TOKEN1 || secrets.TOKEN2 }}",
 			expectError: false,
 		},
+		// Valid cases - job output expressions
+		{
+			name:        "valid job output expression - needs.auth.outputs.token",
+			token:       "${{ needs.auth.outputs.token }}",
+			expectError: false,
+		},
+		{
+			name:        "valid job output expression - with spaces",
+			token:       "${{  needs.auth.outputs.token  }}",
+			expectError: false,
+		},
 		// Invalid cases - plaintext secrets
 		{
 			name:        "invalid - plaintext GitHub PAT",
@@ -109,14 +120,15 @@ func TestGitHubTokenValidation(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tmpDir := testutil.TempDir(t, "github-token-validation-test")
 
+			// Test validation in tools.github.github-token
 			testContent := `---
 name: Test GitHub Token Validation
 on:
   workflow_dispatch:
 engine: copilot
-github-token: ` + tt.token + `
 tools:
   github:
+    github-token: ` + tt.token + `
     allowed: [list_issues]
 ---
 
@@ -155,6 +167,11 @@ func TestGitHubTokenValidationInSafeOutputs(t *testing.T) {
 		{
 			name:        "valid token in safe-outputs",
 			token:       "${{ secrets.SAFE_OUTPUTS_PAT }}",
+			expectError: false,
+		},
+		{
+			name:        "valid job output token in safe-outputs",
+			token:       "${{ needs.auth.outputs.token }}",
 			expectError: false,
 		},
 		{
@@ -215,6 +232,11 @@ func TestGitHubTokenValidationInIndividualSafeOutput(t *testing.T) {
 			expectError: false,
 		},
 		{
+			name:        "valid job output token in individual safe-output",
+			token:       "${{ needs.auth.outputs.token }}",
+			expectError: false,
+		},
+		{
 			name:        "invalid token in individual safe-output",
 			token:       "github_pat_plaintext",
 			expectError: true,
@@ -272,6 +294,11 @@ func TestGitHubTokenValidationInGitHubTool(t *testing.T) {
 			expectError: false,
 		},
 		{
+			name:        "valid job output token in github tool",
+			token:       "${{ needs.auth.outputs.token }}",
+			expectError: false,
+		},
+		{
 			name:        "invalid token in github tool",
 			token:       "plaintext_secret",
 			expectError: true,
@@ -320,12 +347,16 @@ tools:
 func TestGitHubTokenValidationErrorMessage(t *testing.T) {
 	tmpDir := testutil.TempDir(t, "error-message-test")
 
+	// Test validation in tools.github.github-token with plaintext secret
 	testContent := `---
 name: Test Error Message
 on:
   workflow_dispatch:
 engine: copilot
-github-token: ghp_actualSecretInPlainText
+tools:
+  github:
+    github-token: ghp_actualSecretInPlainText
+    allowed: [list_issues]
 ---
 
 # Test Error Message
@@ -359,7 +390,6 @@ name: Test Multiple Tokens
 on:
   workflow_dispatch:
 engine: copilot
-github-token: ${{ secrets.TOPLEVEL_TOKEN }}
 tools:
   github:
     github-token: plaintext_token_in_github_tool

@@ -66,12 +66,10 @@ on:
   schedule:
     - cron: "0 9 * * 1"
 permissions:
-  contents: write
+  contents: read
   issues: read
   pull-requests: read
 strict: false
-features:
-  dangerous-permissions-write: true
 ---
 
 # Verbose Test Workflow
@@ -148,7 +146,7 @@ This workflow has invalid frontmatter.
 			verbose:        false,
 			engineOverride: "",
 			expectError:    true,
-			errorContains:  "yaml",
+			errorContains:  "error:",
 		},
 		{
 			name: "compilation with nonexistent file",
@@ -158,7 +156,7 @@ This workflow has invalid frontmatter.
 			verbose:        false,
 			engineOverride: "",
 			expectError:    true,
-			errorContains:  "no such file",
+			errorContains:  "failed to read file",
 		},
 		{
 			name: "compilation with invalid engine override",
@@ -225,7 +223,7 @@ Test compilation with invalid engine.
 			}
 
 			// Test compileWorkflow function
-			err = compileWorkflow(workflowFile, tt.verbose, false, tt.engineOverride)
+			err = compileWorkflow(context.Background(), workflowFile, tt.verbose, false, tt.engineOverride)
 
 			if tt.expectError {
 				if err == nil {
@@ -465,7 +463,7 @@ This is a test workflow for compilation.
 				return os.MkdirAll(workflowsDir, 0755)
 			},
 			expectError:   true,
-			errorContains: "workflow 'nonexistent' not found",
+			errorContains: "compilation failed",
 		},
 		{
 			name:       "compile with full path still works (backward compatibility)",
@@ -761,7 +759,7 @@ func TestPrintCompilationSummaryWithFailedWorkflows(t *testing.T) {
 			// Since we can't easily capture stderr in this test context,
 			// we'll just verify the function doesn't panic
 			// The manual testing will verify the actual output format
-			printCompilationSummary(tt.stats)
+			printCompilationSummary(tt.stats, false)
 
 			// Verify that failed workflows are tracked correctly
 			if tt.stats.Errors > 0 && len(tt.stats.FailedWorkflows) != tt.stats.Errors {

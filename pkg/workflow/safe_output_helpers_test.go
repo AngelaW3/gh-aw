@@ -27,16 +27,16 @@ func TestBuildGitHubScriptStep(t *testing.T) {
 				StepID:      "test_step",
 				MainJobName: "main_job",
 				Script:      "console.log('test');",
-				Token:       "",
+				CustomToken: "",
 			},
 			expectedInSteps: []string{
 				"- name: Download agent output artifact",
 				"- name: Setup agent output environment variable",
 				"- name: Test Step",
 				"id: test_step",
-				"uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd",
+				"uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3",
 				"env:",
-				"GH_AW_AGENT_OUTPUT: ${{ env.GH_AW_AGENT_OUTPUT }}",
+				"GH_AW_AGENT_OUTPUT: ${{ steps.setup-agent-output-env.outputs.GH_AW_AGENT_OUTPUT }}",
 				"with:",
 				"script: |",
 				"console.log('test');",
@@ -55,16 +55,16 @@ func TestBuildGitHubScriptStep(t *testing.T) {
 					"          GH_AW_ISSUE_TITLE_PREFIX: \"[bot] \"\n",
 					"          GH_AW_ISSUE_LABELS: \"automation,ai\"\n",
 				},
-				Script: "const issue = true;",
-				Token:  "",
+				Script:      "const issue = true;",
+				CustomToken: "",
 			},
 			expectedInSteps: []string{
 				"- name: Download agent output artifact",
 				"- name: Setup agent output environment variable",
 				"- name: Create Issue",
 				"id: create_issue",
-				"uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd",
-				"GH_AW_AGENT_OUTPUT: ${{ env.GH_AW_AGENT_OUTPUT }}",
+				"uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3",
+				"GH_AW_AGENT_OUTPUT: ${{ steps.setup-agent-output-env.outputs.GH_AW_AGENT_OUTPUT }}",
 				"GH_AW_ISSUE_TITLE_PREFIX: \"[bot] \"",
 				"GH_AW_ISSUE_LABELS: \"automation,ai\"",
 				"const issue = true;",
@@ -86,14 +86,14 @@ func TestBuildGitHubScriptStep(t *testing.T) {
 				StepID:      "process",
 				MainJobName: "main",
 				Script:      "const x = 1;",
-				Token:       "",
+				CustomToken: "",
 			},
 			expectedInSteps: []string{
 				"- name: Download agent output artifact",
 				"- name: Setup agent output environment variable",
 				"- name: Process Output",
 				"id: process",
-				"GH_AW_AGENT_OUTPUT: ${{ env.GH_AW_AGENT_OUTPUT }}",
+				"GH_AW_AGENT_OUTPUT: ${{ steps.setup-agent-output-env.outputs.GH_AW_AGENT_OUTPUT }}",
 				"CUSTOM_VAR_1: value1",
 				"CUSTOM_VAR_2: value2",
 			},
@@ -108,7 +108,7 @@ func TestBuildGitHubScriptStep(t *testing.T) {
 				StepID:      "secure",
 				MainJobName: "main",
 				Script:      "const secure = true;",
-				Token:       "${{ secrets.CUSTOM_TOKEN }}",
+				CustomToken: "${{ secrets.CUSTOM_TOKEN }}",
 			},
 			expectedInSteps: []string{
 				"- name: Secure Action",
@@ -140,8 +140,8 @@ func TestBuildGitHubScriptStep(t *testing.T) {
 			if !strings.Contains(stepsStr, "id:") {
 				t.Error("Expected step to have 'id:' field")
 			}
-			if !strings.Contains(stepsStr, "uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd") {
-				t.Error("Expected step to use actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd")
+			if !strings.Contains(stepsStr, "uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3") {
+				t.Error("Expected step to use actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3")
 			}
 			if !strings.Contains(stepsStr, "env:") {
 				t.Error("Expected step to have 'env:' section")
@@ -175,8 +175,8 @@ func TestBuildGitHubScriptStepMaintainsOrder(t *testing.T) {
 		CustomEnvVars: []string{
 			"          CUSTOM_VAR: custom_value\n",
 		},
-		Script: "const test = 1;",
-		Token:  "",
+		Script:      "const test = 1;",
+		CustomToken: "",
 	}
 
 	steps := compiler.buildGitHubScriptStep(workflowData, config)
@@ -226,7 +226,7 @@ func TestApplySafeOutputEnvToMap(t *testing.T) {
 				SafeOutputs: &SafeOutputsConfig{},
 			},
 			expected: map[string]string{
-				"GH_AW_SAFE_OUTPUTS": "${{ env.GH_AW_SAFE_OUTPUTS }}",
+				"GH_AW_SAFE_OUTPUTS": "${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS }}",
 			},
 		},
 		{
@@ -237,7 +237,7 @@ func TestApplySafeOutputEnvToMap(t *testing.T) {
 				},
 			},
 			expected: map[string]string{
-				"GH_AW_SAFE_OUTPUTS":        "${{ env.GH_AW_SAFE_OUTPUTS }}",
+				"GH_AW_SAFE_OUTPUTS":        "${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS }}",
 				"GH_AW_SAFE_OUTPUTS_STAGED": "true",
 			},
 		},
@@ -249,7 +249,7 @@ func TestApplySafeOutputEnvToMap(t *testing.T) {
 				SafeOutputs:      &SafeOutputsConfig{},
 			},
 			expected: map[string]string{
-				"GH_AW_SAFE_OUTPUTS":        "${{ env.GH_AW_SAFE_OUTPUTS }}",
+				"GH_AW_SAFE_OUTPUTS":        "${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS }}",
 				"GH_AW_SAFE_OUTPUTS_STAGED": "true",
 				"GH_AW_TARGET_REPO_SLUG":    "owner/repo",
 			},
@@ -266,7 +266,7 @@ func TestApplySafeOutputEnvToMap(t *testing.T) {
 				},
 			},
 			expected: map[string]string{
-				"GH_AW_SAFE_OUTPUTS":        "${{ env.GH_AW_SAFE_OUTPUTS }}",
+				"GH_AW_SAFE_OUTPUTS":        "${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS }}",
 				"GH_AW_ASSETS_BRANCH":       "\"gh-aw-assets\"",
 				"GH_AW_ASSETS_MAX_SIZE_KB":  "10240",
 				"GH_AW_ASSETS_ALLOWED_EXTS": "\".png,.jpg,.jpeg\"",
@@ -294,94 +294,70 @@ func TestApplySafeOutputEnvToMap(t *testing.T) {
 	}
 }
 
-// TestApplySafeOutputEnvToSlice verifies the helper function for YAML string slices
-func TestApplySafeOutputEnvToSlice(t *testing.T) {
-	tests := []struct {
-		name         string
-		workflowData *WorkflowData
-		expected     []string
-	}{
-		{
-			name: "nil SafeOutputs",
-			workflowData: &WorkflowData{
-				SafeOutputs: nil,
-			},
-			expected: []string{},
-		},
-		{
-			name: "basic safe outputs",
-			workflowData: &WorkflowData{
-				SafeOutputs: &SafeOutputsConfig{},
-			},
-			expected: []string{
-				"          GH_AW_SAFE_OUTPUTS: ${{ env.GH_AW_SAFE_OUTPUTS }}",
-			},
-		},
-		{
-			name: "safe outputs with staged flag",
-			workflowData: &WorkflowData{
-				SafeOutputs: &SafeOutputsConfig{
-					Staged: true,
-				},
-			},
-			expected: []string{
-				"          GH_AW_SAFE_OUTPUTS: ${{ env.GH_AW_SAFE_OUTPUTS }}",
-				"          GH_AW_SAFE_OUTPUTS_STAGED: \"true\"",
-			},
-		},
-		{
-			name: "trial mode",
-			workflowData: &WorkflowData{
-				TrialMode:        true,
-				TrialLogicalRepo: "owner/repo",
-				SafeOutputs:      &SafeOutputsConfig{},
-			},
-			expected: []string{
-				"          GH_AW_SAFE_OUTPUTS: ${{ env.GH_AW_SAFE_OUTPUTS }}",
-				"          GH_AW_SAFE_OUTPUTS_STAGED: \"true\"",
-				"          GH_AW_TARGET_REPO_SLUG: \"owner/repo\"",
-			},
-		},
-		{
-			name: "upload assets config",
-			workflowData: &WorkflowData{
-				SafeOutputs: &SafeOutputsConfig{
-					UploadAssets: &UploadAssetsConfig{
-						BranchName:  "gh-aw-assets",
-						MaxSizeKB:   10240,
-						AllowedExts: []string{".png", ".jpg", ".jpeg"},
-					},
-				},
-			},
-			expected: []string{
-				"          GH_AW_SAFE_OUTPUTS: ${{ env.GH_AW_SAFE_OUTPUTS }}",
-				"          GH_AW_ASSETS_BRANCH: \"gh-aw-assets\"",
-				"          GH_AW_ASSETS_MAX_SIZE_KB: 10240",
-				"          GH_AW_ASSETS_ALLOWED_EXTS: \".png,.jpg,.jpeg\"",
-			},
-		},
-	}
+// TestApplyTraceContextEnvToMap verifies the helper function that injects TRACEPARENT
+// into the engine execution step environment.
+func TestApplyTraceContextEnvToMap(t *testing.T) {
+	t.Run("adds TRACEPARENT to empty map", func(t *testing.T) {
+		env := make(map[string]string)
+		applyTraceContextEnvToMap(env)
+		if len(env) != 1 {
+			t.Errorf("Expected 1 env var, got %d", len(env))
+		}
+		val, ok := env["TRACEPARENT"]
+		if !ok {
+			t.Fatal("Expected TRACEPARENT to be set")
+		}
+		// Must be a GitHub Actions expression that produces the W3C traceparent format
+		// when both OTEL IDs are present, and an empty string otherwise.
+		if !strings.Contains(val, "GITHUB_AW_OTEL_TRACE_ID") {
+			t.Errorf("TRACEPARENT expression should reference GITHUB_AW_OTEL_TRACE_ID, got: %q", val)
+		}
+		if !strings.Contains(val, "GITHUB_AW_OTEL_PARENT_SPAN_ID") {
+			t.Errorf("TRACEPARENT expression should reference GITHUB_AW_OTEL_PARENT_SPAN_ID, got: %q", val)
+		}
+		if !strings.Contains(val, "00-") {
+			t.Errorf("TRACEPARENT expression should include W3C version '00-', got: %q", val)
+		}
+		if !strings.Contains(val, "-01") {
+			t.Errorf("TRACEPARENT expression should include trace-flags '-01', got: %q", val)
+		}
+		// Fallback to empty string when OTEL not configured
+		if !strings.Contains(val, "|| ''") {
+			t.Errorf("TRACEPARENT expression should fall back to empty string when OTEL not configured, got: %q", val)
+		}
+	})
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var stepLines []string
-			applySafeOutputEnvToSlice(&stepLines, tt.workflowData)
+	t.Run("sets TRACEPARENT unconditionally", func(t *testing.T) {
+		// applyTraceContextEnvToMap always sets TRACEPARENT. User overrides are applied
+		// afterwards by the engine via maps.Copy(env, workflowData.EngineConfig.Env),
+		// so they naturally win without needing a conditional here.
+		env := map[string]string{"TRACEPARENT": "00-custom-parent-01"}
+		applyTraceContextEnvToMap(env)
+		// The function overwrites any prior value with the GitHub Actions expression.
+		if env["TRACEPARENT"] == "" {
+			t.Error("TRACEPARENT should not be empty after applyTraceContextEnvToMap")
+		}
+		if env["TRACEPARENT"] == "00-custom-parent-01" {
+			t.Error("applyTraceContextEnvToMap should replace the prior value with the GHA expression")
+		}
+	})
 
-			if len(stepLines) != len(tt.expected) {
-				t.Errorf("Expected %d lines, got %d", len(tt.expected), len(stepLines))
-			}
-
-			for i, expectedLine := range tt.expected {
-				if i >= len(stepLines) {
-					t.Errorf("Missing expected line %d: %q", i, expectedLine)
-					continue
-				}
-				if stepLines[i] != expectedLine {
-					t.Errorf("Line %d: expected %q, got %q", i, expectedLine, stepLines[i])
-				}
-			}
-		})
-	}
+	t.Run("preserves existing keys in map", func(t *testing.T) {
+		env := map[string]string{
+			"ANTHROPIC_API_KEY": "${{ secrets.ANTHROPIC_API_KEY }}",
+			"GH_AW_PHASE":       "agent",
+		}
+		applyTraceContextEnvToMap(env)
+		if env["ANTHROPIC_API_KEY"] != "${{ secrets.ANTHROPIC_API_KEY }}" {
+			t.Error("applyTraceContextEnvToMap should not modify existing ANTHROPIC_API_KEY")
+		}
+		if env["GH_AW_PHASE"] != "agent" {
+			t.Error("applyTraceContextEnvToMap should not modify existing GH_AW_PHASE")
+		}
+		if _, ok := env["TRACEPARENT"]; !ok {
+			t.Error("applyTraceContextEnvToMap should add TRACEPARENT")
+		}
+	})
 }
 
 // TestBuildWorkflowMetadataEnvVars verifies the helper function for workflow metadata env vars
@@ -390,6 +366,7 @@ func TestBuildWorkflowMetadataEnvVars(t *testing.T) {
 		name           string
 		workflowName   string
 		workflowSource string
+		localSourceURL string
 		expected       []string
 	}{
 		{
@@ -406,7 +383,7 @@ func TestBuildWorkflowMetadataEnvVars(t *testing.T) {
 			expected: []string{
 				"          GH_AW_WORKFLOW_NAME: \"Issue Triage\"\n",
 				"          GH_AW_WORKFLOW_SOURCE: \"owner/repo/workflows/triage.md@main\"\n",
-				"          GH_AW_WORKFLOW_SOURCE_URL: \"${{ github.server_url }}/owner/repo/tree/main/workflows/triage.md\"\n",
+				"          GH_AW_WORKFLOW_SOURCE_URL: \"${{ github.server_url }}/owner/repo/blob/main/workflows/triage.md\"\n",
 			},
 		},
 		{
@@ -416,7 +393,7 @@ func TestBuildWorkflowMetadataEnvVars(t *testing.T) {
 			expected: []string{
 				"          GH_AW_WORKFLOW_NAME: \"CI Helper\"\n",
 				"          GH_AW_WORKFLOW_SOURCE: \"org/project/ci/helper.md\"\n",
-				"          GH_AW_WORKFLOW_SOURCE_URL: \"${{ github.server_url }}/org/project/tree/main/ci/helper.md\"\n",
+				"          GH_AW_WORKFLOW_SOURCE_URL: \"${{ github.server_url }}/org/project/blob/main/ci/helper.md\"\n",
 			},
 		},
 		{
@@ -426,7 +403,7 @@ func TestBuildWorkflowMetadataEnvVars(t *testing.T) {
 			expected: []string{
 				"          GH_AW_WORKFLOW_NAME: \"\"\n",
 				"          GH_AW_WORKFLOW_SOURCE: \"owner/repo/workflow.md\"\n",
-				"          GH_AW_WORKFLOW_SOURCE_URL: \"${{ github.server_url }}/owner/repo/tree/main/workflow.md\"\n",
+				"          GH_AW_WORKFLOW_SOURCE_URL: \"${{ github.server_url }}/owner/repo/blob/main/workflow.md\"\n",
 			},
 		},
 		{
@@ -438,11 +415,31 @@ func TestBuildWorkflowMetadataEnvVars(t *testing.T) {
 				"          GH_AW_WORKFLOW_SOURCE: \"invalid-source\"\n",
 			},
 		},
+		{
+			name:           "local source URL used when no external source",
+			workflowName:   "Linter Miner",
+			localSourceURL: "${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/.github/workflows/linter-miner.md",
+			expected: []string{
+				"          GH_AW_WORKFLOW_NAME: \"Linter Miner\"\n",
+				"          GH_AW_WORKFLOW_SOURCE_URL: \"${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/.github/workflows/linter-miner.md\"\n",
+			},
+		},
+		{
+			name:           "external source takes precedence over local source URL",
+			workflowName:   "CI Helper",
+			workflowSource: "owner/repo/workflows/ci.md@main",
+			localSourceURL: "${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/.github/workflows/ci.md",
+			expected: []string{
+				"          GH_AW_WORKFLOW_NAME: \"CI Helper\"\n",
+				"          GH_AW_WORKFLOW_SOURCE: \"owner/repo/workflows/ci.md@main\"\n",
+				"          GH_AW_WORKFLOW_SOURCE_URL: \"${{ github.server_url }}/owner/repo/blob/main/workflows/ci.md\"\n",
+			},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := buildWorkflowMetadataEnvVars(tt.workflowName, tt.workflowSource)
+			result := buildWorkflowMetadataEnvVars(tt.workflowName, tt.workflowSource, tt.localSourceURL)
 
 			if len(result) != len(tt.expected) {
 				t.Errorf("Expected %d env vars, got %d", len(tt.expected), len(result))
@@ -576,6 +573,7 @@ func TestBuildEngineMetadataEnvVars(t *testing.T) {
 			},
 			expected: []string{
 				"          GH_AW_ENGINE_ID: \"copilot\"\n",
+				"          GH_AW_ENGINE_MODEL: ${{ needs.agent.outputs.model }}\n",
 			},
 		},
 		{
@@ -600,6 +598,7 @@ func TestBuildEngineMetadataEnvVars(t *testing.T) {
 			expected: []string{
 				"          GH_AW_ENGINE_ID: \"claude\"\n",
 				"          GH_AW_ENGINE_VERSION: \"2.0.0\"\n",
+				"          GH_AW_ENGINE_MODEL: ${{ needs.agent.outputs.model }}\n",
 			},
 		},
 		{
@@ -616,7 +615,9 @@ func TestBuildEngineMetadataEnvVars(t *testing.T) {
 		{
 			name:         "empty engine config",
 			engineConfig: &EngineConfig{},
-			expected:     []string{},
+			expected: []string{
+				"          GH_AW_ENGINE_MODEL: ${{ needs.agent.outputs.model }}\n",
+			},
 		},
 	}
 
@@ -663,11 +664,6 @@ func TestEnginesUseSameHelperLogic(t *testing.T) {
 	envMap := make(map[string]string)
 	applySafeOutputEnvToMap(envMap, workflowData)
 
-	// Test slice-based helper (used by claude)
-	var stepLines []string
-	applySafeOutputEnvToSlice(&stepLines, workflowData)
-
-	// Verify both approaches produce the same env vars
 	expectedKeys := []string{
 		"GH_AW_SAFE_OUTPUTS",
 		"GH_AW_SAFE_OUTPUTS_STAGED",
@@ -683,33 +679,33 @@ func TestEnginesUseSameHelperLogic(t *testing.T) {
 			t.Errorf("envMap missing expected key: %s", key)
 		}
 	}
-
-	// Check slice (should contain all keys)
-	sliceContent := strings.Join(stepLines, "\n")
-	for _, key := range expectedKeys {
-		if !strings.Contains(sliceContent, key) {
-			t.Errorf("stepLines missing expected key: %s", key)
-		}
-	}
 }
 
 // TestBuildAgentOutputDownloadSteps verifies the agent output download steps
-// include directory creation to handle cases where artifact doesn't exist
+// include directory creation to handle cases where artifact doesn't exist,
+// and that GH_AW_AGENT_OUTPUT is only set when the artifact download succeeds.
+// The Gemini engine's GetPreBundleSteps moves /tmp/gemini-client-error-*.json
+// into /tmp/gh-aw/ before upload, so the artifact LCA is always /tmp/gh-aw/
+// and the hardcoded path is reliable.
 func TestBuildAgentOutputDownloadSteps(t *testing.T) {
-	steps := buildAgentOutputDownloadSteps()
+	steps := buildAgentOutputDownloadSteps("", getActionPin)
 	stepsStr := strings.Join(steps, "")
 
 	// Verify expected steps are present
 	expectedComponents := []string{
 		"- name: Download agent output artifact",
+		"id: download-agent-output",
 		"continue-on-error: true",
-		"uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53",
-		"name: agent-output",
-		"path: /tmp/gh-aw/safeoutputs/",
+		"uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c",
+		"name: agent",
+		"path: /tmp/gh-aw/",
 		"- name: Setup agent output environment variable",
-		"mkdir -p /tmp/gh-aw/safeoutputs/",
-		"find \"/tmp/gh-aw/safeoutputs/\" -type f -print",
-		"GH_AW_AGENT_OUTPUT=/tmp/gh-aw/safeoutputs/agent_output.json",
+		"id: setup-agent-output-env",
+		"if: steps.download-agent-output.outcome == 'success'",
+		"mkdir -p /tmp/gh-aw/",
+		`find "/tmp/gh-aw/" -type f -print`,
+		// Hardcoded path is correct because GetPreBundleSteps ensures LCA is /tmp/gh-aw/
+		`echo "GH_AW_AGENT_OUTPUT=/tmp/gh-aw/agent_output.json" >> "$GITHUB_OUTPUT"`,
 	}
 
 	for _, expected := range expectedComponents {
@@ -718,9 +714,15 @@ func TestBuildAgentOutputDownloadSteps(t *testing.T) {
 		}
 	}
 
+	// Verify no dynamic find-based lookup is used (regression guard: the Gemini engine
+	// moves files to /tmp/gh-aw/ via GetPreBundleSteps so the hardcoded path is always valid)
+	if strings.Contains(stepsStr, "FOUND_FILE=$(find") {
+		t.Error("Step must not use dynamic find resolution; hardcoded path should be used instead")
+	}
+
 	// Verify mkdir comes before find to ensure directory exists
-	mkdirIdx := strings.Index(stepsStr, "mkdir -p /tmp/gh-aw/safeoutputs/")
-	findIdx := strings.Index(stepsStr, "find \"/tmp/gh-aw/safeoutputs/\"")
+	mkdirIdx := strings.Index(stepsStr, "mkdir -p /tmp/gh-aw/")
+	findIdx := strings.Index(stepsStr, `find "/tmp/gh-aw/"`)
 
 	if mkdirIdx == -1 {
 		t.Fatal("mkdir command not found in steps")
@@ -730,6 +732,19 @@ func TestBuildAgentOutputDownloadSteps(t *testing.T) {
 	}
 	if mkdirIdx > findIdx {
 		t.Error("mkdir should come before find to ensure directory exists")
+	}
+
+	// Verify env-setup conditional comes before the run command
+	condIdx := strings.Index(stepsStr, "if: steps.download-agent-output.outcome == 'success'")
+	runIdx := strings.Index(stepsStr, "run: |")
+	if condIdx == -1 {
+		t.Fatal("env-setup conditional not found in steps")
+	}
+	if runIdx == -1 {
+		t.Fatal("run command not found in steps")
+	}
+	if condIdx > runIdx {
+		t.Error("env-setup conditional should come before run command")
 	}
 }
 
@@ -746,7 +761,7 @@ func TestBuildGitHubScriptStepNoWorkingDirectory(t *testing.T) {
 		StepID:      "test_script",
 		MainJobName: "main",
 		Script:      "console.log('test');",
-		Token:       "",
+		CustomToken: "",
 	}
 
 	steps := compiler.buildGitHubScriptStep(workflowData, config)
@@ -769,209 +784,61 @@ func TestBuildGitHubScriptStepNoWorkingDirectory(t *testing.T) {
 	}
 }
 
-// TestBuildTitlePrefixEnvVar verifies the helper function for building title-prefix env vars
-func TestBuildTitlePrefixEnvVar(t *testing.T) {
-	tests := []struct {
-		name        string
-		envVarName  string
-		titlePrefix string
-		expected    []string
-	}{
-		{
-			name:        "empty title prefix returns nil",
-			envVarName:  "GH_AW_ISSUE_TITLE_PREFIX",
-			titlePrefix: "",
-			expected:    nil,
-		},
-		{
-			name:        "issue title prefix",
-			envVarName:  "GH_AW_ISSUE_TITLE_PREFIX",
-			titlePrefix: "[bot] ",
-			expected:    []string{"          GH_AW_ISSUE_TITLE_PREFIX: \"[bot] \"\n"},
-		},
-		{
-			name:        "discussion title prefix",
-			envVarName:  "GH_AW_DISCUSSION_TITLE_PREFIX",
-			titlePrefix: "[analysis] ",
-			expected:    []string{"          GH_AW_DISCUSSION_TITLE_PREFIX: \"[analysis] \"\n"},
-		},
-		{
-			name:        "PR title prefix",
-			envVarName:  "GH_AW_PR_TITLE_PREFIX",
-			titlePrefix: "[auto] ",
-			expected:    []string{"          GH_AW_PR_TITLE_PREFIX: \"[auto] \"\n"},
-		},
-		{
-			name:        "title prefix with special characters",
-			envVarName:  "GH_AW_ISSUE_TITLE_PREFIX",
-			titlePrefix: "[AI-Generated] 🤖 ",
-			expected:    []string{"          GH_AW_ISSUE_TITLE_PREFIX: \"[AI-Generated] 🤖 \"\n"},
-		},
+// TestBuildGitHubScriptStepWorkflowCallArtifactPrefix verifies that agent artifact downloads
+// in buildGitHubScriptStep use needs.agent.outputs.artifact_prefix in workflow_call context.
+// These steps are used in jobs that depend on the agent job (not activation), so the
+// agent-downstream prefix expression must be used.
+func TestBuildGitHubScriptStepWorkflowCallArtifactPrefix(t *testing.T) {
+	compiler := &Compiler{}
+	workflowData := &WorkflowData{
+		Name: "Test Workflow",
+		On:   "workflow_call",
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := buildTitlePrefixEnvVar(tt.envVarName, tt.titlePrefix)
+	config := GitHubScriptStepConfig{
+		StepName:    "Test Step",
+		StepID:      "test_step",
+		MainJobName: "agent",
+		Script:      "console.log('test');",
+	}
 
-			// Handle nil vs empty slice comparison
-			if tt.expected == nil {
-				if result != nil {
-					t.Errorf("expected nil, got %v", result)
-				}
-				return
-			}
+	steps := compiler.buildGitHubScriptStep(workflowData, config)
+	stepsStr := strings.Join(steps, "")
 
-			if result == nil {
-				t.Errorf("expected %v, got nil", tt.expected)
-				return
-			}
+	// In workflow_call context, the download must reference needs.agent (not needs.activation)
+	// because buildSafeOutputJob-based jobs depend on agent, not activation.
+	agentPrefix := "${{ needs.agent.outputs.artifact_prefix }}agent"
+	if !strings.Contains(stepsStr, agentPrefix) {
+		t.Errorf("Expected buildGitHubScriptStep to use %q in workflow_call context, but it was not found.\nGenerated steps:\n%s", agentPrefix, stepsStr)
+	}
 
-			if len(result) != len(tt.expected) {
-				t.Errorf("expected length %d, got %d", len(tt.expected), len(result))
-				return
-			}
-
-			for i, expected := range tt.expected {
-				if result[i] != expected {
-					t.Errorf("at index %d: expected %q, got %q", i, expected, result[i])
-				}
-			}
-		})
+	// Ensure activation prefix is NOT used
+	if strings.Contains(stepsStr, "needs.activation.outputs.artifact_prefix") {
+		t.Errorf("Expected buildGitHubScriptStep NOT to use needs.activation.outputs.artifact_prefix (job does not depend on activation).\nGenerated steps:\n%s", stepsStr)
 	}
 }
 
-// TestBuildLabelsEnvVar verifies the helper function for building labels env vars
-func TestBuildLabelsEnvVar(t *testing.T) {
-	tests := []struct {
-		name       string
-		envVarName string
-		labels     []string
-		expected   []string
-	}{
-		{
-			name:       "empty labels returns nil",
-			envVarName: "GH_AW_ISSUE_LABELS",
-			labels:     []string{},
-			expected:   nil,
-		},
-		{
-			name:       "nil labels returns nil",
-			envVarName: "GH_AW_ISSUE_LABELS",
-			labels:     nil,
-			expected:   nil,
-		},
-		{
-			name:       "single label",
-			envVarName: "GH_AW_ISSUE_LABELS",
-			labels:     []string{"automation"},
-			expected:   []string{"          GH_AW_ISSUE_LABELS: \"automation\"\n"},
-		},
-		{
-			name:       "multiple labels",
-			envVarName: "GH_AW_ISSUE_LABELS",
-			labels:     []string{"automation", "ai-generated", "enhancement"},
-			expected:   []string{"          GH_AW_ISSUE_LABELS: \"automation,ai-generated,enhancement\"\n"},
-		},
-		{
-			name:       "PR labels",
-			envVarName: "GH_AW_PR_LABELS",
-			labels:     []string{"automated", "needs-review"},
-			expected:   []string{"          GH_AW_PR_LABELS: \"automated,needs-review\"\n"},
-		},
+// TestBuildGitHubScriptStepNonWorkflowCallNoArtifactPrefix verifies no prefix is added
+// in non-workflow_call context.
+func TestBuildGitHubScriptStepNonWorkflowCallNoArtifactPrefix(t *testing.T) {
+	compiler := &Compiler{}
+	workflowData := &WorkflowData{
+		Name: "Test Workflow",
+		On:   "issues",
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := buildLabelsEnvVar(tt.envVarName, tt.labels)
-
-			// Handle nil vs empty slice comparison
-			if tt.expected == nil {
-				if result != nil {
-					t.Errorf("expected nil, got %v", result)
-				}
-				return
-			}
-
-			if result == nil {
-				t.Errorf("expected %v, got nil", tt.expected)
-				return
-			}
-
-			if len(result) != len(tt.expected) {
-				t.Errorf("expected length %d, got %d", len(tt.expected), len(result))
-				return
-			}
-
-			for i, expected := range tt.expected {
-				if result[i] != expected {
-					t.Errorf("at index %d: expected %q, got %q", i, expected, result[i])
-				}
-			}
-		})
-	}
-}
-
-// TestBuildCategoryEnvVar verifies the helper function for building category env vars
-func TestBuildCategoryEnvVar(t *testing.T) {
-	tests := []struct {
-		name       string
-		envVarName string
-		category   string
-		expected   []string
-	}{
-		{
-			name:       "empty category returns nil",
-			envVarName: "GH_AW_DISCUSSION_CATEGORY",
-			category:   "",
-			expected:   nil,
-		},
-		{
-			name:       "category by name",
-			envVarName: "GH_AW_DISCUSSION_CATEGORY",
-			category:   "general",
-			expected:   []string{"          GH_AW_DISCUSSION_CATEGORY: \"general\"\n"},
-		},
-		{
-			name:       "category by ID",
-			envVarName: "GH_AW_DISCUSSION_CATEGORY",
-			category:   "DIC_kwDOGFsHUM4BsUn3",
-			expected:   []string{"          GH_AW_DISCUSSION_CATEGORY: \"DIC_kwDOGFsHUM4BsUn3\"\n"},
-		},
-		{
-			name:       "category by numeric ID",
-			envVarName: "GH_AW_DISCUSSION_CATEGORY",
-			category:   "12345",
-			expected:   []string{"          GH_AW_DISCUSSION_CATEGORY: \"12345\"\n"},
-		},
+	config := GitHubScriptStepConfig{
+		StepName:    "Test Step",
+		StepID:      "test_step",
+		MainJobName: "agent",
+		Script:      "console.log('test');",
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := buildCategoryEnvVar(tt.envVarName, tt.category)
+	steps := compiler.buildGitHubScriptStep(workflowData, config)
+	stepsStr := strings.Join(steps, "")
 
-			// Handle nil vs empty slice comparison
-			if tt.expected == nil {
-				if result != nil {
-					t.Errorf("expected nil, got %v", result)
-				}
-				return
-			}
-
-			if result == nil {
-				t.Errorf("expected %v, got nil", tt.expected)
-				return
-			}
-
-			if len(result) != len(tt.expected) {
-				t.Errorf("expected length %d, got %d", len(tt.expected), len(result))
-				return
-			}
-
-			for i, expected := range tt.expected {
-				if result[i] != expected {
-					t.Errorf("at index %d: expected %q, got %q", i, expected, result[i])
-				}
-			}
-		})
+	// In non-workflow_call context, no artifact prefix should be used
+	if strings.Contains(stepsStr, "artifact_prefix") {
+		t.Errorf("Expected buildGitHubScriptStep NOT to use artifact_prefix in non-workflow_call context.\nGenerated steps:\n%s", stepsStr)
 	}
 }

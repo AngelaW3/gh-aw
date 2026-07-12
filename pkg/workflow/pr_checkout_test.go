@@ -31,8 +31,6 @@ permissions:
   pull-requests: read
 engine: claude
 strict: false
-features:
-  dangerous-permissions-write: true
 ---
 
 # Test Workflow
@@ -53,8 +51,6 @@ permissions:
   pull-requests: read
 engine: claude
 strict: false
-features:
-  dangerous-permissions-write: true
 ---
 
 # Test Workflow
@@ -77,8 +73,6 @@ permissions:
   pull-requests: read
 engine: claude
 strict: false
-features:
-  dangerous-permissions-write: true
 ---
 
 # Test Workflow
@@ -99,8 +93,6 @@ permissions:
   pull-requests: read
 engine: claude
 strict: false
-features:
-  dangerous-permissions-write: true
 ---
 
 # Test Workflow
@@ -121,8 +113,6 @@ permissions:
   pull-requests: read
 engine: claude
 strict: false
-features:
-  dangerous-permissions-write: true
 ---
 
 # Test Workflow
@@ -143,8 +133,6 @@ permissions:
   pull-requests: read
 engine: claude
 strict: false
-features:
-  dangerous-permissions-write: true
 ---
 
 # Test Workflow
@@ -160,12 +148,10 @@ on:
   issue_comment:
     types: [created]
 permissions:
-  issues: write
+  issues: read
   contents: read
   pull-requests: read
 engine: codex
-features:
-  dangerous-permissions-write: true
 strict: false
 ---
 
@@ -221,15 +207,15 @@ Test workflow with permissions but checkout should be conditional.
 			}
 
 			// Check for PR context prompt using cat command
-			hasPRPrompt := strings.Contains(lockStr, "cat \"/opt/gh-aw/prompts/pr_context_prompt.md\"")
+			hasPRPrompt := strings.Contains(lockStr, "cat \"${RUNNER_TEMP}/gh-aw/prompts/pr_context_prompt.md\"")
 			if hasPRPrompt != tt.expectPRPrompt {
 				t.Errorf("Expected PR context prompt: %v, got: %v", tt.expectPRPrompt, hasPRPrompt)
 			}
 
 			// If PR checkout is expected, verify it uses JavaScript with require()
 			if tt.expectPRCheckout {
-				if !strings.Contains(lockStr, "uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd") {
-					t.Error("PR checkout step should use actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd")
+				if !strings.Contains(lockStr, "uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3") {
+					t.Error("PR checkout step should use actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3")
 				}
 				// In release mode, the script is loaded via require() from the custom action
 				if !strings.Contains(lockStr, "require(") {
@@ -242,7 +228,7 @@ Test workflow with permissions but checkout should be conditional.
 
 			// If PR prompt is expected, verify the cat command references the correct file
 			if tt.expectPRPrompt {
-				if !strings.Contains(lockStr, "cat \"/opt/gh-aw/prompts/pr_context_prompt.md\"") {
+				if !strings.Contains(lockStr, "cat \"${RUNNER_TEMP}/gh-aw/prompts/pr_context_prompt.md\"") {
 					t.Error("PR context prompt should reference pr_context_prompt.md file")
 				}
 			}
@@ -264,8 +250,6 @@ permissions:
   pull-requests: read
 engine: claude
 strict: false
-features:
-  dangerous-permissions-write: true
 ---
 
 # Test Workflow
@@ -306,8 +290,8 @@ Test workflow with multiple comment triggers.
 	lockStr := string(lockContent)
 
 	// Verify the checkout step uses actions/github-script
-	if !strings.Contains(lockStr, "uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd") {
-		t.Error("Expected PR checkout to use actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd")
+	if !strings.Contains(lockStr, "uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3") {
+		t.Error("Expected PR checkout to use actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3")
 	}
 
 	// Verify JavaScript code loads PR checkout module via require()
@@ -337,8 +321,6 @@ permissions:
   pull-requests: read
 engine: claude
 strict: false
-features:
-  dangerous-permissions-write: true
 ---
 
 # Test Workflow

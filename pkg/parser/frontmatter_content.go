@@ -3,8 +3,8 @@ package parser
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -12,82 +12,239 @@ import (
 	"github.com/goccy/go-yaml"
 )
 
+// levelPattern matches heading markers (H1-H3) at the start of a line with flexible spacing
+var levelPattern = regexp.MustCompile(`^(#{1,3})[\s\t]+`)
+
 // FrontmatterResult holds parsed frontmatter and markdown content
 type FrontmatterResult struct {
 	Frontmatter map[string]any
 	Markdown    string
 	// Additional fields for error context
-	FrontmatterLines []string // Original frontmatter lines for error context
-	FrontmatterStart int      // Line number where frontmatter starts (1-based)
+	FrontmatterLines []string       // Original frontmatter lines for error context
+	FrontmatterStart int            // Line number where frontmatter starts (1-based)
+	FieldLines       map[string]int // Absolute line numbers (1-based) of top-level frontmatter keys in the file
 }
 
 // ExtractFrontmatterFromContent parses YAML frontmatter from markdown content string
 func ExtractFrontmatterFromContent(content string) (*FrontmatterResult, error) {
-	log.Printf("Extracting frontmatter from content: size=%d bytes", len(content))
-	lines := strings.Split(content, "\n")
-
-	// Check if file starts with frontmatter delimiter
-	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
-		log.Print("No frontmatter delimiter found, returning content as markdown")
-		// No frontmatter, return entire content as markdown
-		return &FrontmatterResult{
-			Frontmatter:      make(map[string]any),
-			Markdown:         content,
-			FrontmatterLines: []string{},
-			FrontmatterStart: 0,
-		}, nil
+	parserLog.Printf("Extracting frontmatter from content: size=%d bytes", len(content))
+	firstNewline, firstLine := splitFirstLine(content)
+	if !isFrontmatterDelimiterLine(firstLine) {
+		parserLog.Print("No frontmatter delimiter found, returning content as markdown")
+		return noFrontmatterResult(content), nil
 	}
 
-	// Find end of frontmatter
-	endIndex := -1
-	for i := 1; i < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) == "---" {
-			endIndex = i
-			break
-		}
+	searchStart := computeFrontmatterSearchStart(content, firstNewline)
+	frontmatterEndStart, markdownStart, err := findFrontmatterDelimiters(content, searchStart)
+	if err != nil {
+		return nil, err
 	}
 
-	if endIndex == -1 {
-		return nil, fmt.Errorf("frontmatter not properly closed")
+	frontmatterYAML := content[searchStart:frontmatterEndStart]
+	frontmatterLines, fieldLines := extractFrontmatterMetadata(frontmatterYAML, frontmatterStartLine)
+	frontmatter, err := parseFrontmatterYAML(frontmatterYAML)
+	if err != nil {
+		return nil, err
 	}
+	markdown := extractMarkdownAfterFrontmatter(content, markdownStart)
 
-	// Extract frontmatter YAML
-	frontmatterLines := lines[1:endIndex]
-	frontmatterYAML := strings.Join(frontmatterLines, "\n")
-
-	// Parse YAML
-	var frontmatter map[string]any
-	if err := yaml.Unmarshal([]byte(frontmatterYAML), &frontmatter); err != nil {
-		// Use yaml.FormatError to provide colorized, source-positioned error output
-		formattedErr := yaml.FormatError(err, true, true)
-		return nil, fmt.Errorf("failed to parse frontmatter:\n%s", formattedErr)
-	}
-
-	// Ensure frontmatter is never nil (yaml.Unmarshal sets it to nil for empty YAML)
-	if frontmatter == nil {
-		frontmatter = make(map[string]any)
-	}
-
-	// Extract markdown content (everything after the closing ---)
-	var markdownLines []string
-	if endIndex+1 < len(lines) {
-		markdownLines = lines[endIndex+1:]
-	}
-	markdown := strings.Join(markdownLines, "\n")
-
-	log.Printf("Successfully extracted frontmatter: fields=%d, markdown_size=%d bytes", len(frontmatter), len(markdown))
+	parserLog.Printf("Successfully extracted frontmatter: fields=%d, markdown_size=%d bytes", len(frontmatter), len(markdown))
 	return &FrontmatterResult{
 		Frontmatter:      frontmatter,
 		Markdown:         strings.TrimSpace(markdown),
 		FrontmatterLines: frontmatterLines,
-		FrontmatterStart: 2, // Line 2 is where frontmatter content starts (after opening ---)
+		FrontmatterStart: frontmatterStartLine,
+		FieldLines:       fieldLines,
 	}, nil
+}
+
+const frontmatterStartLine = 2 // Line 2 is where frontmatter content starts (after opening ---)
+
+func splitFirstLine(content string) (int, string) {
+	firstNewline := strings.IndexByte(content, '\n')
+	if firstNewline < 0 {
+		return firstNewline, content
+	}
+	return firstNewline, content[:firstNewline]
+}
+
+func noFrontmatterResult(content string) *FrontmatterResult {
+	return &FrontmatterResult{
+		Frontmatter:      make(map[string]any),
+		Markdown:         content,
+		FrontmatterLines: []string{},
+		FrontmatterStart: 0,
+	}
+}
+
+func computeFrontmatterSearchStart(content string, firstNewline int) int {
+	if firstNewline >= 0 {
+		return firstNewline + 1
+	}
+	return len(content)
+}
+
+func findFrontmatterDelimiters(content string, searchStart int) (int, int, error) {
+	frontmatterEndStart := -1
+	markdownStart := len(content)
+	for cursor := searchStart; cursor <= len(content); {
+		lineStart, lineEnd, nextCursor := frontmatterLineBounds(content, cursor)
+		if isFrontmatterDelimiterLine(content[lineStart:lineEnd]) {
+			frontmatterEndStart = lineStart
+			markdownStart = nextCursor
+			break
+		}
+		if nextCursor > len(content) {
+			break
+		}
+		cursor = nextCursor
+	}
+	if frontmatterEndStart == -1 {
+		return 0, 0, errors.New("frontmatter not properly closed")
+	}
+	return frontmatterEndStart, markdownStart, nil
+}
+
+func frontmatterLineBounds(content string, cursor int) (int, int, int) {
+	lineStart := cursor
+	lineEnd := len(content)
+	nextCursor := len(content) + 1
+	if cursor < len(content) {
+		if relNewline := strings.IndexByte(content[cursor:], '\n'); relNewline >= 0 {
+			lineEnd = cursor + relNewline
+			nextCursor = lineEnd + 1
+		}
+	}
+	return lineStart, lineEnd, nextCursor
+}
+
+func extractFrontmatterMetadata(frontmatterYAML string, frontmatterStart int) ([]string, map[string]int) {
+	if frontmatterYAML == "" {
+		return []string{}, map[string]int{}
+	}
+
+	lines := make([]string, 0, strings.Count(frontmatterYAML, "\n")+1)
+	fieldLines := make(map[string]int)
+	relLine := 0
+
+	for line := range strings.SplitSeq(frontmatterYAML, "\n") {
+		relLine++
+		lines = append(lines, line)
+
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+
+		if len(line) > 0 && line[0] != ' ' && line[0] != '\t' {
+			colonIdx := strings.IndexByte(trimmed, ':')
+			if colonIdx > 0 {
+				key := strings.TrimSpace(trimmed[:colonIdx])
+				if key != "" && !strings.ContainsAny(key, " \t{}[]\"'") {
+					if _, alreadySeen := fieldLines[key]; !alreadySeen {
+						fieldLines[key] = relLine + frontmatterStart - 1
+					}
+				}
+			}
+		}
+	}
+
+	if strings.HasSuffix(frontmatterYAML, "\n") {
+		lines = lines[:len(lines)-1]
+	}
+
+	return lines, fieldLines
+}
+
+func parseFrontmatterYAML(frontmatterYAML string) (map[string]any, error) {
+	frontmatterYAML = strings.ReplaceAll(frontmatterYAML, "\u00A0", " ")
+	var frontmatter map[string]any
+	if err := yaml.Unmarshal([]byte(frontmatterYAML), &frontmatter); err != nil {
+		formattedErr := FormatYAMLError(err, 2, frontmatterYAML)
+		return nil, &FormattedParserError{formatted: "failed to parse frontmatter:\n" + formattedErr, cause: err}
+	}
+	if frontmatter == nil {
+		frontmatter = make(map[string]any)
+	}
+	return frontmatter, nil
+}
+
+func extractMarkdownAfterFrontmatter(content string, markdownStart int) string {
+	if markdownStart <= len(content) {
+		return content[markdownStart:]
+	}
+	return ""
+}
+
+// isFrontmatterDelimiterLine returns true when a line consists of "---" with optional surrounding whitespace.
+func isFrontmatterDelimiterLine(line string) bool {
+	// Fast path for common delimiters.
+	if line == "---" || line == "---\r" {
+		return true
+	}
+
+	// Fast path for ASCII-trimmable whitespace.
+	start, end := 0, len(line)
+	for start < end {
+		switch line[start] {
+		case ' ', '\t', '\n', '\r', '\v', '\f':
+			start++
+		default:
+			goto leftTrimmed
+		}
+	}
+leftTrimmed:
+	if start >= end {
+		return false
+	}
+	for end > start {
+		switch line[end-1] {
+		case ' ', '\t', '\n', '\r', '\v', '\f':
+			end--
+		default:
+			goto rightTrimmed
+		}
+	}
+rightTrimmed:
+	if end-start == 3 && line[start] == '-' && line[start+1] == '-' && line[start+2] == '-' {
+		return true
+	}
+
+	// Fallback keeps previous behavior for uncommon Unicode whitespace.
+	return strings.TrimSpace(line) == "---"
+}
+
+// ExtractFrontmatterFromBuiltinFile is a caching wrapper around ExtractFrontmatterFromContent
+// for builtin virtual files. Because builtin files are registered once at startup and never
+// change, the parsed FrontmatterResult is identical across calls. This function caches the
+// first parse result in builtinFrontmatterCache and returns the cached (shared) value on
+// subsequent calls, avoiding repeated YAML parsing for frequently imported engine definition
+// files.
+//
+// IMPORTANT: The returned *FrontmatterResult is a shared, read-only reference.
+// Callers MUST NOT mutate the result or any of its fields (Frontmatter map, slices, etc.).
+// Use ExtractFrontmatterFromContent directly when you need a mutable copy.
+//
+// path must start with BuiltinPathPrefix ("@builtin:"); an error is returned otherwise.
+func ExtractFrontmatterFromBuiltinFile(path string, content []byte) (*FrontmatterResult, error) {
+	if !strings.HasPrefix(path, BuiltinPathPrefix) {
+		return nil, fmt.Errorf("ExtractFrontmatterFromBuiltinFile: path %q does not start with %q", path, BuiltinPathPrefix)
+	}
+	if cached, ok := GetBuiltinFrontmatterCache(path); ok {
+		return cached, nil
+	}
+	result, err := ExtractFrontmatterFromContent(string(content))
+	if err != nil {
+		return nil, err
+	}
+	// SetBuiltinFrontmatterCache uses LoadOrStore so concurrent races are safe.
+	return SetBuiltinFrontmatterCache(path, result), nil
 }
 
 // ExtractMarkdownSection extracts a specific section from markdown content
 // Supports H1-H3 headers and proper nesting (matches bash implementation)
 func ExtractMarkdownSection(content, sectionName string) (string, error) {
-	log.Printf("Extracting markdown section: section=%s, content_size=%d bytes", sectionName, len(content))
+	parserLog.Printf("Extracting markdown section: section=%s, content_size=%d bytes", sectionName, len(content))
 	scanner := bufio.NewScanner(strings.NewReader(content))
 	var sectionContent bytes.Buffer
 	inSection := false
@@ -95,7 +252,6 @@ func ExtractMarkdownSection(content, sectionName string) (string, error) {
 
 	// Create regex pattern to match headers at any level (H1-H3) with flexible spacing
 	headerPattern := regexp.MustCompile(`^(#{1,3})[\s\t]+` + regexp.QuoteMeta(sectionName) + `[\s\t]*$`)
-	levelPattern := regexp.MustCompile(`^(#{1,3})[\s\t]+`)
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -122,42 +278,13 @@ func ExtractMarkdownSection(content, sectionName string) (string, error) {
 	}
 
 	if !inSection {
-		log.Printf("Section not found: %s", sectionName)
+		parserLog.Printf("Section not found: %s", sectionName)
 		return "", fmt.Errorf("section '%s' not found", sectionName)
 	}
 
 	extractedContent := strings.TrimSpace(sectionContent.String())
-	log.Printf("Successfully extracted section: size=%d bytes", len(extractedContent))
+	parserLog.Printf("Successfully extracted section: size=%d bytes", len(extractedContent))
 	return extractedContent, nil
-}
-
-// ExtractFrontmatterString extracts only the YAML frontmatter as a string
-// This matches the bash extract_frontmatter function
-func ExtractFrontmatterString(content string) (string, error) {
-	log.Printf("Extracting frontmatter string from content: size=%d bytes", len(content))
-	result, err := ExtractFrontmatterFromContent(content)
-	if err != nil {
-		return "", err
-	}
-
-	// Convert frontmatter map back to YAML string
-	if len(result.Frontmatter) == 0 {
-		log.Print("No frontmatter fields found, returning empty string")
-		return "", nil
-	}
-
-	yamlBytes, err := yaml.Marshal(result.Frontmatter)
-	if err != nil {
-		return "", fmt.Errorf("failed to marshal frontmatter: %w", err)
-	}
-
-	// Post-process YAML to ensure cron expressions are quoted
-	// The YAML library may drop quotes from cron expressions like "0 14 * * 1-5"
-	// which causes validation errors since they start with numbers but contain spaces
-	yamlString := string(yamlBytes)
-	yamlString = QuoteCronExpressions(yamlString)
-
-	return strings.TrimSpace(yamlString), nil
 }
 
 // ExtractMarkdownContent extracts only the markdown content (excluding frontmatter)
@@ -171,102 +298,60 @@ func ExtractMarkdownContent(content string) (string, error) {
 	return result.Markdown, nil
 }
 
-// ExtractYamlChunk extracts a specific YAML section with proper indentation handling
-// This matches the bash extract_yaml_chunk function exactly
-func ExtractYamlChunk(yamlContent, key string) (string, error) {
-	log.Printf("Extracting YAML chunk: key=%s, content_size=%d bytes", key, len(yamlContent))
-
-	if yamlContent == "" || key == "" {
-		return "", nil
-	}
-
-	scanner := bufio.NewScanner(strings.NewReader(yamlContent))
-	var result bytes.Buffer
-	inSection := false
-	var keyLevel int
-	// Match both quoted and unquoted keys
-	keyPattern := regexp.MustCompile(`^(\s*)(?:"` + regexp.QuoteMeta(key) + `"|` + regexp.QuoteMeta(key) + `):\s*(.*)$`)
-
-	for scanner.Scan() {
-		line := scanner.Text()
-
-		// Skip empty lines when not in section
-		if !inSection && strings.TrimSpace(line) == "" {
-			continue
+// findH1WorkflowName scans at most the first 64 lines of markdownBody for an H1 header
+// and returns the trimmed title. Returns "" if no H1 is found within those lines.
+func findH1WorkflowName(markdownBody string) string {
+	const maxLines = 64
+	lineCount := 0
+	for line := range strings.Lines(markdownBody) {
+		lineCount++
+		if lineCount > maxLines {
+			break
 		}
-
-		// Check if this line starts our target key
-		if matches := keyPattern.FindStringSubmatch(line); matches != nil {
-			inSection = true
-			keyLevel = len(matches[1]) // Indentation level
-			result.WriteString(line + "\n")
-
-			// If it's a single-line value, we're done
-			if strings.TrimSpace(matches[2]) != "" {
-				break
-			}
-			continue
-		}
-
-		// If we're in the section, check indentation
-		if inSection {
-			// Skip empty lines
-			if strings.TrimSpace(line) == "" {
-				continue
-			}
-
-			// Count leading spaces
-			spaces := 0
-			for _, char := range line {
-				if char == ' ' {
-					spaces++
-				} else {
-					break
-				}
-			}
-
-			// If indentation is less than or equal to key level, we've left the section
-			if spaces <= keyLevel {
-				break
-			}
-
-			result.WriteString(line + "\n")
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "# ") {
+			return strings.TrimSpace(trimmed[2:])
 		}
 	}
-
-	if !inSection {
-		return "", nil
-	}
-
-	return strings.TrimRight(result.String(), "\n"), nil
+	return ""
 }
 
-// ExtractWorkflowNameFromMarkdown extracts workflow name from first H1 header
-// This matches the bash extract_workflow_name_from_markdown function exactly
-func ExtractWorkflowNameFromMarkdown(filePath string) (string, error) {
-	log.Printf("Extracting workflow name from markdown: file=%s", filePath)
+// ExtractWorkflowNameFromMarkdownBody extracts the workflow name from an already-extracted
+// markdown body (i.e. the content after the frontmatter has been stripped). This is more
+// efficient than ExtractWorkflowNameFromMarkdown or ExtractWorkflowNameFromContent because it
+// avoids the redundant file-read and YAML-parse that those functions perform when the caller
+// already holds the parsed FrontmatterResult.
+func ExtractWorkflowNameFromMarkdownBody(markdownBody string, virtualPath string) (string, error) {
+	parserLog.Printf("Extracting workflow name from markdown body: virtualPath=%s, size=%d bytes", virtualPath, len(markdownBody))
 
-	// First extract markdown content (excluding frontmatter)
-	markdownContent, err := ExtractMarkdown(filePath)
+	if name := findH1WorkflowName(markdownBody); name != "" {
+		parserLog.Printf("Found workflow name from H1 header: %s", name)
+		return name, nil
+	}
+
+	defaultName := generateDefaultWorkflowName(virtualPath)
+	parserLog.Printf("No H1 header found, using default name: %s", defaultName)
+	return defaultName, nil
+}
+
+// ExtractWorkflowNameFromContent extracts the workflow name from markdown content string.
+// This is the in-memory equivalent of ExtractWorkflowNameFromMarkdown, used by Wasm builds
+// where filesystem access is unavailable.
+func ExtractWorkflowNameFromContent(content string, virtualPath string) (string, error) {
+	parserLog.Printf("Extracting workflow name from content: virtualPath=%s, size=%d bytes", virtualPath, len(content))
+
+	markdownContent, err := ExtractMarkdownContent(content)
 	if err != nil {
 		return "", err
 	}
 
-	// Look for first H1 header (line starting with "# ")
-	scanner := bufio.NewScanner(strings.NewReader(markdownContent))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if strings.HasPrefix(line, "# ") {
-			// Extract text after "# "
-			workflowName := strings.TrimSpace(line[2:])
-			log.Printf("Found workflow name from H1 header: %s", workflowName)
-			return workflowName, nil
-		}
+	if name := findH1WorkflowName(markdownContent); name != "" {
+		parserLog.Printf("Found workflow name from H1 header: %s", name)
+		return name, nil
 	}
 
-	// No H1 header found, generate default name from filename
-	defaultName := generateDefaultWorkflowName(filePath)
-	log.Printf("No H1 header found, using default name: %s", defaultName)
+	defaultName := generateDefaultWorkflowName(virtualPath)
+	parserLog.Printf("No H1 header found, using default name: %s", defaultName)
 	return defaultName, nil
 }
 
@@ -289,15 +374,4 @@ func generateDefaultWorkflowName(filePath string) string {
 	}
 
 	return strings.Join(words, " ")
-}
-
-// ExtractMarkdown extracts markdown content from a file (excluding frontmatter)
-// This matches the bash extract_markdown function
-func ExtractMarkdown(filePath string) (string, error) {
-	content, err := os.ReadFile(filePath)
-	if err != nil {
-		return "", fmt.Errorf("failed to read file %s: %w", filePath, err)
-	}
-
-	return ExtractMarkdownContent(string(content))
 }

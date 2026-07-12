@@ -52,8 +52,7 @@ func TestArgsField(t *testing.T) {
 	t.Run("Playwright args field extraction", func(t *testing.T) {
 		// Test "args" field with []any
 		playwrightTool := map[string]any{
-			"allowed_domains": []any{"example.com"},
-			"args":            []any{"--browser", "firefox"},
+			"args": []any{"--browser", "firefox"},
 		}
 		playwrightConfig := parsePlaywrightTool(playwrightTool)
 		result := getPlaywrightCustomArgs(playwrightConfig)
@@ -66,8 +65,7 @@ func TestArgsField(t *testing.T) {
 
 		// Test "args" field with []string
 		playwrightToolString := map[string]any{
-			"allowed_domains": []any{"example.com"},
-			"args":            []string{"--headless"},
+			"args": []string{"--headless"},
 		}
 		playwrightConfigString := parsePlaywrightTool(playwrightToolString)
 		result = getPlaywrightCustomArgs(playwrightConfigString)
@@ -79,9 +77,7 @@ func TestArgsField(t *testing.T) {
 		}
 
 		// Test no args field (default behavior)
-		playwrightToolDefault := map[string]any{
-			"allowed_domains": []any{"example.com"},
-		}
+		playwrightToolDefault := map[string]any{}
 		playwrightConfigDefault := parsePlaywrightTool(playwrightToolDefault)
 		result = getPlaywrightCustomArgs(playwrightConfigDefault)
 		if result != nil {
@@ -144,8 +140,7 @@ func TestArgsField(t *testing.T) {
 		frontmatterPlaywright := map[string]any{
 			"tools": map[string]any{
 				"playwright": map[string]any{
-					"allowed_domains": []any{"example.com"},
-					"args":            []any{"--browser", "firefox"},
+					"args": []any{"--browser", "firefox"},
 				},
 			},
 		}
@@ -224,56 +219,6 @@ func TestArgsField(t *testing.T) {
 		}
 		if !foundVerbose {
 			t.Errorf("Expected to find --verbose in args, got: %v", configs[0].Args)
-		}
-	})
-}
-
-// TestMountsFieldExtraction tests the extraction of mounts field from tool configurations
-func TestMountsFieldExtraction(t *testing.T) {
-	// Test GitHub tool mounts extraction
-	t.Run("GitHub mounts field extraction with []any", func(t *testing.T) {
-		githubTool := map[string]any{
-			"mounts": []any{"/data:/data:ro", "/tmp:/tmp:rw"},
-		}
-		result := getGitHubMounts(githubTool)
-		if len(result) != 2 {
-			t.Errorf("Expected 2 mounts, got %d", len(result))
-		}
-		if result[0] != "/data:/data:ro" || result[1] != "/tmp:/tmp:rw" {
-			t.Errorf("Expected [/data:/data:ro /tmp:/tmp:rw], got %v", result)
-		}
-	})
-
-	t.Run("GitHub mounts field extraction with []string", func(t *testing.T) {
-		githubToolString := map[string]any{
-			"mounts": []string{"/opt:/opt:ro"},
-		}
-		result := getGitHubMounts(githubToolString)
-		if len(result) != 1 {
-			t.Errorf("Expected 1 mount, got %d", len(result))
-		}
-		if result[0] != "/opt:/opt:ro" {
-			t.Errorf("Expected [/opt:/opt:ro], got %v", result)
-		}
-	})
-
-	t.Run("GitHub no mounts field - default behavior", func(t *testing.T) {
-		githubToolDefault := map[string]any{
-			"allowed": []any{"create_issue"},
-		}
-		result := getGitHubMounts(githubToolDefault)
-		if result != nil {
-			t.Errorf("Expected nil mounts, got %v", result)
-		}
-	})
-
-	t.Run("GitHub empty mounts array", func(t *testing.T) {
-		githubToolEmpty := map[string]any{
-			"mounts": []string{},
-		}
-		result := getGitHubMounts(githubToolEmpty)
-		if len(result) != 0 {
-			t.Errorf("Expected empty mounts array, got %v", result)
 		}
 	})
 }

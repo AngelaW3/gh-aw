@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"sort"
 	"strings"
@@ -9,22 +10,28 @@ import (
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
-	"github.com/github/gh-aw/pkg/sliceutil"
+	"github.com/github/gh-aw/pkg/setutil"
 	"github.com/github/gh-aw/pkg/types"
 )
 
 var mcpCustomLog = logger.New("workflow:mcp-config-custom")
 
-// renderCustomMCPConfigWrapper generates custom MCP server configuration wrapper
-// This is a shared function used by both Claude and Custom engines
-func renderCustomMCPConfigWrapper(yaml *strings.Builder, toolName string, toolConfig map[string]any, isLast bool) error {
-	mcpCustomLog.Printf("Rendering custom MCP config wrapper for tool: %s", toolName)
+// renderCustomMCPConfigWrapperWithContext generates custom MCP server configuration wrapper with workflow context
+// This version includes workflowData to determine if localhost URLs should be rewritten
+func renderCustomMCPConfigWrapperWithContext(yaml *strings.Builder, toolName string, toolConfig map[string]any, isLast bool, workflowData *WorkflowData) error {
+	mcpCustomLog.Printf("Rendering custom MCP config wrapper with context for tool: %s", toolName)
 	fmt.Fprintf(yaml, "              \"%s\": {\n", toolName)
+
+	// Determine if localhost URLs should be rewritten to host.docker.internal
+	// This is needed when firewall is enabled (agent is not disabled)
+	rewriteLocalhost := shouldRewriteLocalhostToDocker(workflowData)
 
 	// Use the shared MCP config renderer with JSON format
 	renderer := MCPConfigRenderer{
-		IndentLevel: "                ",
-		Format:      "json",
+		IndentLevel:              "                ",
+		Format:                   "json",
+		RewriteLocalhostToDocker: rewriteLocalhost,
+		GuardPolicies:            deriveWriteSinkGuardPolicyFromWorkflow(workflowData),
 	}
 
 	err := renderSharedMCPConfig(yaml, toolName, toolConfig, renderer)
@@ -41,37 +48,37 @@ func renderCustomMCPConfigWrapper(yaml *strings.Builder, toolName string, toolCo
 	return nil
 }
 
-// renderCustomMCPConfigWrapperWithContext generates custom MCP server configuration wrapper with workflow context
-// This version includes workflowData to determine if localhost URLs should be rewritten
-func renderCustomMCPConfigWrapperWithContext(yaml *strings.Builder, toolName string, toolConfig map[string]any, isLast bool, workflowData *WorkflowData) error {
-	mcpCustomLog.Printf("Rendering custom MCP config wrapper with context for tool: %s", toolName)
-	fmt.Fprintf(yaml, "              \"%s\": {\n", toolName)
-
-	// Determine if localhost URLs should be rewritten to host.docker.internal
-	// This is needed when firewall is enabled (agent is not disabled)
-	rewriteLocalhost := workflowData != nil && (workflowData.SandboxConfig == nil ||
-		workflowData.SandboxConfig.Agent == nil ||
-		!workflowData.SandboxConfig.Agent.Disabled)
-
-	// Use the shared MCP config renderer with JSON format
-	renderer := MCPConfigRenderer{
-		IndentLevel:              "                ",
-		Format:                   "json",
-		RewriteLocalhostToDocker: rewriteLocalhost,
+// renderCustomMCPEnvVars normalizes custom MCP env values for the target output
+// format before serialization.
+//
+// For TOML output, GitHub Actions template expressions are rewritten to direct
+// ${VAR} references because Codex config expects shell-style environment
+// expansion. For JSON output, Copilot uses escaped \${VAR} passthrough syntax,
+// while non-Copilot engines use bash variable substitution to avoid embedding
+// secret expressions directly in the generated run block.
+func renderCustomMCPEnvVars(env map[string]string, tomlFormat, requiresCopilotFields bool) map[string]string {
+	renderedEnv := make(map[string]string, len(env))
+	for envKey, envValue := range env {
+		if tomlFormat {
+			// Replace template expressions with environment variable references for TOML.
+			// For TOML, we use direct shell variable syntax without backslash.
+			envValue = strings.ReplaceAll(envValue, "${{ secrets.", "${")
+			envValue = strings.ReplaceAll(envValue, "${{ env.", "${")
+			envValue = strings.ReplaceAll(envValue, "${{ github.workspace }}", "${GITHUB_WORKSPACE}")
+			envValue = strings.ReplaceAll(envValue, " }}", "}")
+		} else if requiresCopilotFields {
+			// For Copilot, replace all template expressions with \${VAR} syntax.
+			envValue = ReplaceTemplateExpressionsWithEnvVars(envValue)
+		} else {
+			// For non-Copilot engines, replace secrets with ${VAR} bash expansion so
+			// they are never directly interpolated in the run block (RGS-008). The
+			// env vars are injected into the step env block by collectMCPEnvironmentVariables.
+			envValue = ReplaceSecretsWithBashVars(envValue)
+		}
+		renderedEnv[envKey] = envValue
 	}
 
-	err := renderSharedMCPConfig(yaml, toolName, toolConfig, renderer)
-	if err != nil {
-		return err
-	}
-
-	if isLast {
-		yaml.WriteString("              }\n")
-	} else {
-		yaml.WriteString("              },\n")
-	}
-
-	return nil
+	return renderedEnv
 }
 
 // renderSharedMCPConfig generates MCP server configuration for a single tool using shared logic
@@ -86,9 +93,30 @@ func renderSharedMCPConfig(yaml *strings.Builder, toolName string, toolConfig ma
 		return fmt.Errorf("failed to parse MCP config for tool '%s': %w", toolName, err)
 	}
 
-	// Extract secrets from headers for HTTP MCP tools (copilot engine only)
+	// Stdio servers must use Docker containerization.
+	// If a command is present without a container, the server is not containerized and will
+	// be rejected by the gateway schema validation at startup (for both TOML and JSON formats).
+	// For Python/Node/shell servers, use HTTP transport instead:
+	//   mcp-servers:
+	//     my-server:
+	//       type: http
+	//       url: "http://localhost:8765/mcp"
+	if mcpConfig.Type == "stdio" && mcpConfig.Command != "" && mcpConfig.Command != "docker" {
+		return fmt.Errorf(
+			"tool '%s' stdio MCP server uses command %q which is not supported by MCP Gateway. "+
+				"Stdio servers must be containerized (use 'container' with 'entrypoint'), "+
+				"or switch to HTTP transport for servers that run directly on the runner.\n\n"+
+				"Example (container):\ntools:\n  %s:\n    container: \"my-registry/my-tool:latest\"\n    entrypoint: \"my-tool\"\n    args: [\"--verbose\"]\n\n"+
+				"Example (HTTP — for Python/Node servers installed on the runner):\ntools:\n  %s:\n    type: http\n    url: \"http://localhost:8765/mcp\"",
+			toolName, mcpConfig.Command, toolName, toolName,
+		)
+	}
+
+	// SECURITY: extract secrets from headers for all HTTP MCP engines so that
+	// secret values are passed as data through env vars rather than embedded
+	// directly in the JSON config as syntax.
 	var headerSecrets map[string]string
-	if mcpConfig.Type == "http" && renderer.RequiresCopilotFields {
+	if mcpConfig.Type == "http" {
 		headerSecrets = ExtractSecretsFromMap(mcpConfig.Headers)
 	}
 
@@ -99,7 +127,7 @@ func renderSharedMCPConfig(yaml *strings.Builder, toolName string, toolConfig ma
 	switch mcpType {
 	case "stdio":
 		if renderer.Format == "toml" {
-			propertyOrder = []string{"command", "args", "env", "proxy-args", "registry"}
+			propertyOrder = []string{"container", "entrypoint", "entrypointArgs", "mounts", "command", "args", "env", "proxy-args", "registry"}
 		} else {
 			// JSON format - use MCP Gateway schema format (container-based) OR legacy command-based
 			// Per MCP Gateway Specification v1.0.0 section 3.2.1, stdio servers SHOULD be containerized
@@ -111,16 +139,12 @@ func renderSharedMCPConfig(yaml *strings.Builder, toolName string, toolConfig ma
 			// TOML format for HTTP MCP servers uses url and http_headers
 			propertyOrder = []string{"url", "http_headers"}
 		} else {
-			// JSON format - include copilot fields if required
-			if renderer.RequiresCopilotFields {
-				// For HTTP MCP with secrets in headers, env passthrough is needed
-				if len(headerSecrets) > 0 {
-					propertyOrder = []string{"type", "url", "headers", "tools", "env"}
-				} else {
-					propertyOrder = []string{"type", "url", "headers", "tools"}
-				}
+			// JSON format - include tools field for MCP gateway tool filtering (all engines)
+			// For HTTP MCP with secrets in headers, env passthrough is needed
+			if len(headerSecrets) > 0 {
+				propertyOrder = []string{"type", "url", "headers", "auth", "tools", "env"}
 			} else {
-				propertyOrder = []string{"type", "url", "headers"}
+				propertyOrder = []string{"type", "url", "headers", "auth", "tools"}
 			}
 		}
 	default:
@@ -136,8 +160,11 @@ func renderSharedMCPConfig(yaml *strings.Builder, toolName string, toolConfig ma
 			// Include type field only for engines that require copilot fields
 			existingProperties = append(existingProperties, prop)
 		case "tools":
-			// Include tools field only for engines that require copilot fields
-			if renderer.RequiresCopilotFields {
+			// Include tools field for JSON format when:
+			// - RequiresCopilotFields (Copilot always renders it; when Allowed is empty, the
+			//   rendering code below defaults to the "*" wildcard)
+			// - OR allowed tools are explicitly specified (pass the filter to the MCP gateway)
+			if renderer.RequiresCopilotFields || len(mcpConfig.Allowed) > 0 {
 				existingProperties = append(existingProperties, prop)
 			}
 		case "container":
@@ -177,6 +204,10 @@ func renderSharedMCPConfig(yaml *strings.Builder, toolName string, toolConfig ma
 			if len(mcpConfig.Headers) > 0 {
 				existingProperties = append(existingProperties, prop)
 			}
+		case "auth":
+			if mcpConfig.Auth != nil {
+				existingProperties = append(existingProperties, prop)
+			}
 		case "http_headers":
 			if len(mcpConfig.Headers) > 0 {
 				existingProperties = append(existingProperties, prop)
@@ -197,9 +228,14 @@ func renderSharedMCPConfig(yaml *strings.Builder, toolName string, toolConfig ma
 		return nil
 	}
 
+	// When guard policies are present in JSON format, they become the actual last field.
+	// The last existing property must have a trailing comma to allow appending guard policies.
+	hasTrailingGuardPolicies := renderer.Format == "json" && len(renderer.GuardPolicies) > 0
+
 	// Render properties based on format
 	for propIndex, property := range existingProperties {
-		isLast := propIndex == len(existingProperties)-1
+		// In JSON format, if guard policies follow, the last existing property is no longer "last"
+		isLast := (propIndex == len(existingProperties)-1) && !hasTrailingGuardPolicies
 
 		switch property {
 		case "type":
@@ -235,53 +271,93 @@ func renderSharedMCPConfig(yaml *strings.Builder, toolName string, toolConfig ma
 				fmt.Fprintf(yaml, "%s]%s\n", renderer.IndentLevel, comma)
 			}
 		case "container":
-			comma := ","
-			if isLast {
-				comma = ""
-			}
 			// Container field - per MCP Gateway Specification v1.0.0 section 4.1.2
 			// Required for stdio servers (containerized servers)
-			fmt.Fprintf(yaml, "%s\"container\": \"%s\"%s\n", renderer.IndentLevel, mcpConfig.Container, comma)
-		case "entrypoint":
-			comma := ","
-			if isLast {
-				comma = ""
+			if renderer.Format == "toml" {
+				fmt.Fprintf(yaml, "%scontainer = \"%s\"\n", renderer.IndentLevel, mcpConfig.Container)
+			} else {
+				comma := ","
+				if isLast {
+					comma = ""
+				}
+				fmt.Fprintf(yaml, "%s\"container\": \"%s\"%s\n", renderer.IndentLevel, mcpConfig.Container, comma)
 			}
+		case "entrypoint":
 			// Entrypoint field - per MCP Gateway Specification v1.0.0
 			// Optional entrypoint override for container
-			fmt.Fprintf(yaml, "%s\"entrypoint\": \"%s\"%s\n", renderer.IndentLevel, mcpConfig.Entrypoint, comma)
-		case "entrypointArgs":
-			comma := ","
-			if isLast {
-				comma = ""
+			if renderer.Format == "toml" {
+				fmt.Fprintf(yaml, "%sentrypoint = \"%s\"\n", renderer.IndentLevel, mcpConfig.Entrypoint)
+			} else {
+				comma := ","
+				if isLast {
+					comma = ""
+				}
+				fmt.Fprintf(yaml, "%s\"entrypoint\": \"%s\"%s\n", renderer.IndentLevel, mcpConfig.Entrypoint, comma)
 			}
+		case "entrypointArgs":
 			// EntrypointArgs field - per MCP Gateway Specification v1.0.0
 			// Arguments passed to the container entrypoint
-			fmt.Fprintf(yaml, "%s\"entrypointArgs\": [\n", renderer.IndentLevel)
-			for argIndex, arg := range mcpConfig.EntrypointArgs {
-				argComma := ","
-				if argIndex == len(mcpConfig.EntrypointArgs)-1 {
-					argComma = ""
+			if renderer.Format == "toml" {
+				fmt.Fprintf(yaml, "%sentrypointArgs = [", renderer.IndentLevel)
+				for argIndex, arg := range mcpConfig.EntrypointArgs {
+					if argIndex > 0 {
+						yaml.WriteString(", ")
+					}
+					fmt.Fprintf(yaml, "\"%s\"", arg)
 				}
-				fmt.Fprintf(yaml, "%s  \"%s\"%s\n", renderer.IndentLevel, arg, argComma)
+				yaml.WriteString("]\n")
+			} else {
+				comma := ","
+				if isLast {
+					comma = ""
+				}
+				fmt.Fprintf(yaml, "%s\"entrypointArgs\": [\n", renderer.IndentLevel)
+				for argIndex, arg := range mcpConfig.EntrypointArgs {
+					argComma := ","
+					if argIndex == len(mcpConfig.EntrypointArgs)-1 {
+						argComma = ""
+					}
+					// Replace template expressions with environment variable references
+					argValue := arg
+					if renderer.RequiresCopilotFields {
+						argValue = ReplaceTemplateExpressionsWithEnvVars(argValue)
+					}
+					fmt.Fprintf(yaml, "%s  \"%s\"%s\n", renderer.IndentLevel, argValue, argComma)
+				}
+				fmt.Fprintf(yaml, "%s]%s\n", renderer.IndentLevel, comma)
 			}
-			fmt.Fprintf(yaml, "%s]%s\n", renderer.IndentLevel, comma)
 		case "mounts":
-			comma := ","
-			if isLast {
-				comma = ""
-			}
 			// Mounts field - per MCP Gateway Specification v1.0.0
 			// Volume mounts for the container
-			fmt.Fprintf(yaml, "%s\"mounts\": [\n", renderer.IndentLevel)
-			for mountIndex, mount := range mcpConfig.Mounts {
-				mountComma := ","
-				if mountIndex == len(mcpConfig.Mounts)-1 {
-					mountComma = ""
+			if renderer.Format == "toml" {
+				fmt.Fprintf(yaml, "%smounts = [", renderer.IndentLevel)
+				for mountIndex, mount := range mcpConfig.Mounts {
+					if mountIndex > 0 {
+						yaml.WriteString(", ")
+					}
+					fmt.Fprintf(yaml, "\"%s\"", mount)
 				}
-				fmt.Fprintf(yaml, "%s  \"%s\"%s\n", renderer.IndentLevel, mount, mountComma)
+				yaml.WriteString("]\n")
+			} else {
+				comma := ","
+				if isLast {
+					comma = ""
+				}
+				fmt.Fprintf(yaml, "%s\"mounts\": [\n", renderer.IndentLevel)
+				for mountIndex, mount := range mcpConfig.Mounts {
+					mountComma := ","
+					if mountIndex == len(mcpConfig.Mounts)-1 {
+						mountComma = ""
+					}
+					// Replace template expressions with environment variable references
+					mountValue := mount
+					if renderer.RequiresCopilotFields {
+						mountValue = ReplaceTemplateExpressionsWithEnvVars(mountValue)
+					}
+					fmt.Fprintf(yaml, "%s  \"%s\"%s\n", renderer.IndentLevel, mountValue, mountComma)
+				}
+				fmt.Fprintf(yaml, "%s]%s\n", renderer.IndentLevel, comma)
 			}
-			fmt.Fprintf(yaml, "%s]%s\n", renderer.IndentLevel, comma)
 		case "command":
 			if renderer.Format == "toml" {
 				fmt.Fprintf(yaml, "%scommand = \"%s\"\n", renderer.IndentLevel, mcpConfig.Command)
@@ -315,59 +391,21 @@ func renderSharedMCPConfig(yaml *strings.Builder, toolName string, toolConfig ma
 				fmt.Fprintf(yaml, "%s]%s\n", renderer.IndentLevel, comma)
 			}
 		case "env":
+			renderedEnv := renderCustomMCPEnvVars(mcpConfig.Env, renderer.Format == "toml", renderer.RequiresCopilotFields)
 			if renderer.Format == "toml" {
-				fmt.Fprintf(yaml, "%senv = { ", renderer.IndentLevel)
-				// Using functional helper to extract map keys
-				envKeys := sliceutil.MapToSlice(mcpConfig.Env)
-				sort.Strings(envKeys)
-				for i, envKey := range envKeys {
-					if i > 0 {
-						yaml.WriteString(", ")
-					}
-					fmt.Fprintf(yaml, "\"%s\" = \"%s\"", envKey, mcpConfig.Env[envKey])
-				}
-				yaml.WriteString(" }\n")
+				writeTOMLInlineStringMapSection(yaml, renderer.IndentLevel, "env", renderedEnv)
 			} else {
-				comma := ","
-				if isLast {
-					comma = ""
-				}
-				fmt.Fprintf(yaml, "%s\"env\": {\n", renderer.IndentLevel)
-
-				// CWE-190: Allocation Size Overflow Prevention
-				// Instead of pre-calculating capacity (len(mcpConfig.Env)+len(headerSecrets)),
-				// which could overflow if the maps are extremely large, we let Go's append
-				// handle capacity growth automatically. This is safe and efficient for
-				// environment variable maps which are typically small in practice.
-				var envKeys []string
-				for key := range mcpConfig.Env {
-					envKeys = append(envKeys, key)
-				}
 				// Add header secrets for passthrough (copilot only)
 				for varName := range headerSecrets {
 					// Only add if not already in env
-					if _, exists := mcpConfig.Env[varName]; !exists {
-						envKeys = append(envKeys, varName)
-					}
-				}
-				sort.Strings(envKeys)
-
-				for envIndex, envKey := range envKeys {
-					envComma := ","
-					if envIndex == len(envKeys)-1 {
-						envComma = ""
-					}
-
-					// Check if this is a header secret (needs passthrough)
-					if _, isHeaderSecret := headerSecrets[envKey]; isHeaderSecret && renderer.RequiresCopilotFields {
+					if _, exists := renderedEnv[varName]; !exists {
+						// SECURITY: use passthrough syntax for all engines so the MCP gateway passes
+						// the env var value to the MCP server rather than the literal secret expression.
 						// Use passthrough syntax: "VAR_NAME": "\\${VAR_NAME}"
-						fmt.Fprintf(yaml, "%s  \"%s\": \"\\${%s}\"%s\n", renderer.IndentLevel, envKey, envKey, envComma)
-					} else {
-						// Use existing env value
-						fmt.Fprintf(yaml, "%s  \"%s\": \"%s\"%s\n", renderer.IndentLevel, envKey, mcpConfig.Env[envKey], envComma)
+						renderedEnv[varName] = "\\${" + varName + "}"
 					}
 				}
-				fmt.Fprintf(yaml, "%s}%s\n", renderer.IndentLevel, comma)
+				writeJSONStringMapSection(yaml, renderer.IndentLevel, "env", renderedEnv, !isLast)
 			}
 		case "url":
 			// Rewrite localhost URLs to host.docker.internal when running inside firewall container
@@ -388,40 +426,36 @@ func renderSharedMCPConfig(yaml *strings.Builder, toolName string, toolConfig ma
 		case "http_headers":
 			// TOML format for HTTP headers (Codex style)
 			if len(mcpConfig.Headers) > 0 {
-				fmt.Fprintf(yaml, "%shttp_headers = { ", renderer.IndentLevel)
-				// Using functional helper to extract map keys
-				headerKeys := sliceutil.MapToSlice(mcpConfig.Headers)
-				sort.Strings(headerKeys)
-				for i, headerKey := range headerKeys {
-					if i > 0 {
-						yaml.WriteString(", ")
-					}
-					fmt.Fprintf(yaml, "\"%s\" = \"%s\"", headerKey, mcpConfig.Headers[headerKey])
-				}
-				yaml.WriteString(" }\n")
+				writeTOMLInlineStringMapSection(yaml, renderer.IndentLevel, "http_headers", mcpConfig.Headers)
 			}
 		case "headers":
+			renderedHeaders := make(map[string]string, len(mcpConfig.Headers))
+			for headerKey, headerValue := range mcpConfig.Headers {
+				// SECURITY: replace secret expressions with env var references for all engines.
+				// This prevents the token value from being embedded directly in the script text,
+				// treating it as data rather than syntax.
+				if len(headerSecrets) > 0 {
+					headerValue = ReplaceSecretsWithEnvVars(headerValue, headerSecrets)
+				}
+				renderedHeaders[headerKey] = headerValue
+			}
+			writeJSONStringMapSection(yaml, renderer.IndentLevel, "headers", renderedHeaders, !isLast)
+		case "auth":
+			// Auth field - upstream OIDC authentication config (HTTP servers only, JSON format only)
+			// Guard against nil auth (defensive check, existingProperties should have filtered this out)
+			if mcpConfig.Auth == nil {
+				continue
+			}
 			comma := ","
 			if isLast {
 				comma = ""
 			}
-			fmt.Fprintf(yaml, "%s\"headers\": {\n", renderer.IndentLevel)
-			// Using functional helper to extract map keys
-			headerKeys := sliceutil.MapToSlice(mcpConfig.Headers)
-			sort.Strings(headerKeys)
-			for headerIndex, headerKey := range headerKeys {
-				headerComma := ","
-				if headerIndex == len(headerKeys)-1 {
-					headerComma = ""
-				}
-
-				// Replace secret expressions with env var references for copilot
-				headerValue := mcpConfig.Headers[headerKey]
-				if renderer.RequiresCopilotFields && len(headerSecrets) > 0 {
-					headerValue = ReplaceSecretsWithEnvVars(headerValue, headerSecrets)
-				}
-
-				fmt.Fprintf(yaml, "%s  \"%s\": \"%s\"%s\n", renderer.IndentLevel, headerKey, headerValue, headerComma)
+			fmt.Fprintf(yaml, "%s\"auth\": {\n", renderer.IndentLevel)
+			if mcpConfig.Auth.Audience != "" {
+				fmt.Fprintf(yaml, "%s  \"type\": \"%s\",\n", renderer.IndentLevel, mcpConfig.Auth.Type)
+				fmt.Fprintf(yaml, "%s  \"audience\": \"%s\"\n", renderer.IndentLevel, mcpConfig.Auth.Audience)
+			} else {
+				fmt.Fprintf(yaml, "%s  \"type\": \"%s\"\n", renderer.IndentLevel, mcpConfig.Auth.Type)
 			}
 			fmt.Fprintf(yaml, "%s}%s\n", renderer.IndentLevel, comma)
 		case "proxy-args":
@@ -459,6 +493,15 @@ func renderSharedMCPConfig(yaml *strings.Builder, toolName string, toolConfig ma
 		}
 	}
 
+	// Render guard policies after all properties
+	if hasTrailingGuardPolicies {
+		// JSON format: guard policies are the last field inside the server object
+		renderGuardPoliciesJSON(yaml, renderer.GuardPolicies, renderer.IndentLevel)
+	} else if renderer.Format == "toml" && len(renderer.GuardPolicies) > 0 {
+		// TOML format: guard policies are a separate TOML section after the server config
+		renderGuardPoliciesToml(yaml, renderer.GuardPolicies, toolName)
+	}
+
 	return nil
 }
 
@@ -474,9 +517,7 @@ func collectHTTPMCPHeaderSecrets(tools map[string]any) map[string]string {
 				// Extract MCP config to get headers
 				if mcpConfig, err := getMCPConfig(toolConfig, toolName); err == nil {
 					secrets := ExtractSecretsFromMap(mcpConfig.Headers)
-					for varName, expr := range secrets {
-						allSecrets[varName] = expr
-					}
+					maps.Copy(allSecrets, secrets)
 				}
 			}
 		}
@@ -486,11 +527,11 @@ func collectHTTPMCPHeaderSecrets(tools map[string]any) map[string]string {
 }
 
 // getMCPConfig extracts MCP configuration from a tool config and returns a structured MCPServerConfig
-func getMCPConfig(toolConfig map[string]any, toolName string) (*parser.MCPServerConfig, error) {
+func getMCPConfig(toolConfig map[string]any, toolName string) (*parser.RegistryMCPServerConfig, error) {
 	mcpCustomLog.Printf("Extracting MCP config for tool: %s", toolName)
 
 	config := MapToolConfig(toolConfig)
-	result := &parser.MCPServerConfig{
+	result := &parser.RegistryMCPServerConfig{
 		BaseMCPServerConfig: types.BaseMCPServerConfig{
 			Env:     make(map[string]string),
 			Headers: make(map[string]string),
@@ -499,27 +540,29 @@ func getMCPConfig(toolConfig map[string]any, toolName string) (*parser.MCPServer
 	}
 
 	// Validate known properties - fail if unknown properties are found
-	knownProperties := map[string]bool{
-		"type":           true,
-		"mode":           true, // Added for MCPServerConfig struct
-		"command":        true,
-		"container":      true,
-		"version":        true,
-		"args":           true,
-		"entrypoint":     true,
-		"entrypointArgs": true,
-		"mounts":         true,
-		"env":            true,
-		"proxy-args":     true,
-		"url":            true,
-		"headers":        true,
-		"registry":       true,
-		"allowed":        true,
-		"toolsets":       true, // Added for MCPServerConfig struct
+	knownProperties := map[string]struct {
+	}{
+		"type":           {},
+		"mode":           {}, // Added for MCPServerConfig struct
+		"command":        {},
+		"container":      {},
+		"version":        {},
+		"args":           {},
+		"entrypoint":     {},
+		"entrypointArgs": {},
+		"mounts":         {},
+		"env":            {},
+		"proxy-args":     {},
+		"url":            {},
+		"headers":        {},
+		"auth":           {},
+		"registry":       {},
+		"allowed":        {},
+		"toolsets":       {}, // Added for MCPServerConfig struct
 	}
 
 	for key := range toolConfig {
-		if !knownProperties[key] {
+		if !setutil.Contains(knownProperties, key) {
 			mcpCustomLog.Printf("Unknown property '%s' in MCP config for tool '%s'", key, toolName)
 			// Build list of valid properties
 			validProps := []string{}
@@ -630,6 +673,22 @@ func getMCPConfig(toolConfig map[string]any, toolName string) (*parser.MCPServer
 		if headers, hasHeaders := config.GetStringMap("headers"); hasHeaders {
 			result.Headers = headers
 		}
+		if authVal, hasAuth := config.GetAny("auth"); hasAuth {
+			if authMap, ok := authVal.(map[string]any); ok {
+				authConfig := &types.MCPAuthConfig{}
+				if authType, ok := authMap["type"].(string); ok {
+					authConfig.Type = authType
+				}
+				if audience, ok := authMap["audience"].(string); ok {
+					authConfig.Audience = audience
+				}
+				if authConfig.Type != "" {
+					result.Auth = authConfig
+				}
+			} else if authCfg, ok := authVal.(*types.MCPAuthConfig); ok {
+				result.Auth = authCfg
+			}
+		}
 	default:
 		mcpCustomLog.Printf("Unsupported MCP type '%s' for tool '%s'", result.Type, toolName)
 		return nil, fmt.Errorf(
@@ -656,11 +715,11 @@ func getMCPConfig(toolConfig map[string]any, toolName string) (*parser.MCPServer
 			mcpCustomLog.Printf("Auto-assigning container for command '%s': %s", result.Command, containerConfig.Image)
 			result.Container = containerConfig.Image
 			result.Entrypoint = containerConfig.Entrypoint
-			// Move command to entrypointArgs and preserve existing args after it
-			if result.Command != "" {
-				result.EntrypointArgs = append([]string{result.Command}, result.Args...)
-				result.Args = nil // Clear args since they're now in entrypointArgs
-			}
+			// The command becomes the container entrypoint; original args become entrypointArgs.
+			// Do NOT prepend the command to entrypointArgs — the entrypoint field already carries it,
+			// and prepending would cause it to appear twice (e.g. "npx npx @sentry/mcp-server").
+			result.EntrypointArgs = result.Args
+			result.Args = nil   // Clear args since they're now in entrypointArgs
 			result.Command = "" // Clear command since it's now the entrypoint
 		}
 	}

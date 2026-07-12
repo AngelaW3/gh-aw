@@ -4,6 +4,7 @@ package workflow
 
 import (
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -58,7 +59,7 @@ This workflow tests that MCP server env vars are sorted alphabetically.
 		t.Fatalf("Failed to parse workflow file: %v", err)
 	}
 
-	yamlContent, err := compiler.generateYAML(workflowData, tmpFile.Name())
+	yamlContent, _, _, err := compiler.generateYAML(workflowData, tmpFile.Name())
 	if err != nil {
 		t.Fatalf("Failed to generate YAML: %v", err)
 	}
@@ -187,6 +188,194 @@ func TestHasMCPConfigDetection(t *testing.T) {
 	}
 }
 
+// TestMCPServersAllowedToolFilterCompilation verifies that the allowed tool filter in
+// mcp-servers section is properly compiled into the "tools" field in the output.
+func TestMCPServersAllowedToolFilterCompilation(t *testing.T) {
+	tests := []struct {
+		name               string
+		workflowContent    string
+		serverName         string
+		expectedContent    []string
+		unexpectedInServer []string
+	}{
+		{
+			name: "copilot - http mcp server with specific allowed tools",
+			workflowContent: `---
+on:
+  workflow_dispatch:
+strict: false
+permissions:
+  contents: read
+engine: copilot
+mcp-servers:
+  my-api:
+    type: http
+    url: https://api.example.com/mcp
+    allowed:
+      - get_data
+      - list_items
+---
+
+Test workflow.
+`,
+			serverName:      `"my-api"`,
+			expectedContent: []string{`"get_data"`, `"list_items"`},
+			// Regex: "tools" key whose value array starts with "*" (ignores whitespace/indentation).
+			// guard-policies "accept": ["*"] has a different key, so it is never matched.
+			unexpectedInServer: []string{`"tools"\s*:\s*\[\s*"\*"`},
+		},
+		{
+			name: "copilot - stdio mcp server with specific allowed tools",
+			workflowContent: `---
+on:
+  workflow_dispatch:
+strict: false
+permissions:
+  contents: read
+engine: copilot
+mcp-servers:
+  my-tool:
+    container: example/tool:latest
+    allowed:
+      - run_query
+      - fetch_results
+---
+
+Test workflow.
+`,
+			serverName:      `"my-tool"`,
+			expectedContent: []string{`"run_query"`, `"fetch_results"`},
+			// Regex: "tools" key whose value array starts with "*" (ignores whitespace/indentation).
+			// guard-policies "accept": ["*"] has a different key, so it is never matched.
+			unexpectedInServer: []string{`"tools"\s*:\s*\[\s*"\*"`},
+		},
+		{
+			name: "copilot - mcp server with no allowed field defaults to wildcard",
+			workflowContent: `---
+on:
+  workflow_dispatch:
+strict: false
+permissions:
+  contents: read
+engine: copilot
+mcp-servers:
+  my-api:
+    type: http
+    url: https://api.example.com/mcp
+---
+
+Test workflow.
+`,
+			serverName:         `"my-api"`,
+			expectedContent:    []string{`"*"`},
+			unexpectedInServer: []string{},
+		},
+		{
+			name: "claude - http mcp server with specific allowed tools passes through",
+			workflowContent: `---
+on:
+  workflow_dispatch:
+strict: false
+permissions:
+  contents: read
+engine: claude
+mcp-servers:
+  my-api:
+    type: http
+    url: https://api.example.com/mcp
+    allowed:
+      - get_data
+      - list_items
+---
+
+Test workflow.
+`,
+			serverName:      `"my-api"`,
+			expectedContent: []string{`"get_data"`, `"list_items"`},
+			// Regex: "tools" key whose value array starts with "*" (ignores whitespace/indentation).
+			// guard-policies "accept": ["*"] has a different key, so it is never matched.
+			unexpectedInServer: []string{`"tools"\s*:\s*\[\s*"\*"`},
+		},
+		{
+			name: "claude - http mcp server with no allowed field has no tools filter",
+			workflowContent: `---
+on:
+  workflow_dispatch:
+strict: false
+permissions:
+  contents: read
+engine: claude
+mcp-servers:
+  my-api:
+    type: http
+    url: https://api.example.com/mcp
+---
+
+Test workflow.
+`,
+			serverName:         `"my-api"`,
+			expectedContent:    []string{`"url":`},
+			unexpectedInServer: []string{`"tools":`},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpFile, err := os.CreateTemp("", "test-allowed-filter-*.md")
+			if err != nil {
+				t.Fatalf("Failed to create temp file: %v", err)
+			}
+			defer os.Remove(tmpFile.Name())
+
+			if _, err := tmpFile.WriteString(tt.workflowContent); err != nil {
+				t.Fatalf("Failed to write to temp file: %v", err)
+			}
+			tmpFile.Close()
+
+			compiler := NewCompiler()
+			compiler.SetSkipValidation(true)
+
+			workflowData, err := compiler.ParseWorkflowFile(tmpFile.Name())
+			if err != nil {
+				t.Fatalf("Failed to parse workflow file: %v", err)
+			}
+
+			yamlContent, _, _, err := compiler.generateYAML(workflowData, tmpFile.Name())
+			if err != nil {
+				t.Fatalf("Failed to generate YAML: %v", err)
+			}
+
+			// Find the server-specific block in the YAML
+			serverIndex := strings.Index(yamlContent, tt.serverName)
+			if serverIndex == -1 {
+				t.Fatalf("Could not find server %s in generated YAML", tt.serverName)
+			}
+
+			// Extract the server block (next 500 chars should be sufficient)
+			endIdx := min(serverIndex+500, len(yamlContent))
+			serverBlock := yamlContent[serverIndex:endIdx]
+
+			for _, content := range tt.expectedContent {
+				if !strings.Contains(serverBlock, content) {
+					t.Errorf("Expected %q in server block for %s, but not found.\nServer block:\n%s",
+						content, tt.serverName, serverBlock)
+				}
+			}
+
+			for _, pattern := range tt.unexpectedInServer {
+				matched, err := regexp.MatchString(pattern, serverBlock)
+				if err != nil {
+					t.Fatalf("Invalid regex pattern %q: %v", pattern, err)
+				}
+				if matched {
+					t.Errorf("Unexpected pattern %q matched in server block for %s.\nServer block:\n%s",
+						pattern, tt.serverName, serverBlock)
+				}
+			}
+		})
+	}
+}
+
 // TestDevModeAgenticWorkflowsContainer verifies that the agentic-workflows MCP server
 // uses the locally built Docker image in dev mode instead of alpine:latest
 func TestDevModeAgenticWorkflowsContainer(t *testing.T) {
@@ -293,14 +482,15 @@ This workflow tests that agentic-workflows uses the correct container in dev mod
 					t.Error("Expected 'chmod +x ./gh-aw' in dev mode build step")
 				}
 
-				// Verify NO entrypoint field (uses container's default ENTRYPOINT)
-				if strings.Contains(string(lockContent), `"entrypoint"`) {
-					t.Error("Did not expect entrypoint field in dev mode (uses container's ENTRYPOINT)")
+				// Verify NO release-mode agenticworkflows entrypoint (uses container's default ENTRYPOINT in dev mode)
+				// Note: safeoutputs section always has entrypoint = "sh" — only agenticworkflows omits it in dev mode
+				if strings.Contains(string(lockContent), `"entrypoint": "${RUNNER_TEMP}/gh-aw/gh-aw"`) {
+					t.Error("Did not expect release-mode agenticworkflows entrypoint in dev mode")
 				}
 
-				// Verify NO entrypointArgs field (uses container's default CMD)
-				if strings.Contains(string(lockContent), `"entrypointArgs"`) {
-					t.Error("Did not expect entrypointArgs field in dev mode (uses container's CMD)")
+				// Verify NO release-mode agenticworkflows entrypointArgs (uses container's default CMD in dev mode)
+				if strings.Contains(string(lockContent), `"entrypointArgs": ["mcp-server", "--validate-actor"]`) {
+					t.Error("Did not expect release-mode agenticworkflows entrypointArgs in dev mode")
 				}
 
 				// Verify no --cmd argument
@@ -308,9 +498,10 @@ This workflow tests that agentic-workflows uses the correct container in dev mod
 					t.Error("Did not expect --cmd argument in dev mode")
 				}
 
-				// Verify binary mounts are NOT present in dev mode
-				if strings.Contains(string(lockContent), `/opt/gh-aw:/opt/gh-aw:ro`) {
-					t.Error("Did not expect /opt/gh-aw mount in dev mode (binary is in image)")
+				// Verify ${RUNNER_TEMP}/gh-aw is always mounted read-only for security
+				// (protects gh-aw infrastructure files from direct agent writes in all modes)
+				if !strings.Contains(string(lockContent), `${RUNNER_TEMP}/gh-aw:${RUNNER_TEMP}/gh-aw:ro`) {
+					t.Error("Expected ${RUNNER_TEMP}/gh-aw to be mounted read-only in AWF for security")
 				}
 				if strings.Contains(string(lockContent), `/usr/bin/gh:/usr/bin/gh:ro`) {
 					t.Error("Did not expect /usr/bin/gh mount in dev mode (gh CLI is in image)")
@@ -325,9 +516,114 @@ This workflow tests that agentic-workflows uses the correct container in dev mod
 				}
 
 				// Verify working directory args are present
-				if !strings.Contains(string(lockContent), `"args": ["--network", "host", "-w", "${{ github.workspace }}"]`) {
+				if !strings.Contains(string(lockContent), `"args": ["--network", "host", "-w", "\${GITHUB_WORKSPACE}"]`) {
 					t.Error("Expected args with network access and working directory in dev mode")
 				}
+			}
+		})
+	}
+}
+
+// TestNpxCommandAutoContainerization verifies that `command: "npx"` with args is auto-converted to a
+// containerized stdio server without duplicating the command in entrypointArgs.
+// Regression test: the auto-containerization previously prepended the command (e.g. "npx") to
+// entrypointArgs, which caused Docker to run "npx npx @sentry/mcp-server" instead of the correct
+// "npx @sentry/mcp-server", resulting in the MCP server exposing 0 tools.
+func TestNpxCommandAutoContainerization(t *testing.T) {
+	tests := []struct {
+		name         string
+		command      string
+		args         string
+		wantImage    string
+		wantEntry    string
+		wantFirstArg string
+	}{
+		{
+			name:         "npx command with package arg",
+			command:      "npx",
+			args:         `["@sentry/mcp-server@0.33.0"]`,
+			wantImage:    "node:lts-alpine",
+			wantEntry:    "npx",
+			wantFirstArg: "@sentry/mcp-server@0.33.0",
+		},
+		{
+			name:         "npx command with -y flag and package",
+			command:      "npx",
+			args:         `["-y", "@modelcontextprotocol/server-memory"]`,
+			wantImage:    "node:lts-alpine",
+			wantEntry:    "npx",
+			wantFirstArg: "-y",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			workflowContent := `---
+on:
+  workflow_dispatch:
+strict: false
+permissions:
+  contents: read
+engine: copilot
+mcp-servers:
+  my-server:
+    command: "` + tt.command + `"
+    args: ` + tt.args + `
+---
+
+# Test workflow
+`
+			tmpFile, err := os.CreateTemp("", "test-npx-container-*.md")
+			if err != nil {
+				t.Fatalf("Failed to create temp file: %v", err)
+			}
+			defer os.Remove(tmpFile.Name())
+
+			if _, err := tmpFile.WriteString(workflowContent); err != nil {
+				t.Fatalf("Failed to write workflow content: %v", err)
+			}
+			tmpFile.Close()
+
+			compiler := NewCompiler()
+			compiler.SetSkipValidation(true)
+
+			workflowData, err := compiler.ParseWorkflowFile(tmpFile.Name())
+			if err != nil {
+				t.Fatalf("Failed to parse workflow file: %v", err)
+			}
+
+			yamlContent, _, _, err := compiler.generateYAML(workflowData, tmpFile.Name())
+			if err != nil {
+				t.Fatalf("Failed to generate YAML: %v", err)
+			}
+
+			serverIdx := strings.Index(yamlContent, `"my-server"`)
+			if serverIdx == -1 {
+				t.Fatal("Could not find my-server block in generated YAML")
+			}
+			endIdx := min(serverIdx+800, len(yamlContent))
+			serverBlock := yamlContent[serverIdx:endIdx]
+
+			// container must be auto-assigned
+			if !strings.Contains(serverBlock, `"container": "`+tt.wantImage+`"`) {
+				t.Errorf("Expected container=%q in server block; got:\n%s", tt.wantImage, serverBlock)
+			}
+
+			// entrypoint must be the command
+			if !strings.Contains(serverBlock, `"entrypoint": "`+tt.wantEntry+`"`) {
+				t.Errorf("Expected entrypoint=%q in server block; got:\n%s", tt.wantEntry, serverBlock)
+			}
+
+			// entrypointArgs must NOT start with the command itself (no double "npx"/"uvx")
+			badPattern := `"entrypointArgs":\s*\[\s*"` + tt.command + `"`
+			if matched, _ := regexp.MatchString(badPattern, serverBlock); matched {
+				t.Errorf("entrypointArgs must NOT begin with %q (the command is already the entrypoint and must not be duplicated); got:\n%s",
+					tt.command, serverBlock)
+			}
+
+			// entrypointArgs must start with the first actual arg
+			if !strings.Contains(serverBlock, `"`+tt.wantFirstArg+`"`) {
+				t.Errorf("Expected first entrypointArg %q in server block; got:\n%s", tt.wantFirstArg, serverBlock)
 			}
 		})
 	}

@@ -4,12 +4,15 @@ package parser
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/errorutil"
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestIsUnderWorkflowsDirectory(t *testing.T) {
@@ -53,9 +56,7 @@ func TestIsUnderWorkflowsDirectory(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := isUnderWorkflowsDirectory(tt.filePath)
-			if result != tt.expected {
-				t.Errorf("isUnderWorkflowsDirectory(%q) = %v, want %v", tt.filePath, result, tt.expected)
-			}
+			assert.Equal(t, tt.expected, result, "isUnderWorkflowsDirectory(%q)", tt.filePath)
 		})
 	}
 }
@@ -111,9 +112,7 @@ func TestIsCustomAgentFile(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := isCustomAgentFile(tt.filePath)
-			if result != tt.expected {
-				t.Errorf("isCustomAgentFile(%q) = %v, want %v", tt.filePath, result, tt.expected)
-			}
+			assert.Equal(t, tt.expected, result, "isCustomAgentFile(%q)", tt.filePath)
 		})
 	}
 }
@@ -121,16 +120,37 @@ func TestIsCustomAgentFile(t *testing.T) {
 func TestResolveIncludePath(t *testing.T) {
 	// Create temporary directory structure
 	tempDir, err := os.MkdirTemp("", "test_resolve")
-	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
-	}
+	require.NoError(t, err, "should create temp dir")
 	defer os.RemoveAll(tempDir)
 
 	// Create regular test file in temp dir
 	regularFile := filepath.Join(tempDir, "regular.md")
-	if err := os.WriteFile(regularFile, []byte("test"), 0644); err != nil {
-		t.Fatalf("Failed to write regular file: %v", err)
-	}
+	err = os.WriteFile(regularFile, []byte("test"), 0644)
+	require.NoError(t, err, "should write regular file")
+
+	// Create a repo-like structure: <repoRoot>/.github/workflows/, .github/agents/ and .agents/
+	repoRoot := filepath.Join(tempDir, "repo")
+	workflowsDir := filepath.Join(repoRoot, ".github", "workflows")
+	agentsDir := filepath.Join(repoRoot, ".github", "agents")
+	dotAgentsDir := filepath.Join(repoRoot, ".agents")
+	err = os.MkdirAll(workflowsDir, 0755)
+	require.NoError(t, err, "should create workflows dir")
+	err = os.MkdirAll(agentsDir, 0755)
+	require.NoError(t, err, "should create agents dir")
+	err = os.MkdirAll(dotAgentsDir, 0755)
+	require.NoError(t, err, "should create .agents dir")
+
+	workflowFile := filepath.Join(workflowsDir, "workflow.md")
+	err = os.WriteFile(workflowFile, []byte("test"), 0644)
+	require.NoError(t, err, "should write workflow file")
+
+	agentFile := filepath.Join(agentsDir, "planner.md")
+	err = os.WriteFile(agentFile, []byte("test"), 0644)
+	require.NoError(t, err, "should write agent file")
+
+	dotAgentFile := filepath.Join(dotAgentsDir, "agent.md")
+	err = os.WriteFile(dotAgentFile, []byte("test"), 0644)
+	require.NoError(t, err, "should write .agents file")
 
 	tests := []struct {
 		name     string
@@ -151,6 +171,54 @@ func TestResolveIncludePath(t *testing.T) {
 			baseDir:  tempDir,
 			wantErr:  true,
 		},
+		{
+			name:     "absolute path outside base dir is rejected for security",
+			filePath: "/etc/passwd",
+			baseDir:  tempDir,
+			wantErr:  true,
+		},
+		{
+			name:     "dotgithub-prefixed path resolves from repo root",
+			filePath: ".github/agents/planner.md",
+			baseDir:  workflowsDir,
+			expected: agentFile,
+		},
+		{
+			name:     "slash-dotgithub-prefixed path resolves from repo root",
+			filePath: "/.github/agents/planner.md",
+			baseDir:  workflowsDir,
+			expected: agentFile,
+		},
+		{
+			name:     "slash-dotagents-prefixed path resolves from repo root",
+			filePath: "/.agents/agent.md",
+			baseDir:  workflowsDir,
+			expected: dotAgentFile,
+		},
+		{
+			name:     "slash-prefixed path outside .github or .agents is rejected",
+			filePath: "/agents/agent.md",
+			baseDir:  workflowsDir,
+			wantErr:  true,
+		},
+		{
+			name:     "relative path in workflows dir still works unchanged",
+			filePath: "workflow.md",
+			baseDir:  workflowsDir,
+			expected: workflowFile,
+		},
+		{
+			name:     "dotgithub-prefixed path that escapes repo root is rejected",
+			filePath: ".github/../../../etc/passwd",
+			baseDir:  workflowsDir,
+			wantErr:  true,
+		},
+		{
+			name:     "slash-prefixed path that escapes repo root is rejected",
+			filePath: "/../../../etc/passwd",
+			baseDir:  workflowsDir,
+			wantErr:  true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -158,523 +226,319 @@ func TestResolveIncludePath(t *testing.T) {
 			result, err := ResolveIncludePath(tt.filePath, tt.baseDir, nil)
 
 			if tt.wantErr {
-				if err == nil {
-					t.Errorf("ResolveIncludePath() expected error, got nil")
-				}
+				assert.Error(t, err, "ResolveIncludePath(%q, %q) should return error", tt.filePath, tt.baseDir)
 				return
 			}
 
-			if err != nil {
-				t.Errorf("ResolveIncludePath() error = %v", err)
-				return
-			}
-
-			if result != tt.expected {
-				t.Errorf("ResolveIncludePath() = %q, want %q", result, tt.expected)
-			}
+			require.NoError(t, err, "ResolveIncludePath(%q, %q) should not error", tt.filePath, tt.baseDir)
+			assert.Equal(t, tt.expected, result, "ResolveIncludePath(%q, %q) result", tt.filePath, tt.baseDir)
 		})
 	}
 }
 
-func TestExtractWorkflowNameFromMarkdown(t *testing.T) {
-	// Create temporary test files
-	tempDir, err := os.MkdirTemp("", "test-extract-name-*")
-	if err != nil {
-		t.Fatalf("Failed to create temp directory: %v", err)
-	}
+// TestResolveIncludePath_DotGithubRepo tests import path resolution when the repository
+// itself is named ".github" (e.g. an org's `org/.github` repository).  In that case the
+// on-disk layout is <parent>/.github/.github/workflows/ and the traversal logic must
+// correctly treat the inner ".github" directory as the special folder and
+// <parent>/.github/ as the repository root.
+func TestResolveIncludePath_DotGithubRepo(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "test_resolve_dotgithub_repo")
+	require.NoError(t, err, "should create temp dir")
 	defer os.RemoveAll(tempDir)
 
-	tests := []struct {
-		name        string
-		content     string
-		expected    string
-		expectError bool
-	}{
-		{
-			name: "file with H1 header",
-			content: `---
-name: Test Workflow
----
+	// Simulate a repo whose name is ".github": the repo root is <tempDir>/.github
+	// and the GitHub Actions folder lives at <tempDir>/.github/.github/workflows/.
+	dotGithubRepoRoot := filepath.Join(tempDir, ".github")
+	workflowsDir := filepath.Join(dotGithubRepoRoot, ".github", "workflows")
+	agentsDir := filepath.Join(dotGithubRepoRoot, ".github", "agents")
+	dotAgentsDir := filepath.Join(dotGithubRepoRoot, ".agents")
 
-# Daily QA Report
-
-This is a test workflow.`,
-			expected:    "Daily QA Report",
-			expectError: false,
-		},
-		{
-			name: "file without H1 header",
-			content: `---
-name: Test Workflow
----
-
-This is content without H1 header.
-## This is H2`,
-			expected:    "Test Extract Name", // Should generate from filename
-			expectError: false,
-		},
-		{
-			name: "file with multiple H1 headers",
-			content: `---
-name: Test Workflow
----
-
-# First Header
-
-Some content.
-
-# Second Header
-
-Should use first H1.`,
-			expected:    "First Header",
-			expectError: false,
-		},
-		{
-			name: "file with only frontmatter",
-			content: `---
-name: Test Workflow
-description: A test
----`,
-			expected:    "Test Extract Name", // Should generate from filename
-			expectError: false,
-		},
-		{
-			name: "file with H1 and extra spaces",
-			content: `---
-name: Test
----
-
-#   Spaced Header   
-
-Content here.`,
-			expected:    "Spaced Header",
-			expectError: false,
-		},
+	for _, dir := range []string{workflowsDir, agentsDir, dotAgentsDir} {
+		require.NoError(t, os.MkdirAll(dir, 0755), "should create dir %s", dir)
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Create test file
-			fileName := "test-extract-name.md"
-			filePath := filepath.Join(tempDir, fileName)
+	workflowFile := filepath.Join(workflowsDir, "workflow.md")
+	agentFile := filepath.Join(agentsDir, "planner.md")
+	dotAgentFile := filepath.Join(dotAgentsDir, "agent.md")
 
-			err := os.WriteFile(filePath, []byte(tt.content), 0644)
-			if err != nil {
-				t.Fatalf("Failed to create test file: %v", err)
-			}
+	require.NoError(t, os.WriteFile(workflowFile, []byte("workflow"), 0644), "should write workflow file")
+	require.NoError(t, os.WriteFile(agentFile, []byte("planner"), 0644), "should write agent file")
+	require.NoError(t, os.WriteFile(dotAgentFile, []byte("dot-agents"), 0644), "should write .agents file")
 
-			got, err := ExtractWorkflowNameFromMarkdown(filePath)
-
-			if tt.expectError {
-				if err == nil {
-					t.Errorf("ExtractWorkflowNameFromMarkdown(%q) expected error, but got none", filePath)
-				}
-				return
-			}
-
-			if err != nil {
-				t.Errorf("ExtractWorkflowNameFromMarkdown(%q) unexpected error: %v", filePath, err)
-				return
-			}
-
-			if got != tt.expected {
-				t.Errorf("ExtractWorkflowNameFromMarkdown(%q) = %q, want %q", filePath, got, tt.expected)
-			}
-		})
-	}
-
-	// Test nonexistent file
-	t.Run("nonexistent file", func(t *testing.T) {
-		_, err := ExtractWorkflowNameFromMarkdown("/nonexistent/file.md")
-		if err == nil {
-			t.Error("ExtractWorkflowNameFromMarkdown with nonexistent file should return error")
-		}
-	})
-}
-
-// Test ExtractMarkdown function
-func TestExtractMarkdown(t *testing.T) {
-	// Create temporary test files
-	tempDir, err := os.MkdirTemp("", "test-extract-markdown-*")
-	if err != nil {
-		t.Fatalf("Failed to create temp directory: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
-
-	tests := []struct {
-		name        string
-		content     string
-		expected    string
-		expectError bool
-	}{
-		{
-			name: "file with frontmatter",
-			content: `---
-name: Test Workflow
-description: A test workflow
----
-
-# Test Content
-
-This is the markdown content.`,
-			expected:    "# Test Content\n\nThis is the markdown content.",
-			expectError: false,
-		},
-		{
-			name: "file without frontmatter",
-			content: `# Pure Markdown
-
-This is just markdown content without frontmatter.`,
-			expected:    "# Pure Markdown\n\nThis is just markdown content without frontmatter.",
-			expectError: false,
-		},
-		{
-			name:        "empty file",
-			content:     ``,
-			expected:    "",
-			expectError: false,
-		},
-		{
-			name: "file with only frontmatter",
-			content: `---
-name: Test
----`,
-			expected:    "",
-			expectError: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Create test file
-			fileName := "test-extract-markdown.md"
-			filePath := filepath.Join(tempDir, fileName)
-
-			err := os.WriteFile(filePath, []byte(tt.content), 0644)
-			if err != nil {
-				t.Fatalf("Failed to create test file: %v", err)
-			}
-
-			got, err := ExtractMarkdown(filePath)
-
-			if tt.expectError {
-				if err == nil {
-					t.Errorf("ExtractMarkdown(%q) expected error, but got none", filePath)
-				}
-				return
-			}
-
-			if err != nil {
-				t.Errorf("ExtractMarkdown(%q) unexpected error: %v", filePath, err)
-				return
-			}
-
-			if got != tt.expected {
-				t.Errorf("ExtractMarkdown(%q) = %q, want %q", filePath, got, tt.expected)
-			}
-		})
-	}
-
-	// Test nonexistent file
-	t.Run("nonexistent file", func(t *testing.T) {
-		_, err := ExtractMarkdown("/nonexistent/file.md")
-		if err == nil {
-			t.Error("ExtractMarkdown with nonexistent file should return error")
-		}
-	})
-}
-
-// Test mergeToolsFromJSON function
-func TestStripANSI(t *testing.T) {
 	tests := []struct {
 		name     string
-		input    string
+		filePath string
+		baseDir  string
 		expected string
+		wantErr  bool
 	}{
 		{
-			name:     "empty string",
-			input:    "",
-			expected: "",
+			name:     "relative path still resolves within workflows dir",
+			filePath: "workflow.md",
+			baseDir:  workflowsDir,
+			expected: workflowFile,
 		},
 		{
-			name:     "plain text without ANSI",
-			input:    "Hello World",
-			expected: "Hello World",
+			name:     "dotgithub-prefixed path resolves from repo root inside .github repo",
+			filePath: ".github/agents/planner.md",
+			baseDir:  workflowsDir,
+			expected: agentFile,
 		},
 		{
-			name:     "simple CSI color sequence",
-			input:    "\x1b[31mRed Text\x1b[0m",
-			expected: "Red Text",
+			name:     "slash-dotgithub-prefixed path resolves from repo root inside .github repo",
+			filePath: "/.github/agents/planner.md",
+			baseDir:  workflowsDir,
+			expected: agentFile,
 		},
 		{
-			name:     "multiple CSI sequences",
-			input:    "\x1b[1m\x1b[31mBold Red\x1b[0m\x1b[32mGreen\x1b[0m",
-			expected: "Bold RedGreen",
+			name:     "slash-dotagents-prefixed path resolves from repo root inside .github repo",
+			filePath: "/.agents/agent.md",
+			baseDir:  workflowsDir,
+			expected: dotAgentFile,
 		},
 		{
-			name:     "CSI cursor movement",
-			input:    "Line 1\x1b[2;1HLine 2",
-			expected: "Line 1Line 2",
+			name:     "slash-prefixed path outside .github or .agents is rejected inside .github repo",
+			filePath: "/agents/agent.md",
+			baseDir:  workflowsDir,
+			wantErr:  true,
 		},
 		{
-			name:     "CSI erase sequences",
-			input:    "Text\x1b[2JCleared\x1b[K",
-			expected: "TextCleared",
+			name:     "dotgithub-prefixed traversal is rejected inside .github repo",
+			filePath: ".github/../../../etc/passwd",
+			baseDir:  workflowsDir,
+			wantErr:  true,
 		},
 		{
-			name:     "OSC sequence with BEL terminator",
-			input:    "\x1b]0;Window Title\x07Content",
-			expected: "Content",
-		},
-		{
-			name:     "OSC sequence with ST terminator",
-			input:    "\x1b]2;Terminal Title\x1b\\More content",
-			expected: "More content",
-		},
-		{
-			name:     "character set selection G0",
-			input:    "\x1b(0Hello\x1b(B",
-			expected: "Hello",
-		},
-		{
-			name:     "character set selection G1",
-			input:    "\x1b)0World\x1b)B",
-			expected: "World",
-		},
-		{
-			name:     "keypad mode sequences",
-			input:    "\x1b=Keypad\x1b>Normal",
-			expected: "KeypadNormal",
-		},
-		{
-			name:     "reset sequence",
-			input:    "Before\x1bcAfter",
-			expected: "BeforeAfter",
-		},
-		{
-			name:     "save and restore cursor",
-			input:    "Start\x1b7Middle\x1b8End",
-			expected: "StartMiddleEnd",
-		},
-		{
-			name:     "index and reverse index",
-			input:    "Text\x1bDDown\x1bMUp",
-			expected: "TextDownUp",
-		},
-		{
-			name:     "next line and horizontal tab set",
-			input:    "Line\x1bENext\x1bHTab",
-			expected: "LineNextTab",
-		},
-		{
-			name:     "complex CSI with parameters",
-			input:    "\x1b[38;5;196mBright Red\x1b[48;5;21mBlue BG\x1b[0m",
-			expected: "Bright RedBlue BG",
-		},
-		{
-			name:     "CSI with semicolon parameters",
-			input:    "\x1b[1;31;42mBold red on green\x1b[0m",
-			expected: "Bold red on green",
-		},
-		{
-			name:     "malformed escape at end",
-			input:    "Text\x1b",
-			expected: "Text",
-		},
-		{
-			name:     "malformed CSI at end",
-			input:    "Text\x1b[31",
-			expected: "Text",
-		},
-		{
-			name:     "malformed OSC at end",
-			input:    "Text\x1b]0;Title",
-			expected: "Text",
-		},
-		{
-			name:     "escape followed by invalid character",
-			input:    "Text\x1bXInvalid",
-			expected: "TextInvalid",
-		},
-		{
-			name:     "consecutive escapes",
-			input:    "\x1b[31m\x1b[1m\x1b[4mText\x1b[0m",
-			expected: "Text",
-		},
-		{
-			name:     "mixed content with newlines",
-			input:    "Line 1\n\x1b[31mRed Line 2\x1b[0m\nLine 3",
-			expected: "Line 1\nRed Line 2\nLine 3",
-		},
-		{
-			name:     "common terminal output",
-			input:    "\x1b[?25l\x1b[2J\x1b[H\x1b[32m✓\x1b[0m Success",
-			expected: "✓ Success",
-		},
-		{
-			name:     "git diff style colors",
-			input:    "\x1b[32m+Added line\x1b[0m\n\x1b[31m-Removed line\x1b[0m",
-			expected: "+Added line\n-Removed line",
-		},
-		{
-			name:     "unicode content with ANSI",
-			input:    "\x1b[33m🎉 Success! 测试\x1b[0m",
-			expected: "🎉 Success! 测试",
-		},
-		{
-			name:     "very long CSI sequence",
-			input:    "\x1b[1;2;3;4;5;6;7;8;9;10;11;12;13;14;15mLong params\x1b[0m",
-			expected: "Long params",
-		},
-		{
-			name:     "CSI with question mark private parameter",
-			input:    "\x1b[?25hCursor visible\x1b[?25l",
-			expected: "Cursor visible",
-		},
-		{
-			name:     "CSI with greater than private parameter",
-			input:    "\x1b[>0cDevice attributes\x1b[>1c",
-			expected: "Device attributes",
-		},
-		{
-			name:     "all final CSI characters test",
-			input:    "\x1b[@\x1b[A\x1b[B\x1b[C\x1b[D\x1b[E\x1b[F\x1b[G\x1b[H\x1b[I\x1b[J\x1b[K\x1b[L\x1b[M\x1b[N\x1b[O\x1b[P\x1b[Q\x1b[R\x1b[S\x1b[T\x1b[U\x1b[V\x1b[W\x1b[X\x1b[Y\x1b[Z\x1b[[\x1b[\\\x1b[]\x1b[^\x1b[_\x1b[`\x1b[a\x1b[b\x1b[c\x1b[d\x1b[e\x1b[f\x1b[g\x1b[h\x1b[i\x1b[j\x1b[k\x1b[l\x1b[m\x1b[n\x1b[o\x1b[p\x1b[q\x1b[r\x1b[s\x1b[t\x1b[u\x1b[v\x1b[w\x1b[x\x1b[y\x1b[z\x1b[{\x1b[|\x1b[}\x1b[~Text",
-			expected: "Text",
-		},
-		{
-			name:     "CSI with invalid final character",
-			input:    "Before\x1b[31Text after",
-			expected: "Beforeext after",
-		},
-		{
-			name:     "real world lipgloss output",
-			input:    "\x1b[1;38;2;80;250;123m✓\x1b[0;38;2;248;248;242m Success message\x1b[0m",
-			expected: "✓ Success message",
+			name:     "slash-prefixed traversal is rejected inside .github repo",
+			filePath: "/../../../etc/passwd",
+			baseDir:  workflowsDir,
+			wantErr:  true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := StripANSI(tt.input)
-			if result != tt.expected {
-				t.Errorf("StripANSI(%q) = %q, want %q", tt.input, result, tt.expected)
+			result, err := ResolveIncludePath(tt.filePath, tt.baseDir, nil)
+
+			if tt.wantErr {
+				assert.Error(t, err, "ResolveIncludePath(%q, %q) should return error", tt.filePath, tt.baseDir)
+				return
 			}
+
+			require.NoError(t, err, "ResolveIncludePath(%q, %q) should not error", tt.filePath, tt.baseDir)
+			assert.Equal(t, tt.expected, result, "ResolveIncludePath(%q, %q) result", tt.filePath, tt.baseDir)
 		})
 	}
 }
 
-// Test isCSIParameterChar function
-func TestIsCSIParameterChar(t *testing.T) {
+// TestResolveIncludePath_AllPathStyles exercises every path style that
+// ResolveIncludePath must handle:
+//
+//   - Explicit current-dir-relative  ("./file.md")
+//   - Standard relative              ("file.md", "subdir/file.md")
+//   - .github/-prefixed repo-root    (".github/agents/planner.md")
+//   - /.github/-prefixed repo-root   ("/.github/agents/planner.md")
+//   - /.agents/-prefixed repo-root   ("/.agents/agent.md")
+//   - Multi-level nested paths       (".github/agents/sub/nested.md", "/.agents/sub/nested.md")
+//   - Intra-.github traversal        (".github/agents/../workflows/workflow.md")
+//   - Traversal that escapes scope   (".github/../../../etc/passwd")
+//   - / prefix outside .github/.agents (rejected)
+//   - baseDir without .github parent (plain relative fallback)
+//   - Windows-style backslash paths  (normalized via filepath.ToSlash on Windows)
+func TestResolveIncludePath_AllPathStyles(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "test_all_path_styles")
+	require.NoError(t, err, "should create temp dir")
+	defer os.RemoveAll(tempDir)
+
+	// Build a full repo layout:
+	//   <tempDir>/repo/
+	//     .github/
+	//       workflows/
+	//         workflow.md
+	//         sub/
+	//           nested.md
+	//       agents/
+	//         planner.md
+	//         sub/
+	//           nested.md
+	//     .agents/
+	//       agent.md
+	//       sub/
+	//         nested.md
+	repoRoot := filepath.Join(tempDir, "repo")
+	workflowsDir := filepath.Join(repoRoot, ".github", "workflows")
+	workflowsSubDir := filepath.Join(workflowsDir, "sub")
+	agentsDir := filepath.Join(repoRoot, ".github", "agents")
+	agentsSubDir := filepath.Join(agentsDir, "sub")
+	dotAgentsDir := filepath.Join(repoRoot, ".agents")
+	dotAgentsSubDir := filepath.Join(dotAgentsDir, "sub")
+
+	for _, dir := range []string{workflowsSubDir, agentsSubDir, dotAgentsSubDir} {
+		require.NoError(t, os.MkdirAll(dir, 0755), "should create dir %s", dir)
+	}
+
+	workflowFile := filepath.Join(workflowsDir, "workflow.md")
+	workflowNestedFile := filepath.Join(workflowsSubDir, "nested.md")
+	agentFile := filepath.Join(agentsDir, "planner.md")
+	agentNestedFile := filepath.Join(agentsSubDir, "nested.md")
+	dotAgentFile := filepath.Join(dotAgentsDir, "agent.md")
+	dotAgentNestedFile := filepath.Join(dotAgentsSubDir, "nested.md")
+
+	for _, f := range []string{workflowFile, workflowNestedFile, agentFile, agentNestedFile, dotAgentFile, dotAgentNestedFile} {
+		require.NoError(t, os.WriteFile(f, []byte("test"), 0644), "should write %s", f)
+	}
+
+	// A directory outside any .github tree for the "no ancestor" tests.
+	noGithubDir := filepath.Join(tempDir, "standalone")
+	require.NoError(t, os.MkdirAll(noGithubDir, 0755), "should create standalone dir")
+	standaloneFile := filepath.Join(noGithubDir, "helper.md")
+	require.NoError(t, os.WriteFile(standaloneFile, []byte("test"), 0644), "should write standalone file")
+
 	tests := []struct {
 		name     string
-		char     byte
-		expected bool
+		filePath string
+		baseDir  string
+		expected string
+		wantErr  bool
 	}{
-		// Valid parameter characters (0x30-0x3F, 0-?)
-		{name: "0 (0x30)", char: '0', expected: true},
-		{name: "9 (0x39)", char: '9', expected: true},
-		{name: "; (0x3B)", char: ';', expected: true},
-		{name: "? (0x3F)", char: '?', expected: true},
+		// ── Standard relative paths ─────────────────────────────────────────────
+		{
+			name:     "bare filename relative to baseDir",
+			filePath: "workflow.md",
+			baseDir:  workflowsDir,
+			expected: workflowFile,
+		},
+		{
+			name:     "explicit dot-slash prefix",
+			filePath: "./workflow.md",
+			baseDir:  workflowsDir,
+			expected: workflowFile,
+		},
+		{
+			name:     "relative subdir path",
+			filePath: "sub/nested.md",
+			baseDir:  workflowsDir,
+			expected: workflowNestedFile,
+		},
 
-		// Valid intermediate characters (0x20-0x2F, space-/)
-		{name: "space (0x20)", char: ' ', expected: true},
-		{name: "! (0x21)", char: '!', expected: true},
-		{name: "/ (0x2F)", char: '/', expected: true},
+		// ── .github/-prefixed repo-root paths ───────────────────────────────────
+		{
+			name:     ".github/agents/planner.md resolves from repo root",
+			filePath: ".github/agents/planner.md",
+			baseDir:  workflowsDir,
+			expected: agentFile,
+		},
+		{
+			name:     ".github/agents/sub/nested.md resolves from repo root",
+			filePath: ".github/agents/sub/nested.md",
+			baseDir:  workflowsDir,
+			expected: agentNestedFile,
+		},
+		{
+			name:     ".github/workflows/workflow.md accessible via .github prefix",
+			filePath: ".github/workflows/workflow.md",
+			baseDir:  workflowsDir,
+			expected: workflowFile,
+		},
+		{
+			name:     "intra-.github traversal stays within scope",
+			filePath: ".github/agents/../workflows/workflow.md",
+			baseDir:  workflowsDir,
+			expected: workflowFile,
+		},
 
-		// Invalid characters (below 0x20)
-		{name: "tab (0x09)", char: '\t', expected: false},
-		{name: "newline (0x0A)", char: '\n', expected: false},
-		{name: "null (0x00)", char: 0x00, expected: false},
+		// ── /.github/-prefixed repo-root paths ──────────────────────────────────
+		{
+			name:     "/.github/agents/planner.md resolves from repo root",
+			filePath: "/.github/agents/planner.md",
+			baseDir:  workflowsDir,
+			expected: agentFile,
+		},
+		{
+			name:     "/.github/agents/sub/nested.md resolves from repo root",
+			filePath: "/.github/agents/sub/nested.md",
+			baseDir:  workflowsDir,
+			expected: agentNestedFile,
+		},
+		{
+			name:     "/.github/workflows/workflow.md accessible via slash prefix",
+			filePath: "/.github/workflows/workflow.md",
+			baseDir:  workflowsDir,
+			expected: workflowFile,
+		},
 
-		// Invalid characters (above 0x3F)
-		{name: "@ (0x40)", char: '@', expected: false},
-		{name: "A (0x41)", char: 'A', expected: false},
-		{name: "m (0x6D)", char: 'm', expected: false},
-		{name: "~ (0x7E)", char: '~', expected: false},
-		{name: "DEL (0x7F)", char: 0x7F, expected: false},
+		// ── /.agents/-prefixed repo-root paths ──────────────────────────────────
+		{
+			name:     "/.agents/agent.md resolves from repo root",
+			filePath: "/.agents/agent.md",
+			baseDir:  workflowsDir,
+			expected: dotAgentFile,
+		},
+		{
+			name:     "/.agents/sub/nested.md resolves from repo root",
+			filePath: "/.agents/sub/nested.md",
+			baseDir:  workflowsDir,
+			expected: dotAgentNestedFile,
+		},
+
+		// ── Security: traversal attempts ────────────────────────────────────────
+		{
+			name:     ".github prefix that escapes repo root is rejected",
+			filePath: ".github/../../../etc/passwd",
+			baseDir:  workflowsDir,
+			wantErr:  true,
+		},
+		{
+			name:     "/.github prefix that escapes repo root is rejected",
+			filePath: "/.github/../../../etc/passwd",
+			baseDir:  workflowsDir,
+			wantErr:  true,
+		},
+		{
+			name:     "/.agents prefix that escapes scope is rejected",
+			filePath: "/.agents/../../../etc/passwd",
+			baseDir:  workflowsDir,
+			wantErr:  true,
+		},
+		{
+			name:     "slash prefix to disallowed top-level directory is rejected",
+			filePath: "/src/main.go",
+			baseDir:  workflowsDir,
+			wantErr:  true,
+		},
+		{
+			name:     "slash prefix to /etc/passwd is rejected",
+			filePath: "/etc/passwd",
+			baseDir:  workflowsDir,
+			wantErr:  true,
+		},
+
+		// ── baseDir without a .github ancestor (plain relative fallback) ─────────
+		{
+			name:     "relative path from non-.github baseDir resolves locally",
+			filePath: "helper.md",
+			baseDir:  noGithubDir,
+			expected: standaloneFile,
+		},
+		{
+			name:     "missing file from non-.github baseDir returns error",
+			filePath: "missing.md",
+			baseDir:  noGithubDir,
+			wantErr:  true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := isCSIParameterChar(tt.char)
-			if result != tt.expected {
-				t.Errorf("isCSIParameterChar(%q/0x%02X) = %v, want %v", tt.char, tt.char, result, tt.expected)
+			result, err := ResolveIncludePath(tt.filePath, tt.baseDir, nil)
+
+			if tt.wantErr {
+				assert.Error(t, err, "ResolveIncludePath(%q, %q) should return error", tt.filePath, tt.baseDir)
+				return
 			}
-		})
-	}
-}
 
-// Test isFinalCSIChar function
-func TestIsFinalCSIChar(t *testing.T) {
-	tests := []struct {
-		name     string
-		char     byte
-		expected bool
-	}{
-		// Valid final characters (0x40-0x7E, @-~)
-		{name: "@ (0x40)", char: '@', expected: true},
-		{name: "A (0x41)", char: 'A', expected: true},
-		{name: "Z (0x5A)", char: 'Z', expected: true},
-		{name: "a (0x61)", char: 'a', expected: true},
-		{name: "m (0x6D)", char: 'm', expected: true}, // Common color final char
-		{name: "~ (0x7E)", char: '~', expected: true},
-
-		// Invalid characters (below 0x40)
-		{name: "space (0x20)", char: ' ', expected: false},
-		{name: "0 (0x30)", char: '0', expected: false},
-		{name: "9 (0x39)", char: '9', expected: false},
-		{name: "; (0x3B)", char: ';', expected: false},
-		{name: "? (0x3F)", char: '?', expected: false},
-
-		// Invalid characters (above 0x7E)
-		{name: "DEL (0x7F)", char: 0x7F, expected: false},
-		{name: "high byte (0x80)", char: 0x80, expected: false},
-		{name: "high byte (0xFF)", char: 0xFF, expected: false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := isFinalCSIChar(tt.char)
-			if result != tt.expected {
-				t.Errorf("isFinalCSIChar(%q/0x%02X) = %v, want %v", tt.char, tt.char, result, tt.expected)
-			}
-		})
-	}
-}
-
-// Benchmark StripANSI function for performance
-func BenchmarkStripANSI(b *testing.B) {
-	testCases := []struct {
-		name  string
-		input string
-	}{
-		{
-			name:  "plain text",
-			input: "This is plain text without any ANSI codes",
-		},
-		{
-			name:  "simple color",
-			input: "\x1b[31mRed text\x1b[0m",
-		},
-		{
-			name:  "complex formatting",
-			input: "\x1b[1;38;2;255;0;0m\x1b[48;2;0;255;0mComplex formatting\x1b[0m",
-		},
-		{
-			name:  "mixed content",
-			input: "Normal \x1b[31mred\x1b[0m normal \x1b[32mgreen\x1b[0m normal \x1b[34mblue\x1b[0m text",
-		},
-		{
-			name:  "long text with ANSI",
-			input: strings.Repeat("\x1b[31mRed \x1b[32mGreen \x1b[34mBlue\x1b[0m ", 100),
-		},
-	}
-
-	for _, tc := range testCases {
-		b.Run(tc.name, func(b *testing.B) {
-			for i := 0; i < b.N; i++ {
-				StripANSI(tc.input)
-			}
+			require.NoError(t, err, "ResolveIncludePath(%q, %q) should not error", tt.filePath, tt.baseDir)
+			assert.Equal(t, tt.expected, result, "ResolveIncludePath(%q, %q) result", tt.filePath, tt.baseDir)
 		})
 	}
 }
@@ -737,7 +601,7 @@ func TestIsWorkflowSpec(t *testing.T) {
 		},
 		{
 			name: "shared path with 3 parts (mcp subdirectory)",
-			path: "shared/mcp/gh-aw.md",
+			path: "shared/mcp/tavily.md",
 			want: false,
 		},
 		{
@@ -745,16 +609,120 @@ func TestIsWorkflowSpec(t *testing.T) {
 			path: "shared/mcp/tavily.md@main",
 			want: false,
 		},
+		{
+			name: "malformed workflowspec with empty repo segment",
+			path: "owner//path/file.md",
+			want: false,
+		},
+		{
+			name: "URL-like path with scheme",
+			path: "https://github.com/owner/repo/path/to/file.md",
+			want: true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := isWorkflowSpec(tt.path)
-			if got != tt.want {
-				t.Errorf("isWorkflowSpec(%q) = %v, want %v", tt.path, got, tt.want)
-			}
+			got := IsWorkflowSpec(tt.path)
+			assert.Equal(t, tt.want, got, "IsWorkflowSpec(%q)", tt.path)
 		})
 	}
+}
+
+func TestIsRepositoryImport(t *testing.T) {
+	tests := []struct {
+		name       string
+		importPath string
+		want       bool
+	}{
+		{
+			name:       "simple owner/repo",
+			importPath: "owner/repo",
+			want:       true,
+		},
+		{
+			name:       "owner/repo with ref",
+			importPath: "owner/repo@main",
+			want:       true,
+		},
+		{
+			name:       "owner/repo with SHA ref",
+			importPath: "owner/repo@abc123def456",
+			want:       true,
+		},
+		{
+			name:       "owner/repo with section",
+			importPath: "owner/repo#section",
+			want:       true,
+		},
+		{
+			name:       "owner/repo with ref and section",
+			importPath: "owner/repo@main#section",
+			want:       true,
+		},
+		{
+			name:       "owner/repo with hyphen",
+			importPath: "my-org/my-repo",
+			want:       true,
+		},
+		{
+			name:       "owner/repo with underscore",
+			importPath: "my_org/my_repo",
+			want:       true,
+		},
+		{
+			name:       "workflowspec with three parts is not repository import",
+			importPath: "owner/repo/path/to/file.md",
+			want:       false,
+		},
+		{
+			name:       "local relative path is not repository import",
+			importPath: "relative/path.md",
+			want:       false, // repo part contains a file extension
+		},
+		{
+			name:       "local dotfile path is not repository import",
+			importPath: ".github/workflows/file.md",
+			want:       false,
+		},
+		{
+			name:       "absolute path is not repository import",
+			importPath: "/owner/repo",
+			want:       false,
+		},
+		{
+			name:       "shared path is not repository import",
+			importPath: "shared/mcp",
+			want:       false, // reserved path prefix: "shared/" is treated as a local shared directory
+		},
+		{
+			name:       "repo with file extension is not repository import",
+			importPath: "owner/repo.md",
+			want:       false,
+		},
+		{
+			name:       "single part path is not repository import",
+			importPath: "just-a-name",
+			want:       false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := isRepositoryImport(tt.importPath)
+			assert.Equal(t, tt.want, got, "isRepositoryImport(%q)", tt.importPath)
+		})
+	}
+}
+
+// processImportsFromFrontmatter is a test helper that wraps ProcessImportsFromFrontmatterWithSource
+// returning only the merged tools and engines (mirrors the removed production helper).
+func processImportsFromFrontmatter(frontmatter map[string]any, baseDir string) (string, []string, error) {
+	result, err := ProcessImportsFromFrontmatterWithSource(frontmatter, baseDir, nil, "", "")
+	if err != nil {
+		return "", nil, err
+	}
+	return result.MergedTools, result.MergedEngines, nil
 }
 
 func TestProcessImportsFromFrontmatter(t *testing.T) {
@@ -772,16 +740,27 @@ tools:
 ---
 # Include Content
 This is an included file.`
-	if err := os.WriteFile(includeFile, []byte(includeContent), 0644); err != nil {
-		t.Fatalf("Failed to write include file: %v", err)
-	}
+	err := os.WriteFile(includeFile, []byte(includeContent), 0644)
+	require.NoError(t, err, "should write include file")
+
+	// Create a test include file with an engine definition
+	engineFile := filepath.Join(tempDir, "engine.md")
+	engineContent := `---
+engine: copilot
+---
+# Engine Include
+This include defines an engine.`
+	err = os.WriteFile(engineFile, []byte(engineContent), 0644)
+	require.NoError(t, err, "should write engine file")
 
 	tests := []struct {
 		name          string
 		frontmatter   map[string]any
 		wantToolsJSON bool
 		wantEngines   bool
+		wantEngineHas string
 		wantErr       bool
+		wantErrHas    string
 	}{
 		{
 			name: "no imports field",
@@ -822,51 +801,171 @@ This is an included file.`
 			wantEngines:   false,
 			wantErr:       true,
 		},
+		{
+			name: "valid imports with engine",
+			frontmatter: map[string]any{
+				"on":      "push",
+				"imports": []string{"engine.md"},
+			},
+			wantToolsJSON: true,
+			wantEngines:   true,
+			wantEngineHas: "copilot",
+			wantErr:       false,
+		},
+		{
+			name: "missing import file",
+			frontmatter: map[string]any{
+				"on":      "push",
+				"imports": []string{"missing.md"},
+			},
+			wantToolsJSON: false,
+			wantEngines:   false,
+			wantErr:       true,
+			wantErrHas:    "file not found",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tools, engines, err := ProcessImportsFromFrontmatter(tt.frontmatter, tempDir)
+			tools, engines, err := processImportsFromFrontmatter(tt.frontmatter, tempDir)
 
 			if tt.wantErr {
-				if err == nil {
-					t.Errorf("ProcessImportsFromFrontmatter() expected error but got none")
+				require.Error(t, err, "ProcessImportsFromFrontmatter() should return error")
+				if tt.wantErrHas != "" {
+					require.ErrorContains(t, err, tt.wantErrHas, "ProcessImportsFromFrontmatter() error should contain %q", tt.wantErrHas)
 				}
 				return
 			}
 
-			if err != nil {
-				t.Errorf("ProcessImportsFromFrontmatter() unexpected error: %v", err)
-				return
-			}
+			require.NoError(t, err, "ProcessImportsFromFrontmatter() should not error")
 
 			if tt.wantToolsJSON {
-				if tools == "" {
-					t.Errorf("ProcessImportsFromFrontmatter() expected tools JSON but got empty string")
-				}
+				assert.NotEmpty(t, tools, "ProcessImportsFromFrontmatter() should return tools JSON")
 				// Verify it's valid JSON
 				var toolsMap map[string]any
-				if err := json.Unmarshal([]byte(tools), &toolsMap); err != nil {
-					t.Errorf("ProcessImportsFromFrontmatter() tools not valid JSON: %v", err)
-				}
+				err := json.Unmarshal([]byte(tools), &toolsMap)
+				require.NoError(t, err, "ProcessImportsFromFrontmatter() tools should be valid JSON")
 			} else {
-				if tools != "" {
-					t.Errorf("ProcessImportsFromFrontmatter() expected no tools but got: %s", tools)
-				}
+				assert.Empty(t, tools, "ProcessImportsFromFrontmatter() should return no tools")
 			}
 
 			if tt.wantEngines {
-				if len(engines) == 0 {
-					t.Errorf("ProcessImportsFromFrontmatter() expected engines but got none")
+				assert.NotEmpty(t, engines, "ProcessImportsFromFrontmatter() should return engines")
+				if tt.wantEngineHas != "" {
+					assert.Contains(t, engines[0], tt.wantEngineHas, "ProcessImportsFromFrontmatter() engine should contain expected value")
 				}
 			} else {
-				if len(engines) != 0 {
-					t.Errorf("ProcessImportsFromFrontmatter() expected no engines but got: %v", engines)
-				}
+				assert.Empty(t, engines, "ProcessImportsFromFrontmatter() should return no engines")
 			}
 		})
 	}
 }
 
-// TestProcessIncludedFileWithNameAndDescription verifies that name and description fields
-// do not generate warnings when processing included files outside .github/workflows/
+// TestIsNotFoundError verifies the shared errorutil.IsNotFoundError helper covers
+// all known forms of 404/not-found errors returned by the GitHub API and gh CLI.
+func TestIsNotFoundError(t *testing.T) {
+	tests := []struct {
+		name     string
+		err      error
+		expected bool
+	}{
+		{
+			name:     "HTTP 404 text",
+			err:      errors.New("HTTP 404: Not Found"),
+			expected: true,
+		},
+		{
+			name:     "not found phrase",
+			err:      errors.New("failed to fetch file: not found"),
+			expected: true,
+		},
+		{
+			name:     "uppercase not found phrase",
+			err:      errors.New("RESOURCE NOT FOUND"),
+			expected: true,
+		},
+		{
+			name:     "non-404 status",
+			err:      errors.New("HTTP 401: Unauthorized"),
+			expected: false,
+		},
+		{
+			name:     "word without space",
+			err:      errors.New("remote returned notfound response"),
+			expected: false,
+		},
+		{
+			name:     "nil error",
+			err:      nil,
+			expected: false,
+		},
+		{
+			name:     "whitespace-only message",
+			err:      errors.New("   "),
+			expected: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := errorutil.IsNotFoundError(tt.err)
+			assert.Equal(t, tt.expected, result, "errorutil.IsNotFoundError(%v)", tt.err)
+		})
+	}
+}
+
+func TestFrontmatterContainsExpressions(t *testing.T) {
+	tests := []struct {
+		name        string
+		frontmatter map[string]any
+		expected    bool
+	}{
+		{
+			name:        "empty map",
+			frontmatter: map[string]any{},
+			expected:    false,
+		},
+		{
+			name: "flat expression",
+			frontmatter: map[string]any{
+				"name": "${{ github.actor }}",
+			},
+			expected: true,
+		},
+		{
+			name: "nested map expression",
+			frontmatter: map[string]any{
+				"tools": map[string]any{
+					"server": "${{ github.aw.import-inputs.server }}",
+				},
+			},
+			expected: true,
+		},
+		{
+			name: "slice expression",
+			frontmatter: map[string]any{
+				"labels": []any{"triage", "${{ github.ref_name }}"},
+			},
+			expected: true,
+		},
+		{
+			name: "no expressions",
+			frontmatter: map[string]any{
+				"name": "workflow",
+				"tools": map[string]any{
+					"bash": map[string]any{
+						"allowed": []any{"ls", "cat"},
+					},
+				},
+			},
+			expected: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := frontmatterContainsExpressions(tt.frontmatter)
+			assert.Equal(t, tt.expected, result, "frontmatterContainsExpressions(%v)", tt.frontmatter)
+		})
+	}
+}

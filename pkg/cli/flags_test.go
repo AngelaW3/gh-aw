@@ -157,14 +157,6 @@ func TestShortFlagConsistency(t *testing.T) {
 			shouldExist:  true,
 			description:  "logs should have count short flag",
 		},
-		{
-			name:         "add command does NOT have -c for --number",
-			shortFlag:    "c",
-			longFlag:     "number",
-			commandSetup: func() *cobra.Command { return NewAddCommand(validateEngineStub) },
-			shouldExist:  false,
-			description:  "add should NOT have -c short flag for --number (conflict resolved)",
-		},
 
 		// -r flag (repo)
 		{
@@ -272,4 +264,31 @@ func createDisableCommandStub() *cobra.Command {
 	cmd := &cobra.Command{Use: "disable"}
 	cmd.Flags().StringP("repo", "r", "", "Target repository")
 	return cmd
+}
+
+func TestEngineFlagUsageText(t *testing.T) {
+	t.Parallel()
+
+	overrideCmd := &cobra.Command{Use: "override-test"}
+	addEngineFlag(overrideCmd)
+
+	engineFlag := overrideCmd.Flags().Lookup("engine")
+	if engineFlag == nil {
+		t.Fatal("Expected --engine override flag to exist")
+	}
+
+	if engineFlag.Usage != "Override AI engine (copilot, claude, codex, gemini, crush)" {
+		t.Errorf("Unexpected --engine override usage text: %s", engineFlag.Usage)
+	}
+
+	filterCmd := &cobra.Command{Use: "filter-test"}
+	addEngineFilterFlag(filterCmd)
+	filterFlag := filterCmd.Flags().Lookup("engine")
+	if filterFlag == nil {
+		t.Fatal("Expected --engine filter flag to exist")
+	}
+
+	if filterFlag.Usage != "Filter logs by AI engine (copilot, claude, codex, gemini, crush)" {
+		t.Errorf("Unexpected --engine filter usage text: %s", filterFlag.Usage)
+	}
 }

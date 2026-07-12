@@ -198,7 +198,10 @@ func TestSafeOutputsConfigGeneration(t *testing.T) {
 
 			// Use the compiler's generateOutputCollectionStep to verify config is not in env vars
 			var yamlBuilder strings.Builder
-			compiler.generateOutputCollectionStep(&yamlBuilder, workflowData)
+			err := compiler.generateOutputCollectionStep(&yamlBuilder, workflowData)
+			if err != nil {
+				t.Fatalf("generateOutputCollectionStep returned unexpected error: %v", err)
+			}
 			generatedYAML := yamlBuilder.String()
 
 			// Config should NOT be in environment variables anymore - it's in a file
@@ -344,8 +347,8 @@ func TestCreateDiscussionConfigParsing(t *testing.T) {
 				t.Errorf("Expected category %q, but got %q", tt.expectedCategory, discussionConfig.Category)
 			}
 
-			if discussionConfig.Max != tt.expectedMax {
-				t.Errorf("Expected max %d, but got %d", tt.expectedMax, discussionConfig.Max)
+			if templatableIntValue(discussionConfig.Max) != tt.expectedMax {
+				t.Errorf("Expected max %d, but got %v", tt.expectedMax, discussionConfig.Max)
 			}
 		})
 	}

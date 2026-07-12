@@ -8,17 +8,140 @@
  * for safe-output workflows.
  */
 
-const { getMessages, renderTemplate, toSnakeCase } = require("./messages_core.cjs");
+const { getMessages, renderTemplate, renderTemplateFromFile, toSnakeCase, getPromptPath } = require("./messages_core.cjs");
 const { getMissingInfoSections } = require("./missing_messages_helper.cjs");
 const { getBlockedDomains, generateBlockedDomainsSection } = require("./firewall_blocked_domains.cjs");
+const { getDifcFilteredEvents, generateDifcFilteredSection } = require("./gateway_difc_filtered.cjs");
+const { formatCompactInteger } = require("./compact_numbers.cjs");
+const { formatAIC } = require("./model_costs.cjs");
+const { getDetectionWarningMessage } = require("./messages_run_status.cjs");
+
+/**
+ * Get the detection caution alert if the detection job found a potential issue.
+ * Reads GH_AW_DETECTION_CONCLUSION and GH_AW_DETECTION_REASON from environment variables.
+ * Returns the caution alert markdown when conclusion is "warning", or empty string otherwise.
+ * @param {string} workflowName - Name of the workflow
+ * @param {string} runUrl - URL of the workflow run
+ * @returns {string} Caution alert markdown or empty string
+ */
+function getDetectionCautionAlert(workflowName, runUrl) {
+  const detectionConclusion = process.env.GH_AW_DETECTION_CONCLUSION;
+  if (detectionConclusion !== "warning") {
+    return "";
+  }
+  const detectionReason = process.env.GH_AW_DETECTION_REASON || "";
+  return getDetectionWarningMessage({ workflowName, runUrl, reason: detectionReason });
+}
+
+/**
+ * @param {string|undefined} raw
+ * @returns {number|undefined}
+ */
+function parsePositiveAIC(raw) {
+  const parsed = raw ? Number.parseFloat(raw) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/**
+ * @param {number|string|undefined} raw
+ * @returns {number|undefined}
+ */
+function parseExplicitContextAIC(raw) {
+  const parsed = raw !== undefined && raw !== null && raw !== "" ? Number.parseFloat(String(raw)) : NaN;
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+/**
+ * @param {string|undefined} raw
+ * @returns {number|undefined}
+ */
+function parsePositiveAmbientContext(raw) {
+  const parsed = raw ? Number.parseInt(raw, 10) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/**
+ * @returns {{ ambientContext: number|undefined, ambientContextFormatted: string|undefined, ambientContextSuffix: string }}
+ */
+function getAmbientContextFromEnv() {
+  const ambientContext = parsePositiveAmbientContext(process.env.GH_AW_AMBIENT_CONTEXT);
+  const ambientContextFormatted = typeof ambientContext === "number" ? formatCompactInteger(ambientContext) : undefined;
+  return {
+    ambientContext,
+    ambientContextFormatted,
+    ambientContextSuffix: ambientContextFormatted ? ` · ⊞ ${ambientContextFormatted}` : "",
+  };
+}
+
+/**
+ * @param {string} label
+ * @param {number|undefined} value
+ * @returns {{ value: number|undefined, formatted: string|undefined, suffix: string }}
+ */
+function buildAICEntry(label, value) {
+  const formatted = typeof value === "number" ? formatAIC(value) : undefined;
+  const labelPrefix = label ? `${label} ` : "";
+  return {
+    value,
+    formatted,
+    suffix: formatted ? ` · ${labelPrefix}${formatted} AIC` : "",
+  };
+}
+
+/**
+ * Read AI Credits from the environment and return the total, separate entries when
+ * threat detection consumed credits, and the pre-formatted footer suffix.
+ * @returns {{
+ *   aiCredits: number|undefined,
+ *   aiCreditsFormatted: string|undefined,
+ *   aiCreditsSuffix: string,
+ *   agentAiCredits: number|undefined,
+ *   agentAiCreditsFormatted: string|undefined,
+ *   agentAiCreditsSuffix: string,
+ *   threatDetectionAiCredits: number|undefined,
+ *   threatDetectionAiCreditsFormatted: string|undefined,
+ *   threatDetectionAiCreditsSuffix: string
+ * }}
+ */
+function getAICFromEnv() {
+  const totalAIC = parsePositiveAIC(process.env.GH_AW_AIC);
+  const explicitAgentAIC = parsePositiveAIC(process.env.GH_AW_AGENT_AIC);
+  const threatDetectionAIC = parsePositiveAIC(process.env.GH_AW_THREAT_DETECTION_AIC);
+  const agentAIC = typeof explicitAgentAIC === "number" ? explicitAgentAIC : totalAIC;
+  const agentEntry = buildAICEntry("", agentAIC);
+  const threatDetectionEntry = buildAICEntry("⌖", threatDetectionAIC);
+  const useBreakdown = threatDetectionEntry.suffix.length > 0;
+  const aiCredits = useBreakdown ? (agentAIC || 0) + (threatDetectionAIC || 0) : typeof totalAIC === "number" ? totalAIC : agentAIC;
+  const aiCreditsFormatted = typeof aiCredits === "number" ? formatAIC(aiCredits) : undefined;
+  const aiCreditsSuffix = useBreakdown ? `${agentEntry.suffix}${threatDetectionEntry.suffix}` : aiCreditsFormatted ? ` · ${aiCreditsFormatted} AIC` : "";
+
+  return {
+    aiCredits,
+    aiCreditsFormatted,
+    aiCreditsSuffix,
+    agentAiCredits: agentEntry.value,
+    agentAiCreditsFormatted: agentEntry.formatted,
+    agentAiCreditsSuffix: agentEntry.suffix,
+    threatDetectionAiCredits: threatDetectionEntry.value,
+    threatDetectionAiCreditsFormatted: threatDetectionEntry.formatted,
+    threatDetectionAiCreditsSuffix: threatDetectionEntry.suffix,
+  };
+}
 
 /**
  * @typedef {Object} FooterContext
  * @property {string} workflowName - Name of the workflow
  * @property {string} runUrl - URL of the workflow run
+ * @property {string} [agenticWorkflowUrl] - Direct URL to the agentic workflow page ({run_url}/agentic_workflow)
  * @property {string} [workflowSource] - Source of the workflow (owner/repo/path@ref)
  * @property {string} [workflowSourceUrl] - GitHub URL for the workflow source
  * @property {number|string} [triggeringNumber] - Issue, PR, or discussion number that triggered this workflow
+ * @property {string} [historyUrl] - GitHub search URL for items created by this workflow (for the history link)
+ * @property {string} [historyLink] - Pre-formatted markdown history link (e.g. " · [◷](url)"), or "" if unavailable
+ * @property {number|string} [aiCredits] - Total AI Credits cost for the run (1 AIC == 0.01 USD)
+ * @property {string} [emoji] - Optional emoji representing the workflow (from frontmatter)
+ * @property {string} [slashCommand] - Slash command name (without leading slash) for the run-again hint, when applicable
+ * @property {string} [slashCommandPlaceholder] - Custom hint text appended after the command name (replaces default "to run again")
  */
 
 /**
@@ -29,21 +152,87 @@ const { getBlockedDomains, generateBlockedDomainsSection } = require("./firewall
 function getFooterMessage(ctx) {
   const messages = getMessages();
 
-  // Create context with both camelCase and snake_case keys
-  const templateContext = toSnakeCase(ctx);
+  const {
+    aiCredits: envAIC,
+    aiCreditsFormatted: envAICFormatted,
+    aiCreditsSuffix: envAICSuffix,
+    agentAiCredits,
+    agentAiCreditsFormatted,
+    agentAiCreditsSuffix,
+    threatDetectionAiCredits,
+    threatDetectionAiCreditsFormatted,
+    threatDetectionAiCreditsSuffix,
+  } = getAICFromEnv();
+  const { ambientContext: envAmbientContext, ambientContextFormatted: envAmbientContextFormatted, ambientContextSuffix: envAmbientContextSuffix } = getAmbientContextFromEnv();
+  const aiCredits = ctx.aiCredits ?? envAIC;
+  const ambientContext = envAmbientContext;
 
-  // Default footer template
-  const defaultFooter = "> Generated by [{workflow_name}]({run_url})";
+  // Pre-compute history_link as a ready-to-use markdown suffix (empty string when unavailable)
+  const historyLink = ctx.historyUrl ? ` · [◷](${ctx.historyUrl})` : "";
 
-  // Use custom footer if configured
-  let footer = messages?.footer ? renderTemplate(messages.footer, templateContext) : renderTemplate(defaultFooter, templateContext);
+  // Pre-compute agentic_workflow_url as the direct link to the agentic workflow page
+  const agenticWorkflowUrl = ctx.agenticWorkflowUrl || (ctx.runUrl ? `${ctx.runUrl}/agentic_workflow` : "");
 
-  // Add triggering reference if available
-  if (ctx.triggeringNumber) {
-    footer += ` for issue #{triggering_number}`.replace("{triggering_number}", String(ctx.triggeringNumber));
+  const hasExplicitContextAIC = ctx.aiCredits !== undefined && ctx.aiCredits !== null;
+  const explicitContextAIC = parseExplicitContextAIC(ctx.aiCredits);
+  let aiCreditsFormatted = envAICFormatted;
+  let aiCreditsSuffix = envAICSuffix;
+  if (hasExplicitContextAIC) {
+    aiCreditsFormatted = explicitContextAIC ? formatAIC(explicitContextAIC) : undefined;
+    aiCreditsSuffix = aiCreditsFormatted ? ` · ${aiCreditsFormatted} AIC` : "";
+  }
+  const aiCreditsSuffixForTemplate = `${aiCreditsSuffix}${envAmbientContextSuffix}`;
+
+  // Create context with both camelCase and snake_case keys, including computed history_link and agentic_workflow_url
+  const templateContext = toSnakeCase({
+    ...ctx,
+    aiCredits,
+    historyLink,
+    agenticWorkflowUrl,
+    aiCreditsFormatted,
+    aiCreditsSuffix: aiCreditsSuffixForTemplate,
+    ambientContext,
+    ambientContextFormatted: envAmbientContextFormatted,
+    ambientContextSuffix: envAmbientContextSuffix,
+    agentAiCredits,
+    agentAiCreditsFormatted,
+    agentAiCreditsSuffix,
+    threatDetectionAiCredits,
+    threatDetectionAiCreditsFormatted,
+    threatDetectionAiCreditsSuffix,
+  });
+
+  // Use custom footer template if configured (no automatic suffix appended)
+  if (messages?.footer) {
+    return renderTemplate(messages.footer, templateContext);
   }
 
-  return footer;
+  // Default footer template - includes emoji prefix when available
+  const workflowLabel = ctx.emoji ? `${ctx.emoji} {workflow_name}` : "{workflow_name}";
+  let defaultFooter = `> Generated by [${workflowLabel}]({run_url})`;
+  if (ctx.triggeringNumber) {
+    defaultFooter += " for issue #{triggering_number}";
+  }
+  const metricSuffixes = [];
+  if (aiCredits) {
+    metricSuffixes.push(aiCreditsSuffix);
+  }
+  if (ambientContext) {
+    metricSuffixes.push(envAmbientContextSuffix);
+  }
+  if (metricSuffixes.length > 0) {
+    defaultFooter += metricSuffixes.join("");
+  }
+  // Append history link when available
+  if (ctx.historyUrl) {
+    defaultFooter += " · [◷]({history_url})";
+  }
+  // Append slash command hint when applicable (workflow has a slash command trigger)
+  if (ctx.slashCommand) {
+    const hintText = ctx.slashCommandPlaceholder || "to run again";
+    defaultFooter += `\n> <sub>Comment <em>/{slash_command}</em> ${hintText}</sub>`;
+  }
+  return renderTemplate(defaultFooter, templateContext);
 }
 
 /**
@@ -58,20 +247,23 @@ function getFooterInstallMessage(ctx) {
 
   const messages = getMessages();
 
-  // Create context with both camelCase and snake_case keys
-  const templateContext = toSnakeCase(ctx);
+  // Pre-compute agentic_workflow_url as the direct link to the agentic workflow page
+  const agenticWorkflowUrl = ctx.agenticWorkflowUrl || (ctx.runUrl ? `${ctx.runUrl}/agentic_workflow` : "");
 
-  // Default installation template
-  const defaultInstall = "> To install this workflow, run `gh aw add {workflow_source}`. View source at [{workflow_source_url}]({workflow_source_url}).";
+  // Create context with both camelCase and snake_case keys, including computed agentic_workflow_url
+  const templateContext = toSnakeCase({ ...ctx, agenticWorkflowUrl });
+
+  const defaultInstallTemplatePath = getPromptPath("workflow_install_note.md");
 
   // Use custom installation message if configured
-  return messages?.footerInstall ? renderTemplate(messages.footerInstall, templateContext) : renderTemplate(defaultInstall, templateContext);
+  return messages?.footerInstall ? renderTemplate(messages.footerInstall, templateContext) : renderTemplateFromFile(defaultInstallTemplatePath, templateContext);
 }
 
 /**
  * @typedef {Object} WorkflowRecompileContext
  * @property {string} workflowName - Name of the workflow
  * @property {string} runUrl - URL of the workflow run
+ * @property {string} [agenticWorkflowUrl] - Direct URL to the agentic workflow page ({run_url}/agentic_workflow)
  * @property {string} repository - Repository name (owner/repo)
  */
 
@@ -83,14 +275,19 @@ function getFooterInstallMessage(ctx) {
 function getFooterWorkflowRecompileMessage(ctx) {
   const messages = getMessages();
 
+  // Pre-compute agentic_workflow_url as the direct link to the agentic workflow page
+  const agenticWorkflowUrl = ctx.agenticWorkflowUrl || (ctx.runUrl ? `${ctx.runUrl}/agentic_workflow` : "");
+
   // Create context with both camelCase and snake_case keys
-  const templateContext = toSnakeCase(ctx);
+  const templateContext = toSnakeCase({ ...ctx, agenticWorkflowUrl });
 
   // Default footer template
   const defaultFooter = "> Generated by [{workflow_name}]({run_url})";
 
   // Use custom workflow recompile footer if configured, otherwise use default footer
-  return messages?.footerWorkflowRecompile ? renderTemplate(messages.footerWorkflowRecompile, templateContext) : renderTemplate(defaultFooter, templateContext);
+  let footer = messages?.footerWorkflowRecompile ? renderTemplate(messages.footerWorkflowRecompile, templateContext) : renderTemplate(defaultFooter, templateContext);
+
+  return footer;
 }
 
 /**
@@ -101,22 +298,30 @@ function getFooterWorkflowRecompileMessage(ctx) {
 function getFooterWorkflowRecompileCommentMessage(ctx) {
   const messages = getMessages();
 
+  // Pre-compute agentic_workflow_url as the direct link to the agentic workflow page
+  const agenticWorkflowUrl = ctx.agenticWorkflowUrl || (ctx.runUrl ? `${ctx.runUrl}/agentic_workflow` : "");
+
   // Create context with both camelCase and snake_case keys
-  const templateContext = toSnakeCase(ctx);
+  const templateContext = toSnakeCase({ ...ctx, agenticWorkflowUrl });
 
   // Default footer template
   const defaultFooter = "> Updated by [{workflow_name}]({run_url})";
 
   // Use custom workflow recompile comment footer if configured, otherwise use default footer
-  return messages?.footerWorkflowRecompileComment ? renderTemplate(messages.footerWorkflowRecompileComment, templateContext) : renderTemplate(defaultFooter, templateContext);
+  let footer = messages?.footerWorkflowRecompileComment ? renderTemplate(messages.footerWorkflowRecompileComment, templateContext) : renderTemplate(defaultFooter, templateContext);
+
+  return footer;
 }
 
 /**
  * @typedef {Object} AgentFailureContext
  * @property {string} workflowName - Name of the workflow
  * @property {string} runUrl - URL of the workflow run
+ * @property {string} [agenticWorkflowUrl] - Direct URL to the agentic workflow page ({run_url}/agentic_workflow)
  * @property {string} [workflowSource] - Source of the workflow (owner/repo/path@ref)
  * @property {string} [workflowSourceUrl] - GitHub URL for the workflow source
+ * @property {string} [historyUrl] - GitHub search URL for issues created by this workflow (for the history link)
+ * @property {number|string} [aiCredits] - Total AI Credits cost for the run (1 AIC == 0.01 USD)
  */
 
 /**
@@ -127,14 +332,71 @@ function getFooterWorkflowRecompileCommentMessage(ctx) {
 function getFooterAgentFailureIssueMessage(ctx) {
   const messages = getMessages();
 
-  // Create context with both camelCase and snake_case keys
-  const templateContext = toSnakeCase(ctx);
+  // Pre-compute history_link as a ready-to-use markdown suffix (empty string when unavailable)
+  const historyLink = ctx.historyUrl ? ` · [◷](${ctx.historyUrl})` : "";
 
-  // Default footer template with link to workflow run
-  const defaultFooter = "> Generated from [{workflow_name}]({run_url})";
+  // Pre-compute agentic_workflow_url as the direct link to the agentic workflow page
+  const agenticWorkflowUrl = ctx.agenticWorkflowUrl || (ctx.runUrl ? `${ctx.runUrl}/agentic_workflow` : "");
+
+  const {
+    aiCredits: envAIC,
+    aiCreditsFormatted: envAICFormatted,
+    aiCreditsSuffix: envAICSuffix,
+    agentAiCredits,
+    agentAiCreditsFormatted,
+    agentAiCreditsSuffix,
+    threatDetectionAiCredits,
+    threatDetectionAiCreditsFormatted,
+    threatDetectionAiCreditsSuffix,
+  } = getAICFromEnv();
+  const { ambientContext, ambientContextFormatted, ambientContextSuffix } = getAmbientContextFromEnv();
+  const hasExplicitContextAIC = ctx.aiCredits !== undefined && ctx.aiCredits !== null;
+  const explicitContextAIC = parseExplicitContextAIC(ctx.aiCredits);
+  const aiCredits = hasExplicitContextAIC ? explicitContextAIC : envAIC;
+  const aiCreditsFormatted = hasExplicitContextAIC ? (explicitContextAIC ? formatAIC(explicitContextAIC) : undefined) : envAICFormatted;
+  const aiCreditsSuffix = hasExplicitContextAIC ? (aiCreditsFormatted ? ` · ${aiCreditsFormatted} AIC` : "") : envAICSuffix;
+  const aiCreditsSuffixForTemplate = `${aiCreditsSuffix}${ambientContextSuffix}`;
+
+  // Create context with both camelCase and snake_case keys, including computed history_link and agentic_workflow_url
+  const templateContext = toSnakeCase({
+    ...ctx,
+    historyLink,
+    agenticWorkflowUrl,
+    aiCredits,
+    aiCreditsFormatted,
+    aiCreditsSuffix: aiCreditsSuffixForTemplate,
+    agentAiCredits,
+    agentAiCreditsFormatted,
+    agentAiCreditsSuffix,
+    threatDetectionAiCredits,
+    threatDetectionAiCreditsFormatted,
+    threatDetectionAiCreditsSuffix,
+    ambientContext,
+    ambientContextFormatted,
+    ambientContextSuffix,
+  });
 
   // Use custom agent failure issue footer if configured, otherwise use default footer
-  return messages?.agentFailureIssue ? renderTemplate(messages.agentFailureIssue, templateContext) : renderTemplate(defaultFooter, templateContext);
+  let footer;
+  if (messages?.agentFailureIssue) {
+    footer = renderTemplate(messages.agentFailureIssue, templateContext);
+  } else {
+    // Default footer template with link to workflow run
+    let defaultFooter = "> Generated from [{workflow_name}]({run_url})";
+    if (aiCredits) {
+      defaultFooter += aiCreditsSuffix;
+    }
+    if (ambientContext) {
+      defaultFooter += ambientContextSuffix;
+    }
+    // Append history link when available
+    if (ctx.historyUrl) {
+      defaultFooter += " · [◷]({history_url})";
+    }
+    footer = renderTemplate(defaultFooter, templateContext);
+  }
+
+  return footer;
 }
 
 /**
@@ -145,14 +407,71 @@ function getFooterAgentFailureIssueMessage(ctx) {
 function getFooterAgentFailureCommentMessage(ctx) {
   const messages = getMessages();
 
-  // Create context with both camelCase and snake_case keys
-  const templateContext = toSnakeCase(ctx);
+  // Pre-compute history_link as a ready-to-use markdown suffix (empty string when unavailable)
+  const historyLink = ctx.historyUrl ? ` · [◷](${ctx.historyUrl})` : "";
 
-  // Default footer template with link to workflow run
-  const defaultFooter = "> Generated from [{workflow_name}]({run_url})";
+  // Pre-compute agentic_workflow_url as the direct link to the agentic workflow page
+  const agenticWorkflowUrl = ctx.agenticWorkflowUrl || (ctx.runUrl ? `${ctx.runUrl}/agentic_workflow` : "");
+
+  const {
+    aiCredits: envAIC,
+    aiCreditsFormatted: envAICFormatted,
+    aiCreditsSuffix: envAICSuffix,
+    agentAiCredits,
+    agentAiCreditsFormatted,
+    agentAiCreditsSuffix,
+    threatDetectionAiCredits,
+    threatDetectionAiCreditsFormatted,
+    threatDetectionAiCreditsSuffix,
+  } = getAICFromEnv();
+  const { ambientContext, ambientContextFormatted, ambientContextSuffix } = getAmbientContextFromEnv();
+  const hasExplicitContextAIC = ctx.aiCredits !== undefined && ctx.aiCredits !== null;
+  const explicitContextAIC = parseExplicitContextAIC(ctx.aiCredits);
+  const aiCredits = hasExplicitContextAIC ? explicitContextAIC : envAIC;
+  const aiCreditsFormatted = hasExplicitContextAIC ? (explicitContextAIC ? formatAIC(explicitContextAIC) : undefined) : envAICFormatted;
+  const aiCreditsSuffix = hasExplicitContextAIC ? (aiCreditsFormatted ? ` · ${aiCreditsFormatted} AIC` : "") : envAICSuffix;
+  const aiCreditsSuffixForTemplate = `${aiCreditsSuffix}${ambientContextSuffix}`;
+
+  // Create context with both camelCase and snake_case keys, including computed history_link and agentic_workflow_url
+  const templateContext = toSnakeCase({
+    ...ctx,
+    historyLink,
+    agenticWorkflowUrl,
+    aiCredits,
+    aiCreditsFormatted,
+    aiCreditsSuffix: aiCreditsSuffixForTemplate,
+    agentAiCredits,
+    agentAiCreditsFormatted,
+    agentAiCreditsSuffix,
+    threatDetectionAiCredits,
+    threatDetectionAiCreditsFormatted,
+    threatDetectionAiCreditsSuffix,
+    ambientContext,
+    ambientContextFormatted,
+    ambientContextSuffix,
+  });
 
   // Use custom agent failure comment footer if configured, otherwise use default footer
-  return messages?.agentFailureComment ? renderTemplate(messages.agentFailureComment, templateContext) : renderTemplate(defaultFooter, templateContext);
+  let footer;
+  if (messages?.agentFailureComment) {
+    footer = renderTemplate(messages.agentFailureComment, templateContext);
+  } else {
+    // Default footer template with link to workflow run
+    let defaultFooter = "> Generated from [{workflow_name}]({run_url})";
+    if (aiCredits) {
+      defaultFooter += aiCreditsSuffix;
+    }
+    if (ambientContext) {
+      defaultFooter += ambientContextSuffix;
+    }
+    // Append history link when available
+    if (ctx.historyUrl) {
+      defaultFooter += " · [◷]({history_url})";
+    }
+    footer = renderTemplate(defaultFooter, templateContext);
+  }
+
+  return footer;
 }
 
 /**
@@ -172,6 +491,8 @@ function generateXMLMarker(workflowName, runUrl) {
   const engineVersion = process.env.GH_AW_ENGINE_VERSION || "";
   const engineModel = process.env.GH_AW_ENGINE_MODEL || "";
   const trackerId = process.env.GH_AW_TRACKER_ID || "";
+  const runId = process.env.GITHUB_RUN_ID || "";
+  const workflowId = process.env.GH_AW_WORKFLOW_ID || "";
 
   // Build the key-value pairs for the marker
   const parts = [];
@@ -199,12 +520,28 @@ function generateXMLMarker(workflowName, runUrl) {
     parts.push(`model: ${engineModel}`);
   }
 
+  // Add numeric run ID if available
+  if (runId) {
+    parts.push(`id: ${runId}`);
+  }
+
+  // Add workflow identifier if available
+  if (workflowId) {
+    parts.push(`workflow_id: ${workflowId}`);
+  }
+
   // Always include run URL
   parts.push(`run: ${runUrl}`);
 
   // Return the XML comment marker
   return `<!-- ${parts.join(", ")} -->`;
 }
+
+/**
+ * @typedef {Object} GenerateFooterOptions
+ * @property {boolean} [skipDetectionCaution=false] - When true, omit the threat detection caution alert
+ *   from the footer. Use this when the caution alert has already been placed at the top of the body.
+ */
 
 /**
  * Generate the complete footer with AI attribution and optional installation instructions.
@@ -216,9 +553,11 @@ function generateXMLMarker(workflowName, runUrl) {
  * @param {number|undefined} triggeringIssueNumber - Issue number that triggered this workflow
  * @param {number|undefined} triggeringPRNumber - Pull request number that triggered this workflow
  * @param {number|undefined} triggeringDiscussionNumber - Discussion number that triggered this workflow
+ * @param {string|null|undefined} [historyUrl] - GitHub search URL for items created by this workflow
+ * @param {GenerateFooterOptions} [options] - Optional generation flags
  * @returns {string} Complete footer text
  */
-function generateFooterWithMessages(workflowName, runUrl, workflowSource, workflowSourceURL, triggeringIssueNumber, triggeringPRNumber, triggeringDiscussionNumber) {
+function generateFooterWithMessages(workflowName, runUrl, workflowSource, workflowSourceURL, triggeringIssueNumber, triggeringPRNumber, triggeringDiscussionNumber, historyUrl, options) {
   // Determine triggering number (issue takes precedence, then PR, then discussion)
   let triggeringNumber;
   if (triggeringIssueNumber) {
@@ -229,15 +568,76 @@ function generateFooterWithMessages(workflowName, runUrl, workflowSource, workfl
     triggeringNumber = `discussion #${triggeringDiscussionNumber}`;
   }
 
+  // Read workflow emoji from environment variable if available.
+  const emoji = process.env.GH_AW_WORKFLOW_EMOJI || undefined;
+
+  // Read slash command from GH_AW_COMMANDS (JSON array) when available.
+  // Use the first command as the hint. This is only set when the workflow has a slash command trigger.
+  let slashCommand;
+  const commandsJSON = process.env.GH_AW_COMMANDS;
+  if (commandsJSON) {
+    try {
+      const commands = JSON.parse(commandsJSON);
+      if (Array.isArray(commands) && commands.length > 0 && typeof commands[0] === "string") {
+        slashCommand = commands[0];
+      }
+    } catch {
+      // Silently ignore malformed GH_AW_COMMANDS; the hint is a non-critical enhancement
+      // and omitting it is always safe. The value is compiler-generated JSON, so this
+      // path should not occur in practice.
+    }
+  }
+
+  // Read optional footer hint placeholder from GH_AW_COMMAND_PLACEHOLDER.
+  // When set, it replaces the default "to run again" suffix in the slash command hint.
+  const slashCommandPlaceholder = process.env.GH_AW_COMMAND_PLACEHOLDER;
+
   const ctx = {
     workflowName,
     runUrl,
     workflowSource,
     workflowSourceUrl: workflowSourceURL,
     triggeringNumber,
+    historyUrl: historyUrl || undefined,
+    emoji,
+    slashCommand,
+    slashCommandPlaceholder,
   };
 
-  let footer = "\n\n" + getFooterMessage(ctx);
+  const { skipDetectionCaution = false } = options || {};
+
+  // Collect guard notices to show BEFORE the attribution footer
+  let guardNotices = "";
+
+  // Add detection caution alert if detection job found a potential issue.
+  // Skip when the caller has already placed the caution alert at the top of the body.
+  if (!skipDetectionCaution) {
+    const detectionCaution = getDetectionCautionAlert(workflowName, runUrl);
+    if (detectionCaution) {
+      guardNotices += detectionCaution;
+    }
+  }
+
+  // Add firewall blocked domains section if any domains were blocked
+  const blockedDomains = getBlockedDomains();
+  const blockedDomainsSection = generateBlockedDomainsSection(blockedDomains);
+  if (blockedDomainsSection) {
+    guardNotices += blockedDomainsSection;
+  }
+
+  // Add integrity filtering section if any items were filtered
+  try {
+    const difcFilteredEvents = getDifcFilteredEvents();
+    const difcFilteredSection = generateDifcFilteredSection(difcFilteredEvents);
+    if (difcFilteredSection) {
+      guardNotices += difcFilteredSection;
+    }
+  } catch {
+    // ignore errors so the rest of the footer is always preserved
+  }
+
+  // Attribution footer line comes after any guard notices
+  let footer = guardNotices + "\n\n" + getFooterMessage(ctx);
 
   // Add installation instructions if source is available
   const installMessage = getFooterInstallMessage(ctx);
@@ -251,13 +651,6 @@ function generateFooterWithMessages(workflowName, runUrl, workflowSource, workfl
     footer += missingInfoSections;
   }
 
-  // Add firewall blocked domains section if any domains were blocked
-  const blockedDomains = getBlockedDomains();
-  const blockedDomainsSection = generateBlockedDomainsSection(blockedDomains);
-  if (blockedDomainsSection) {
-    footer += blockedDomainsSection;
-  }
-
   // Add XML comment marker for traceability
   footer += "\n\n" + generateXMLMarker(workflowName, runUrl);
 
@@ -266,6 +659,7 @@ function generateFooterWithMessages(workflowName, runUrl, workflowSource, workfl
 }
 
 module.exports = {
+  getDetectionCautionAlert,
   getFooterMessage,
   getFooterInstallMessage,
   getFooterWorkflowRecompileMessage,

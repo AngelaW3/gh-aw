@@ -6,9 +6,13 @@
 // It also processes noop messages and adds them to the activation comment.
 
 const { loadAgentOutput } = require("./load_agent_output.cjs");
-const { getRunSuccessMessage, getRunFailureMessage, getDetectionFailureMessage } = require("./messages_run_status.cjs");
+const { getRunSuccessMessage, getRunFailureMessage, getDetectionFailureMessage, getDetectionWarningMessage } = require("./messages_run_status.cjs");
 const { getMessages } = require("./messages_core.cjs");
-const { getErrorMessage } = require("./error_helpers.cjs");
+const { getErrorMessage, isLockedError } = require("./error_helpers.cjs");
+const { sanitizeContent } = require("./sanitize_content.cjs");
+const { ERR_VALIDATION } = require("./error_codes.cjs");
+const { parseBoolTemplatable } = require("./templatable.cjs");
+const { resolveTopLevelDiscussionCommentId } = require("./github_api_helpers.cjs");
 
 /**
  * Collect generated asset URLs from safe output jobs
@@ -47,6 +51,62 @@ function collectGeneratedAssets() {
   return assets;
 }
 
+/**
+ * Attempt to add a "needs-review" label to the triggering issue/PR.
+ * This is a best-effort operation — failures are logged but do not fail the workflow.
+ * @param {string|undefined} commentRepo - Repository in "owner/repo" format
+ */
+async function tryAddNeedsReviewLabel(commentRepo) {
+  try {
+    const repoOwner = commentRepo ? commentRepo.split("/")[0] : context.repo.owner;
+    const repoName = commentRepo ? commentRepo.split("/")[1] : context.repo.repo;
+    const issueNumber = context.payload?.issue?.number || context.payload?.pull_request?.number;
+
+    if (!issueNumber) {
+      core.info("No issue/PR number found — skipping needs-review label");
+      return;
+    }
+
+    core.info(`Adding "needs-review" label to ${repoOwner}/${repoName}#${issueNumber}`);
+    await github.request("POST /repos/{owner}/{repo}/issues/{issue_number}/labels", {
+      owner: repoOwner,
+      repo: repoName,
+      issue_number: issueNumber,
+      labels: ["needs-review"],
+      headers: {
+        Accept: "application/vnd.github+json",
+      },
+    });
+    core.info('Successfully added "needs-review" label');
+  } catch (/** @type {any} */ error) {
+    // Best-effort: label might not exist in the repo, or permissions may be insufficient
+    core.warning(`Failed to add "needs-review" label: ${getErrorMessage(error)}`);
+  }
+}
+
+/**
+ * Map agent conclusion and assignment error count to a run-failure status string.
+ * @param {string} agentConclusion - The agent job conclusion value
+ * @param {number} assignToAgentErrorCount - Number of assign-to-agent errors
+ * @param {string|undefined} safeOutputsResult - The safe_outputs job result value
+ * @returns {string} Human-readable status text for use in failure messages
+ */
+function getRunFailureStatusText(agentConclusion, assignToAgentErrorCount, safeOutputsResult) {
+  if (safeOutputsResult === "failure") {
+    return "failed to deliver outputs";
+  } else if (agentConclusion === "success" && assignToAgentErrorCount > 0) {
+    return "failed to assign the coding agent";
+  } else if (agentConclusion === "cancelled") {
+    return "was cancelled";
+  } else if (agentConclusion === "skipped") {
+    return "was skipped";
+  } else if (agentConclusion === "timed_out") {
+    return "timed out";
+  } else {
+    return "failed";
+  }
+}
+
 async function main() {
   const commentId = process.env.GH_AW_COMMENT_ID;
   const commentRepo = process.env.GH_AW_COMMENT_REPO;
@@ -54,9 +114,18 @@ async function main() {
   const workflowName = process.env.GH_AW_WORKFLOW_NAME || "Workflow";
   const agentConclusion = process.env.GH_AW_AGENT_CONCLUSION || "failure";
   const detectionConclusion = process.env.GH_AW_DETECTION_CONCLUSION;
+  const detectionReason = process.env.GH_AW_DETECTION_REASON || "";
+  const assignToAgentErrorCount = parseInt(process.env.GH_AW_ASSIGNMENT_ERROR_COUNT || "0", 10);
+  const safeOutputsResult = process.env.GH_AW_SAFE_OUTPUTS_RESULT;
 
   const messagesConfig = getMessages();
   const appendOnlyComments = messagesConfig?.appendOnlyComments === true;
+
+  // If activation comments are disabled entirely, skip all comment updates
+  if (!parseBoolTemplatable(messagesConfig?.activationComments, true)) {
+    core.info("activation-comments is disabled: skipping completion comment update");
+    return;
+  }
 
   core.info(`Comment ID: ${commentId}`);
   core.info(`Comment Repo: ${commentRepo}`);
@@ -65,6 +134,12 @@ async function main() {
   core.info(`Agent Conclusion: ${agentConclusion}`);
   if (detectionConclusion) {
     core.info(`Detection Conclusion: ${detectionConclusion}`);
+  }
+  if (assignToAgentErrorCount > 0) {
+    core.info(`Assignment Error Count: ${assignToAgentErrorCount}`);
+  }
+  if (safeOutputsResult) {
+    core.info(`Safe Outputs Result: ${safeOutputsResult}`);
   }
 
   // Load agent output to check for noop messages
@@ -104,7 +179,7 @@ async function main() {
 
   // At this point, we have a comment to update
   if (!runUrl) {
-    core.setFailed("Run URL is required");
+    core.setFailed(`${ERR_VALIDATION}: Run URL is required`);
     return;
   }
 
@@ -116,37 +191,52 @@ async function main() {
 
   // Determine the message based on agent conclusion using custom messages if configured
   let message;
+  let detectionWarningMessage = "";
 
   // Check if detection job failed (if detection job exists)
   if (detectionConclusion && detectionConclusion === "failure") {
-    // Detection job failed - report this prominently
+    // Detection job failed in error mode - report this prominently
     message = getDetectionFailureMessage({
       workflowName,
       runUrl,
     });
-  } else if (agentConclusion === "success") {
+  } else if (detectionConclusion && detectionConclusion === "warning") {
+    // Detection job produced a warning (continue-on-error mode)
+    // Show success message but append caution section with progressive disclosure
+    if (agentConclusion === "success" && assignToAgentErrorCount === 0 && safeOutputsResult !== "failure") {
+      message = getRunSuccessMessage({
+        workflowName,
+        runUrl,
+      });
+    } else {
+      message = getRunFailureMessage({
+        workflowName,
+        runUrl,
+        status: getRunFailureStatusText(agentConclusion, assignToAgentErrorCount, safeOutputsResult),
+      });
+    }
+    // Build the caution section for detection warning
+    detectionWarningMessage = getDetectionWarningMessage({
+      workflowName,
+      runUrl,
+      reason: detectionReason,
+    });
+  } else if (agentConclusion === "success" && assignToAgentErrorCount === 0 && safeOutputsResult !== "failure") {
     message = getRunSuccessMessage({
       workflowName,
       runUrl,
     });
   } else {
-    // Determine status text based on conclusion type
-    let statusText;
-    if (agentConclusion === "cancelled") {
-      statusText = "was cancelled";
-    } else if (agentConclusion === "skipped") {
-      statusText = "was skipped";
-    } else if (agentConclusion === "timed_out") {
-      statusText = "timed out";
-    } else {
-      statusText = "failed";
-    }
-
     message = getRunFailureMessage({
       workflowName,
       runUrl,
-      status: statusText,
+      status: getRunFailureStatusText(agentConclusion, assignToAgentErrorCount, safeOutputsResult),
     });
+  }
+
+  // Append detection warning caution section if present
+  if (detectionWarningMessage) {
+    message += "\n\n" + detectionWarningMessage;
   }
 
   // Add noop messages to the comment if any
@@ -166,6 +256,11 @@ async function main() {
     generatedAssets.forEach(url => {
       message += `${url}\n`;
     });
+  }
+
+  // Add "needs-review" label when detection produced a warning
+  if (detectionConclusion === "warning") {
+    await tryAddNeedsReviewLabel(commentRepo);
   }
 
   // Append-only mode: create a new comment instead of updating the activation comment.
@@ -199,7 +294,9 @@ async function main() {
           return;
         }
 
-        const replyToId = eventName === "discussion_comment" ? context.payload?.comment?.node_id : null;
+        // GitHub Discussions only supports two nesting levels, so if the triggering comment is
+        // itself a reply, we resolve the top-level parent's node ID.
+        const replyToId = eventName === "discussion_comment" ? await resolveTopLevelDiscussionCommentId(github, context.payload?.comment?.node_id) : null;
         const mutation = replyToId
           ? `mutation($dId: ID!, $body: String!, $replyToId: ID!) {
               addDiscussionComment(input: { discussionId: $dId, body: $body, replyToId: $replyToId }) {
@@ -212,7 +309,8 @@ async function main() {
               }
             }`;
 
-        const variables = replyToId ? { dId: discussionId, body: message, replyToId } : { dId: discussionId, body: message };
+        const sanitizedMessage = sanitizeContent(message);
+        const variables = replyToId ? { dId: discussionId, body: sanitizedMessage, replyToId } : { dId: discussionId, body: sanitizedMessage };
         const result = await github.graphql(mutation, variables);
         const created = result?.addDiscussionComment?.comment;
         core.info("Successfully created append-only discussion comment");
@@ -228,11 +326,12 @@ async function main() {
         return;
       }
 
+      const sanitizedMessage = sanitizeContent(message);
       const response = await github.request("POST /repos/{owner}/{repo}/issues/{issue_number}/comments", {
         owner: repoOwner,
         repo: repoName,
         issue_number: issueNumber,
-        body: message,
+        body: sanitizedMessage,
         headers: {
           Accept: "application/vnd.github+json",
         },
@@ -243,7 +342,14 @@ async function main() {
       if (response?.data?.html_url) core.info(`Comment URL: ${response.data.html_url}`);
       return;
     } catch (error) {
-      // Don't fail the workflow if we can't create the comment
+      // Check if the error is due to a locked issue/PR/discussion
+      if (isLockedError(error)) {
+        // Silently ignore locked resource errors - just log for debugging
+        core.info(`Cannot create append-only comment: resource is locked (this is expected and not an error)`);
+        return;
+      }
+
+      // Don't fail the workflow if we can't create the comment (for other errors)
       core.warning(`Failed to create append-only comment: ${getErrorMessage(error)}`);
       return;
     }
@@ -251,12 +357,14 @@ async function main() {
 
   // At this point, we must have a comment ID (verified by earlier checks)
   if (!commentId) {
-    core.setFailed("Comment ID is required for updating existing comment");
+    core.setFailed(`${ERR_VALIDATION}: Comment ID is required for updating existing comment`);
     return;
   }
 
   // Check if this is a discussion comment (GraphQL node ID format)
   const isDiscussionComment = commentId.startsWith("DC_");
+
+  const sanitizedMessage = sanitizeContent(message);
 
   try {
     if (isDiscussionComment) {
@@ -271,7 +379,7 @@ async function main() {
             }
           }
         }`,
-        { commentId: commentId, body: message }
+        { commentId: commentId, body: sanitizedMessage }
       );
 
       const comment = result.updateDiscussionComment.comment;
@@ -284,7 +392,7 @@ async function main() {
         owner: repoOwner,
         repo: repoName,
         comment_id: parseInt(commentId, 10),
-        body: message,
+        body: sanitizedMessage,
         headers: {
           Accept: "application/vnd.github+json",
         },
@@ -295,7 +403,14 @@ async function main() {
       core.info(`Comment URL: ${response.data.html_url}`);
     }
   } catch (error) {
-    // Don't fail the workflow if we can't update the comment
+    // Check if the error is due to a locked issue/PR/discussion
+    if (isLockedError(error)) {
+      // Silently ignore locked resource errors - just log for debugging
+      core.info(`Cannot update comment: resource is locked (this is expected and not an error)`);
+      return;
+    }
+
+    // Don't fail the workflow if we can't update the comment (for other errors)
     core.warning(`Failed to update comment: ${getErrorMessage(error)}`);
   }
 }

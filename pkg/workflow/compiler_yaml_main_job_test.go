@@ -558,7 +558,7 @@ func TestGenerateMainJobSteps(t *testing.T) {
 				"- name: Checkout repository",
 				"persist-credentials: false",
 				"- name: Create gh-aw temp directory",
-				"run: bash /opt/gh-aw/actions/create_gh_aw_tmp_dir.sh",
+				"run: bash \"${RUNNER_TEMP}/gh-aw/actions/create_gh_aw_tmp_dir.sh\"",
 			},
 			shouldError: false,
 		},
@@ -626,7 +626,7 @@ func TestGenerateMainJobSteps(t *testing.T) {
 			},
 			expectInOutput: []string{
 				"- name: Checkout repository",
-				"/tmp/gh-aw/aw.patch", // Git patch path should be collected
+				"/tmp/gh-aw/aw-*.patch", // Git patch glob path should be collected
 			},
 			shouldError: false,
 		},
@@ -726,6 +726,41 @@ func TestGenerateMainJobStepsWithDevMode(t *testing.T) {
 	}
 }
 
+func TestGenerateMainJobStepsWithDevMode_GhAwRuntimeBuildsFromSource(t *testing.T) {
+	originalRelease := IsRelease()
+	t.Cleanup(func() {
+		SetIsRelease(originalRelease)
+	})
+	SetIsRelease(false)
+
+	compiler := NewCompiler()
+	compiler.actionMode = ActionModeDev
+	compiler.stepOrderTracker = NewStepOrderTracker()
+
+	data := &WorkflowData{
+		Name:            "Test Workflow",
+		AI:              "copilot",
+		MarkdownContent: "Test prompt",
+		EngineConfig: &EngineConfig{
+			ID: "copilot",
+		},
+		ParsedTools: NewTools(nil),
+		Runtimes: map[string]any{
+			"gh-aw": map[string]any{},
+		},
+	}
+
+	var yaml strings.Builder
+	err := compiler.generateMainJobSteps(&yaml, data)
+	require.NoError(t, err, "generateMainJobSteps should not error in dev mode with gh-aw runtime")
+
+	result := yaml.String()
+	assert.Contains(t, result, "- name: Build and install gh-aw CLI from source")
+	assert.Contains(t, result, "make build")
+	assert.Contains(t, result, "gh extension install .")
+	assert.NotContains(t, result, "uses: github/gh-aw/actions/setup-cli@")
+}
+
 // TestGenerateMainJobStepsStepOrdering tests step ordering validation
 func TestGenerateMainJobStepsStepOrdering(t *testing.T) {
 	compiler := NewCompiler()
@@ -766,7 +801,7 @@ func TestShouldAddCheckoutStepEdgeCases(t *testing.T) {
 			expectCheckout: true,
 		},
 		{
-			name: "no checkout in release mode without agent file",
+			name: "checkout required in release mode without agent file",
 			setupData: func() *WorkflowData {
 				return &WorkflowData{
 					Name: "Test",
@@ -775,7 +810,7 @@ func TestShouldAddCheckoutStepEdgeCases(t *testing.T) {
 			setupCompiler: func(c *Compiler) {
 				c.actionMode = ActionModeRelease
 			},
-			expectCheckout: false,
+			expectCheckout: true, // Checkout always needed unless already in steps
 		},
 		{
 			name: "checkout required when agent file specified",
@@ -817,4 +852,88 @@ func TestShouldAddCheckoutStepEdgeCases(t *testing.T) {
 			assert.Equal(t, tt.expectCheckout, result, "checkout detection mismatch")
 		})
 	}
+}
+
+// TestGenerateMainJobStepsRestoreActionsFolder verifies that the "Restore actions folder" step
+// is added to the agent job in dev mode when an external repository checkout targets the
+// workspace root, and is NOT added when not in dev mode or when no such checkout exists.
+func TestGenerateMainJobStepsRestoreActionsFolder(t *testing.T) {
+	makeData := func(checkoutConfigs []*CheckoutConfig) *WorkflowData {
+		return &WorkflowData{
+			Name:            "Test Workflow",
+			AI:              "copilot",
+			MarkdownContent: "Test prompt",
+			EngineConfig:    &EngineConfig{ID: "copilot"},
+			ParsedTools:     &ToolsConfig{},
+			CheckoutConfigs: checkoutConfigs,
+		}
+	}
+
+	t.Run("restore step added in dev mode with external root checkout", func(t *testing.T) {
+		compiler := NewCompiler()
+		compiler.actionMode = ActionModeDev
+		compiler.stepOrderTracker = NewStepOrderTracker()
+
+		data := makeData([]*CheckoutConfig{
+			{Repository: "githubnext/gh-aw-side-repo", GitHubToken: "${{ secrets.SIDE_REPO_PAT }}"},
+		})
+
+		var yaml strings.Builder
+		err := compiler.generateMainJobSteps(&yaml, data)
+		require.NoError(t, err, "generateMainJobSteps should not error")
+
+		result := yaml.String()
+		assert.Contains(t, result, "Restore actions folder", "agent job should have restore step in dev mode with external root checkout")
+		assert.Contains(t, result, "repository: github/gh-aw", "restore step should checkout github/gh-aw")
+		assert.Contains(t, result, "actions/setup", "restore step should checkout actions/setup")
+	})
+
+	t.Run("restore step NOT added in dev mode with external subdirectory checkout only", func(t *testing.T) {
+		compiler := NewCompiler()
+		compiler.actionMode = ActionModeDev
+		compiler.stepOrderTracker = NewStepOrderTracker()
+
+		data := makeData([]*CheckoutConfig{
+			{Repository: "other/repo", Path: "libs/other"},
+		})
+
+		var yaml strings.Builder
+		err := compiler.generateMainJobSteps(&yaml, data)
+		require.NoError(t, err, "generateMainJobSteps should not error")
+
+		result := yaml.String()
+		assert.NotContains(t, result, "Restore actions folder", "agent job should NOT have restore step when external checkout uses a subdirectory")
+	})
+
+	t.Run("restore step NOT added in dev mode with no external checkouts", func(t *testing.T) {
+		compiler := NewCompiler()
+		compiler.actionMode = ActionModeDev
+		compiler.stepOrderTracker = NewStepOrderTracker()
+
+		data := makeData(nil)
+
+		var yaml strings.Builder
+		err := compiler.generateMainJobSteps(&yaml, data)
+		require.NoError(t, err, "generateMainJobSteps should not error")
+
+		result := yaml.String()
+		assert.NotContains(t, result, "Restore actions folder", "agent job should NOT have restore step when no external checkouts")
+	})
+
+	t.Run("restore step NOT added in action mode even with external root checkout", func(t *testing.T) {
+		compiler := NewCompiler()
+		compiler.actionMode = ActionModeAction
+		compiler.stepOrderTracker = NewStepOrderTracker()
+
+		data := makeData([]*CheckoutConfig{
+			{Repository: "githubnext/gh-aw-side-repo"},
+		})
+
+		var yaml strings.Builder
+		err := compiler.generateMainJobSteps(&yaml, data)
+		require.NoError(t, err, "generateMainJobSteps should not error")
+
+		result := yaml.String()
+		assert.NotContains(t, result, "Restore actions folder", "agent job should NOT have restore step in action mode")
+	})
 }

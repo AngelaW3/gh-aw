@@ -5,17 +5,23 @@
  * @typedef {import('./types/handler-factory').HandlerFactoryFunction} HandlerFactoryFunction
  */
 
-const { generateFooter } = require("./generate_footer.cjs");
-const { getRepositoryUrl } = require("./get_repository_url.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { resolveTargetRepoConfig, resolveAndValidateRepo } = require("./repo_helpers.cjs");
+const { sanitizeContent } = require("./sanitize_content.cjs");
+const { createAuthenticatedGitHubClient } = require("./handler_auth.cjs");
+const { buildWorkflowRunUrl } = require("./workflow_metadata_helpers.cjs");
+const { isStagedMode, logStagedPreviewInfo, checkRequiredFilter } = require("./safe_output_helpers.cjs");
+const { resolveAllowedMentionsFromPayload } = require("./resolve_mentions_from_payload.cjs");
 
 /** @type {string} Safe output type handled by this module */
 const HANDLER_TYPE = "create_pull_request_review_comment";
 
 /**
  * Main handler factory for create_pull_request_review_comment
- * Returns a message handler function that processes individual review comment messages
+ * Returns a message handler function that validates and buffers individual review comments.
+ * Comments are buffered in the PR review buffer (passed via config._prReviewBuffer) and
+ * submitted as a single PR review after all messages have been processed.
+ *
  * @type {HandlerFactoryFunction}
  */
 async function main(config = {}) {
@@ -23,7 +29,26 @@ async function main(config = {}) {
   const defaultSide = config.side || "RIGHT";
   const commentTarget = config.target || "triggering";
   const maxCount = config.max || 10;
+  const buffer = config._prReviewBuffer;
   const { defaultTargetRepo, allowedRepos } = resolveTargetRepoConfig(config);
+  const githubClient = await createAuthenticatedGitHubClient(config);
+  const requiredLabels = Array.isArray(config.required_labels) ? config.required_labels : [];
+  const requiredTitlePrefix = config.required_title_prefix || "";
+  if (requiredLabels.length > 0) core.info(`Required labels (all): ${requiredLabels.join(", ")}`);
+  if (requiredTitlePrefix) core.info(`Required title prefix: ${requiredTitlePrefix}`);
+  let allowedMentionAliases = [];
+  if (Array.isArray(config.allowedMentionAliases)) {
+    allowedMentionAliases = config.allowedMentionAliases;
+  } else if (config.mentions != null) {
+    allowedMentionAliases = await resolveAllowedMentionsFromPayload(context, githubClient, core, config.mentions);
+  }
+
+  if (!buffer) {
+    core.warning("create_pull_request_review_comment: No PR review buffer provided in config");
+    return async function handleCreatePRReviewComment() {
+      return { success: false, error: "No PR review buffer available" };
+    };
+  }
 
   core.info(`PR review comment target configuration: ${commentTarget}`);
   core.info(`Default comment side configuration: ${defaultSide}`);
@@ -33,19 +58,40 @@ async function main(config = {}) {
     core.info(`Allowed repos: ${Array.from(allowedRepos).join(", ")}`);
   }
 
+  // Propagate per-handler staged flag to the shared PR review buffer
+  if (config.staged === true) {
+    buffer.setStaged(true);
+  }
+  if (isStagedMode(config)) {
+    logStagedPreviewInfo("PR review comments will be previewed without being submitted");
+  }
+
   // Track how many items we've processed for max limit
   let processedCount = 0;
-
-  // Track created comments for outputs
-  const createdComments = [];
 
   // Extract triggering context for footer generation
   const triggeringIssueNumber = context.payload?.issue?.number && !context.payload?.issue?.pull_request ? context.payload.issue.number : undefined;
   const triggeringPRNumber = context.payload?.pull_request?.number || (context.payload?.issue?.pull_request ? context.payload.issue.number : undefined);
   const triggeringDiscussionNumber = context.payload?.discussion?.number;
 
+  // Set footer context once for the review buffer
+  const workflowName = process.env.GH_AW_WORKFLOW_NAME || "Workflow";
+  const workflowSource = process.env.GH_AW_WORKFLOW_SOURCE || "";
+  const workflowSourceURL = process.env.GH_AW_WORKFLOW_SOURCE_URL || "";
+  const runUrl = buildWorkflowRunUrl(context, context.repo);
+
+  buffer.setFooterContext({
+    workflowName,
+    runUrl,
+    workflowSource,
+    workflowSourceURL,
+    triggeringIssueNumber,
+    triggeringPRNumber,
+    triggeringDiscussionNumber,
+  });
+
   /**
-   * Message handler function that processes a single create_pull_request_review_comment message
+   * Message handler function that validates and buffers a single create_pull_request_review_comment message
    * @param {Object} message - The create_pull_request_review_comment message to process
    * @param {Object} resolvedTemporaryIds - Map of temporary IDs to {repo, number}
    * @returns {Promise<Object>} Result with success/error status and comment details
@@ -81,6 +127,7 @@ async function main(config = {}) {
     // Check if we're in a pull request context, or an issue comment context on a PR
     const isPRContext =
       context.eventName === "pull_request" ||
+      context.eventName === "pull_request_target" ||
       context.eventName === "pull_request_review" ||
       context.eventName === "pull_request_review_comment" ||
       (context.eventName === "issue_comment" && context.payload.issue && context.payload.issue.pull_request);
@@ -91,6 +138,7 @@ async function main(config = {}) {
       return {
         success: false,
         error: "Not in pull request context",
+        skipped: true,
       };
     }
 
@@ -178,7 +226,7 @@ async function main(config = {}) {
     // If we don't have the full PR details yet, fetch them
     if (!pullRequest || !pullRequest.head || !pullRequest.head.sha) {
       try {
-        const { data: fullPR } = await github.rest.pulls.get({
+        const { data: fullPR } = await githubClient.rest.pulls.get({
           owner: repoParts.owner,
           repo: repoParts.repo,
           pull_number: pullRequestNumber,
@@ -203,7 +251,8 @@ async function main(config = {}) {
       };
     }
 
-    core.info(`Creating review comment on PR #${pullRequestNumber}`);
+    const filterResult = await checkRequiredFilter(githubClient, repoParts, pullRequestNumber, requiredLabels, requiredTitlePrefix, "create_pull_request_review_comment");
+    if (filterResult) return filterResult;
 
     // Parse line numbers
     const line = parseInt(commentItem.line, 10);
@@ -237,61 +286,47 @@ async function main(config = {}) {
       };
     }
 
-    // Extract body from the JSON item
-    let body = commentItem.body.trim();
-
-    // Add AI disclaimer with workflow name and run url
-    const workflowName = process.env.GH_AW_WORKFLOW_NAME || "Workflow";
-    const workflowSource = process.env.GH_AW_WORKFLOW_SOURCE || "";
-    const workflowSourceURL = process.env.GH_AW_WORKFLOW_SOURCE_URL || "";
-    const runId = context.runId;
-    const githubServer = process.env.GITHUB_SERVER_URL || "https://github.com";
-    const runUrl = context.payload.repository ? `${context.payload.repository.html_url}/actions/runs/${runId}` : `${githubServer}/${context.repo.owner}/${context.repo.repo}/actions/runs/${runId}`;
-    body += generateFooter(workflowName, runUrl, workflowSource, workflowSourceURL, triggeringIssueNumber, triggeringPRNumber, triggeringDiscussionNumber);
-
-    core.info(`Creating review comment on PR #${pullRequestNumber} in ${itemRepo} at ${commentItem.path}:${line}${startLine ? ` (lines ${startLine}-${line})` : ""} [${side}]`);
-    core.info(`Comment content length: ${body.length}`);
-
-    try {
-      // Prepare the request parameters
-      /** @type {any} */
-      const requestParams = {
-        owner: repoParts.owner,
-        repo: repoParts.repo,
-        pull_number: pullRequestNumber,
-        body: body,
-        path: commentItem.path,
-        commit_id: pullRequest && pullRequest.head ? pullRequest.head.sha : "", // Required for creating review comments
-        line: line,
-        side: side,
-      };
-
-      // Add start_line for multi-line comments
-      if (startLine !== undefined) {
-        requestParams.start_line = startLine;
-        requestParams.start_side = side; // start_side should match side for consistency
-      }
-
-      // Create the review comment using GitHub API
-      const { data: comment } = await github.rest.pulls.createReviewComment(requestParams);
-
-      core.info("Created review comment #" + comment.id + ": " + comment.html_url);
-      createdComments.push(comment);
-
-      return {
-        success: true,
-        comment_id: comment.id,
-        comment_url: comment.html_url,
-        pull_request_number: pullRequestNumber,
-        repo: itemRepo,
-      };
-    } catch (error) {
-      core.error(`✗ Failed to create review comment: ${getErrorMessage(error)}`);
+    // Set the review context (first comment sets it)
+    // Reject comments targeting a different repo/PR than the first comment
+    const existingCtx = buffer.getReviewContext();
+    if (existingCtx && (existingCtx.repo !== itemRepo || existingCtx.pullRequestNumber !== pullRequestNumber)) {
+      core.warning(`Skipping review comment: targets ${itemRepo}#${pullRequestNumber} but buffer is bound to ${existingCtx.repo}#${existingCtx.pullRequestNumber}. ` + "All review comments in a single review must target the same PR.");
       return {
         success: false,
-        error: getErrorMessage(error),
+        error: `Review comments must target the same PR (buffer is bound to ${existingCtx.repo}#${existingCtx.pullRequestNumber})`,
       };
     }
+
+    buffer.setReviewContext({
+      repo: itemRepo,
+      repoParts: repoParts,
+      pullRequestNumber: pullRequestNumber,
+      pullRequest: pullRequest,
+    });
+
+    // Buffer the comment instead of posting it individually
+    /** @type {import('./pr_review_buffer.cjs').BufferedComment} */
+    const bufferedComment = {
+      path: commentItem.path,
+      line: line,
+      body: sanitizeContent(commentItem.body.trim(), { allowedAliases: allowedMentionAliases }),
+      side: side,
+    };
+
+    if (startLine !== undefined) {
+      bufferedComment.start_line = startLine;
+    }
+
+    buffer.addComment(bufferedComment);
+
+    core.info(`Buffered review comment on PR #${pullRequestNumber} in ${itemRepo} at ${commentItem.path}:${line}${startLine ? ` (lines ${startLine}-${line})` : ""} [${side}]`);
+
+    return {
+      success: true,
+      buffered: true,
+      pull_request_number: pullRequestNumber,
+      repo: itemRepo,
+    };
   };
 }
 

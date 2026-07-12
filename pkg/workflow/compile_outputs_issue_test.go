@@ -9,7 +9,131 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/typeutil"
 )
+
+// assertTokenInProcessSafeOutputsEnv verifies that a given environment variable name
+// appears inside the env block of the process_safe_outputs step. This is more precise
+// than a plain strings.Contains on the full lock file, which can produce false positives
+// if the name appears in another context (e.g. a downstream step).
+func assertTokenInProcessSafeOutputsEnv(t *testing.T, lockContent, tokenName string) {
+	t.Helper()
+
+	stepStart := strings.Index(lockContent, "id: process_safe_outputs")
+	if stepStart == -1 {
+		t.Fatal("Expected process_safe_outputs step in generated lock file")
+	}
+
+	// Trim to just the content of this step (stop at the next top-level list item "-").
+	stepContent := lockContent[stepStart:]
+	if nextStep := strings.Index(stepContent, "\n      - "); nextStep != -1 {
+		stepContent = stepContent[:nextStep]
+	}
+
+	if !strings.Contains(stepContent, "env:") {
+		t.Fatalf("Expected env: block in process_safe_outputs step for %s", tokenName)
+	}
+
+	if !strings.Contains(stepContent, tokenName) {
+		t.Errorf("Expected %s in env block of process_safe_outputs step", tokenName)
+	}
+}
+
+func TestOutputIssueJobGenerationWithCopilotAssigneeAddsAgentToken(t *testing.T) {
+	// Create temporary directory for test files
+	tmpDir := testutil.TempDir(t, "output-issue-copilot-assignee-token")
+
+	testContent := `---
+on: push
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+engine: copilot
+strict: false
+safe-outputs:
+  create-issue:
+    max: 1
+    assignees: copilot
+---
+
+# Test Output Issue Copilot Assignee Agent Token
+
+This workflow tests that GH_AW_ASSIGN_TO_AGENT_TOKEN is set in process_safe_outputs
+so create_issue can assign directly without a separate step.
+`
+
+	testFile := filepath.Join(tmpDir, "test-output-issue-copilot-assignee-token.md")
+	if err := os.WriteFile(testFile, []byte(testContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+	if err := compiler.CompileWorkflow(testFile); err != nil {
+		t.Fatalf("Unexpected error compiling workflow: %v", err)
+	}
+
+	lockFile := filepath.Join(tmpDir, "test-output-issue-copilot-assignee-token.lock.yml")
+	content, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read generated lock file: %v", err)
+	}
+
+	lockContent := string(content)
+
+	// Verify GH_AW_ASSIGN_TO_AGENT_TOKEN is set in the env block of the
+	// process_safe_outputs step so create_issue.cjs can assign copilot directly.
+	assertTokenInProcessSafeOutputsEnv(t, lockContent, "GH_AW_ASSIGN_TO_AGENT_TOKEN")
+}
+
+func TestOutputPRJobGenerationWithCopilotAssigneeAddsAgentToken(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "output-pr-copilot-assignee-token")
+
+	testContent := `---
+on: push
+permissions:
+  contents: read
+  pull-requests: read
+engine: copilot
+strict: false
+safe-outputs:
+  create-pull-request:
+    max: 1
+    assignees: copilot
+---
+
+# Test Output PR Copilot Assignee Agent Token
+
+This workflow tests that GH_AW_ASSIGN_TO_AGENT_TOKEN is set in process_safe_outputs
+so create_pull_request can assign copilot to fallback issues directly.
+`
+
+	testFile := filepath.Join(tmpDir, "test-output-pr-copilot-assignee-token.md")
+	if err := os.WriteFile(testFile, []byte(testContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+	if err := compiler.CompileWorkflow(testFile); err != nil {
+		t.Fatalf("Unexpected error compiling workflow: %v", err)
+	}
+
+	lockFile := filepath.Join(tmpDir, "test-output-pr-copilot-assignee-token.lock.yml")
+	content, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read generated lock file: %v", err)
+	}
+
+	lockContent := string(content)
+
+	// Verify GH_AW_ASSIGN_TO_AGENT_TOKEN is set in the env block of the
+	// process_safe_outputs step so create_pull_request.cjs can assign
+	// copilot to fallback issues using the agent token.
+	assertTokenInProcessSafeOutputsEnv(t, lockContent, "GH_AW_ASSIGN_TO_AGENT_TOKEN")
+
+	// Verify GH_AW_ASSIGN_COPILOT is also set in the same env block.
+	assertTokenInProcessSafeOutputsEnv(t, lockContent, "GH_AW_ASSIGN_COPILOT")
+}
 
 func TestOutputConfigParsing(t *testing.T) {
 	// Create temporary directory for test files
@@ -20,14 +144,13 @@ func TestOutputConfigParsing(t *testing.T) {
 on: push
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   create-issue:
+    deduplicate-by-title: 1
     title-prefix: "[genai] "
     labels: [copilot, automation]
 ---
@@ -76,6 +199,11 @@ This workflow tests the output configuration parsing.
 			t.Errorf("Expected label '%s' at index %d, got '%s'", expectedLabel, i, workflowData.SafeOutputs.CreateIssues.Labels[i])
 		}
 	}
+
+	deduplicateByTitle, ok := typeutil.ParseIntValue(workflowData.SafeOutputs.CreateIssues.DeduplicateByTitle)
+	if !ok || deduplicateByTitle != 1 {
+		t.Errorf("Expected deduplicate-by-title to parse as 1, got %#v", workflowData.SafeOutputs.CreateIssues.DeduplicateByTitle)
+	}
 }
 
 func TestOutputConfigEmpty(t *testing.T) {
@@ -87,11 +215,9 @@ func TestOutputConfigEmpty(t *testing.T) {
 on: push
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 ---
 
@@ -113,9 +239,15 @@ This workflow has no output configuration.
 		t.Fatalf("Unexpected error parsing workflow without output config: %v", err)
 	}
 
-	// Verify output configuration is nil when not specified
-	if workflowData.SafeOutputs != nil {
-		t.Error("Expected SafeOutputs to be nil when not configured")
+	// Verify create-issue is auto-injected when no safe-outputs are configured (aligns with other builtins)
+	if workflowData.SafeOutputs == nil {
+		t.Fatal("Expected SafeOutputs to be non-nil after auto-injection of create-issue")
+	}
+	if workflowData.SafeOutputs.CreateIssues == nil {
+		t.Error("Expected create-issue to be auto-injected when no safe-outputs configured")
+	}
+	if !workflowData.SafeOutputs.AutoInjectedCreateIssue {
+		t.Error("Expected AutoInjectedCreateIssue to be true when auto-injected")
 	}
 }
 
@@ -128,11 +260,9 @@ func TestOutputConfigNull(t *testing.T) {
 on: push
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
+  issues: read
+  pull-requests: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   create-issue:
@@ -198,8 +328,8 @@ This workflow tests the null output configuration parsing.
 	if len(workflowData.SafeOutputs.AddLabels.Allowed) != 0 {
 		t.Errorf("Expected empty allowed labels for null add-labels, got %v", workflowData.SafeOutputs.AddLabels.Allowed)
 	}
-	if workflowData.SafeOutputs.AddLabels.Max != 0 {
-		t.Errorf("Expected Max to be 0 for null add-labels, got %v", workflowData.SafeOutputs.AddLabels.Max)
+	if workflowData.SafeOutputs.AddLabels.Max != nil {
+		t.Errorf("Expected Max to be nil for null add-labels, got %v", workflowData.SafeOutputs.AddLabels.Max)
 	}
 }
 
@@ -212,17 +342,16 @@ func TestOutputIssueJobGeneration(t *testing.T) {
 on: push
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 tools:
   github:
     allowed: [list_issues]
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   create-issue:
+    deduplicate-by-title: 1
     title-prefix: "[genai] "
     labels: [copilot]
 ---
@@ -267,8 +396,8 @@ This workflow tests the create-issue job generation.
 	}
 
 	// Verify job properties
-	if !strings.Contains(lockContent, "timeout-minutes: 15") {
-		t.Error("Expected 15-minute timeout in consolidated safe_outputs job")
+	if !strings.Contains(lockContent, "timeout-minutes: 45") {
+		t.Error("Expected 45-minute timeout in consolidated safe_outputs job")
 	}
 
 	if !strings.Contains(lockContent, "issues: write") {
@@ -276,7 +405,7 @@ This workflow tests the create-issue job generation.
 	}
 
 	// Verify the job uses github-script
-	if !strings.Contains(lockContent, "uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd") {
+	if !strings.Contains(lockContent, "uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3") {
 		t.Error("Expected github-script action to be used in safe_outputs job")
 	}
 
@@ -289,6 +418,10 @@ This workflow tests the create-issue job generation.
 		t.Error("Expected copilot label in handler config")
 	}
 
+	if !strings.Contains(lockContent, `\"deduplicate_by_title\":1`) {
+		t.Error("Expected deduplicate_by_title in handler config")
+	}
+
 	// Verify job dependencies
 	if !strings.Contains(lockContent, "needs:") {
 		t.Error("Expected safe_outputs job to depend on main job")
@@ -297,7 +430,7 @@ This workflow tests the create-issue job generation.
 	// t.Logf("Generated workflow content:\n%s", lockContent)
 }
 
-func TestOutputIssueJobGenerationWithCopilotAssigneeAddsAssignmentStep(t *testing.T) {
+func TestOutputIssueJobGenerationWithCopilotAssigneeUsesHandlerManagerOnly(t *testing.T) {
 	// Create temporary directory for test files
 	tmpDir := testutil.TempDir(t, "output-issue-copilot-assignee")
 
@@ -305,11 +438,9 @@ func TestOutputIssueJobGenerationWithCopilotAssigneeAddsAssignmentStep(t *testin
 on: push
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 engine: copilot
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   create-issue:
@@ -345,14 +476,22 @@ This workflow tests that copilot assignment is wired in consolidated safe output
 		t.Error("Expected process_safe_outputs step in generated workflow")
 	}
 
-	// Verify copilot assignment step is present and wired to handler manager output
-	if !strings.Contains(lockContent, "name: Assign Copilot to created issues") {
-		t.Error("Expected copilot assignment step in consolidated safe_outputs job")
+	// Copilot assignment for create-issue is handled directly by create_issue.cjs in
+	// process_safe_outputs, so the compiler should not emit a legacy follow-up step.
+	if strings.Contains(lockContent, "name: Assign Copilot to created issues") {
+		t.Error("Did not expect legacy copilot assignment step in consolidated safe_outputs job")
 	}
-	if !strings.Contains(lockContent, "GH_AW_ISSUES_TO_ASSIGN_COPILOT") || !strings.Contains(lockContent, "steps.process_safe_outputs.outputs.issues_to_assign_copilot") {
-		t.Error("Expected assignment step to consume issues_to_assign_copilot from process_safe_outputs")
+	if strings.Contains(lockContent, "id: assign_copilot_to_created_issues") {
+		t.Error("Did not expect legacy assign_copilot_to_created_issues step id")
 	}
-	if !strings.Contains(lockContent, "assign_copilot_to_created_issues.cjs") {
-		t.Error("Expected assignment step to require assign_copilot_to_created_issues.cjs")
+	if strings.Contains(lockContent, "GH_AW_ISSUES_TO_ASSIGN_COPILOT") || strings.Contains(lockContent, "steps.process_safe_outputs.outputs.issues_to_assign_copilot") {
+		t.Error("Did not expect legacy issues_to_assign_copilot wiring from process_safe_outputs")
+	}
+	if strings.Contains(lockContent, "assign_copilot_to_created_issues.cjs") {
+		t.Error("Did not expect legacy assign_copilot_to_created_issues.cjs requirement")
+	}
+	if strings.Contains(lockContent, "steps.assign_copilot_to_created_issues.outputs.assign_copilot_failure_count") ||
+		strings.Contains(lockContent, "steps.assign_copilot_to_created_issues.outputs.assign_copilot_errors") {
+		t.Error("Did not expect legacy assign_copilot_to_created_issues output wiring in safe_outputs job")
 	}
 }

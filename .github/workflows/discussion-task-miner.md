@@ -1,60 +1,65 @@
 ---
-description: Scans AI-generated discussions to extract actionable code quality improvement tasks
+private: true
 on:
   schedule:
-    # Every 4 hours (fuzzy time distribution)
-    - cron: every 4h
-  workflow_dispatch:
-
+  - cron: every 6h
+  workflow_dispatch: null
 permissions:
   contents: read
   discussions: read
   issues: read
   pull-requests: read
-
-tracker-id: discussion-task-miner
-timeout-minutes: 20
-engine: copilot
-strict: true
-
+  copilot-requests: write
 network:
   allowed:
-    - defaults
-
+  - defaults
+imports:
+- shared/github-guard-policy.md
+- uses: shared/repo-memory-standard.md
+  with:
+    branch-name: memory/discussion-task-miner
+    description: Track processed discussions and extracted tasks
+- ../skills/jqschema/SKILL.md
+- shared/reporting.md
+- shared/otlp.md
 safe-outputs:
-  create-issue:
-    title-prefix: "[Code Quality] "
-    labels: [code-quality, automation, task-mining, cookie]
-    max: 5
-    group: true
-    expires: 1d
   add-comment:
     max: 3
+  create-issue:
+    expires: 1d
+    group: true
+    labels:
+    - code-quality
+    - automation
+    - task-mining
+    max: 5
+    title-prefix: "[Code Quality] "
   messages:
-    footer: "> 🔍 *Task mining by [{workflow_name}]({run_url})*"
-    run-started: "🔍 Discussion Task Miner starting! [{workflow_name}]({run_url}) is scanning discussions for code quality improvements..."
-    run-success: "✅ Task mining complete! [{workflow_name}]({run_url}) has identified actionable code quality tasks. 📊"
-    run-failure: "⚠️ Task mining interrupted! [{workflow_name}]({run_url}) {status}. Please review the logs..."
-
+    footer: "> 🔍 *Task mining by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
+    run-failure: ⚠️ Task mining interrupted! [{workflow_name}]({run_url}) {status}. Please review the logs...
+    run-started: 🔍 Discussion Task Miner starting! [{workflow_name}]({run_url}) is scanning discussions for code quality improvements...
+    run-success: ✅ Task mining complete! [{workflow_name}]({run_url}) has identified actionable code quality tasks. 📊
+description: Scans AI-generated discussions to extract actionable code quality improvement tasks
+emoji: ⛏️
+engine:
+  id: copilot
+  copilot-sdk: true
+strict: true
+timeout-minutes: 20
 tools:
-  repo-memory:
-    branch-name: memory/discussion-task-miner
-    description: "Track processed discussions and extracted tasks"
-    file-glob: ["memory/discussion-task-miner/*.json", "memory/discussion-task-miner/*.md"]
-    max-file-size: 102400  # 100KB
-  github:
-    toolsets: [default, discussions]
   bash:
-    - "find .github -name '*.md'"
-    - "jq *"
-    - "cat *"
-    - "date *"
-
-imports:
-  - shared/mood.md
-  - shared/jqschema.md
-  - shared/reporting.md
-
+  - find .github -name "*.md"
+  - jq *
+  - cat *
+  - date *
+  cli-proxy: true
+  github:
+    min-integrity: approved
+    mode: gh-proxy
+    toolsets:
+    - default
+    - discussions
+tracker-id: discussion-task-miner
 ---
 
 # Discussion Task Miner - Code Quality Improvement Agent
@@ -157,7 +162,7 @@ For each discussion, extract the full content including:
 
 ### Step 4: Filter and Prioritize Tasks
 
-From all identified tasks, select the **top 3-5 highest-value tasks** based on:
+From all identified tasks, select the **top 5 highest-value tasks** based on:
 1. **Impact**: How much does this improve code quality?
 2. **Effort**: Is it achievable in 1-3 days?
 3. **Clarity**: Is the task well-defined?
@@ -267,7 +272,7 @@ All tasks focus on code quality improvements and are ready for assignment to age
 ## Output Requirements
 
 ### Issue Creation
-- Create **3-5 issues maximum** per run (respects rate limits)
+- Create **exactly 5 issues** per run (respects rate limits)
 - Each issue expires after 1 day if not addressed
 - All issues tagged with `code-quality`, `automation`, `task-mining`
 - Issues include clear acceptance criteria and file paths
@@ -321,3 +326,6 @@ Good examples of discussions to mine:
 ❌ Forgetting to update repo-memory
 ❌ Not linking back to source discussion
 ❌ Creating more than 5 issues per run
+❌ Creating issues already tracked in processed-discussions.json or extracted-tasks.json
+
+{{#runtime-import shared/noop-reminder.md}}

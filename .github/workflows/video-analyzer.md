@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🎬"
 description: Analyzes video files using ffmpeg to extract metadata, frames, and other technical information
 on:
   workflow_dispatch:
@@ -16,10 +18,11 @@ permissions:
 engine: copilot
 
 imports:
-  - shared/mood.md
   - shared/ffmpeg.md
 
+  - shared/otlp.md
 tools:
+  cli-proxy: true
   bash: true
 
 safe-outputs:
@@ -31,6 +34,7 @@ safe-outputs:
 
 timeout-minutes: 15
 strict: true
+
 ---
 
 # Video Analysis Agent
@@ -168,3 +172,5 @@ Create your issue with the following markdown structure:
 
 *Generated using ffmpeg via GitHub Agentic Workflows*
 ```
+
+{{#runtime-import shared/noop-reminder.md}}

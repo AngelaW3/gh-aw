@@ -1,10 +1,13 @@
 package parser
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/github/gh-aw/pkg/constants"
 
 	"github.com/github/gh-aw/pkg/logger"
 )
@@ -34,7 +37,7 @@ func validatePathComponents(owner, repo, path, sha string) error {
 		// Check for empty components
 		if comp == "" {
 			importCacheLog.Print("Path validation failed: empty component detected")
-			return fmt.Errorf("empty component in path")
+			return errors.New("empty component in path")
 		}
 		// Check for path traversal attempts
 		if strings.Contains(comp, "..") {
@@ -114,7 +117,7 @@ func (c *ImportCache) Set(owner, repo, path, sha string, content []byte) (string
 
 	// Ensure directory exists
 	dir := filepath.Dir(fullCachePath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, constants.DirPermSensitive); err != nil {
 		importCacheLog.Printf("Failed to create cache directory: %v", err)
 		return "", err
 	}
@@ -126,7 +129,7 @@ func (c *ImportCache) Set(owner, repo, path, sha string, content []byte) (string
 	}
 
 	// Write content to cache file
-	if err := os.WriteFile(fullCachePath, content, 0644); err != nil {
+	if err := os.WriteFile(fullCachePath, content, constants.FilePermSensitive); err != nil {
 		importCacheLog.Printf("Failed to write cache file: %v", err)
 		return "", err
 	}
@@ -152,7 +155,7 @@ func (c *ImportCache) ensureGitAttributes() error {
 
 	// Ensure cache root directory exists
 	cacheDir := c.GetCacheDir()
-	if err := os.MkdirAll(cacheDir, 0755); err != nil {
+	if err := os.MkdirAll(cacheDir, constants.DirPermSensitive); err != nil {
 		return err
 	}
 
@@ -164,7 +167,7 @@ func (c *ImportCache) ensureGitAttributes() error {
 * merge=ours
 `
 
-	if err := os.WriteFile(gitAttributesPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(gitAttributesPath, []byte(content), constants.FilePermPublic); err != nil {
 		return err
 	}
 

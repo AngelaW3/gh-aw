@@ -42,6 +42,36 @@ func TestJobManager_AddJob(t *testing.T) {
 			wantErr: true,
 			errMsg:  "job 'test-job' already exists",
 		},
+		{
+			name: "reusable workflow caller cannot set timeout-minutes",
+			job: &Job{
+				Name:           "call-reusable",
+				Uses:           "./.github/workflows/reusable.yml",
+				TimeoutMinutes: 10,
+			},
+			wantErr: true,
+			errMsg:  "uses a reusable workflow and cannot set timeout-minutes",
+		},
+		{
+			name: "reusable workflow caller cannot set templated timeout-minutes",
+			job: &Job{
+				Name:                     "call-reusable-templated",
+				Uses:                     "./.github/workflows/reusable.yml",
+				TimeoutMinutesExpression: "${{ inputs.timeout }}",
+			},
+			wantErr: true,
+			errMsg:  "uses a reusable workflow and cannot set timeout-minutes",
+		},
+		{
+			name: "cannot set timeout-minutes as both integer and expression",
+			job: &Job{
+				Name:                     "invalid-timeout-job",
+				TimeoutMinutes:           10,
+				TimeoutMinutesExpression: "${{ inputs.timeout }}",
+			},
+			wantErr: true,
+			errMsg:  "has timeout-minutes set as both integer",
+		},
 	}
 
 	for _, tt := range tests {
@@ -153,256 +183,66 @@ func TestJobManager_ValidateDependencies(t *testing.T) {
 	}
 }
 
-func TestJobManager_GetTopologicalOrder(t *testing.T) {
+// TestJobManager_WriteJobsYAML verifies that WriteJobsYAML correctly appends
+// the jobs section to an already-populated builder (mimicking generateWorkflowBody).
+func TestJobManager_WriteJobsYAML(t *testing.T) {
 	tests := []struct {
 		name     string
+		prefix   string
 		jobs     []*Job
 		expected []string
-		wantErr  bool
-		errMsg   string
 	}{
 		{
-			name: "no dependencies",
-			jobs: []*Job{
-				{Name: "job1", RunsOn: "ubuntu-latest"},
-				{Name: "job2", RunsOn: "ubuntu-latest"},
-			},
-			expected: []string{"job1", "job2"}, // Alphabetical order
-			wantErr:  false,
+			name:     "appends to non-empty builder",
+			prefix:   "name: \"my-workflow\"\non: issues\npermissions: {}\n\n",
+			jobs:     []*Job{},
+			expected: []string{"name: \"my-workflow\"", "jobs:"},
 		},
 		{
-			name: "linear dependencies",
-			jobs: []*Job{
-				{Name: "job1", RunsOn: "ubuntu-latest"},
-				{Name: "job2", RunsOn: "ubuntu-latest", Needs: []string{"job1"}},
-				{Name: "job3", RunsOn: "ubuntu-latest", Needs: []string{"job2"}},
-			},
-			expected: []string{"job1", "job2", "job3"},
-			wantErr:  false,
-		},
-		{
-			name: "complex dependencies",
-			jobs: []*Job{
-				{Name: "build", RunsOn: "ubuntu-latest"},
-				{Name: "test", RunsOn: "ubuntu-latest", Needs: []string{"build"}},
-				{Name: "lint", RunsOn: "ubuntu-latest", Needs: []string{"build"}},
-				{Name: "deploy", RunsOn: "ubuntu-latest", Needs: []string{"test", "lint"}},
-			},
-			expected: []string{"build", "lint", "test", "deploy"}, // build first, then lint/test (alphabetical), then deploy
-			wantErr:  false,
-		},
-		{
-			name: "cycle should error",
-			jobs: []*Job{
-				{Name: "job1", RunsOn: "ubuntu-latest", Needs: []string{"job2"}},
-				{Name: "job2", RunsOn: "ubuntu-latest", Needs: []string{"job1"}},
-			},
-			wantErr: true,
-			errMsg:  "cycle detected",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			jm := NewJobManager()
-			for _, job := range tt.jobs {
-				if err := jm.AddJob(job); err != nil {
-					t.Fatalf("Failed to add job %s: %v", job.Name, err)
-				}
-			}
-
-			result, err := jm.GetTopologicalOrder()
-			if tt.wantErr {
-				if err == nil {
-					t.Errorf("GetTopologicalOrder() expected error but got nil")
-					return
-				}
-				if !strings.Contains(err.Error(), tt.errMsg) {
-					t.Errorf("GetTopologicalOrder() error = %v, want error containing %v", err, tt.errMsg)
-				}
-			} else {
-				if err != nil {
-					t.Errorf("GetTopologicalOrder() unexpected error = %v", err)
-					return
-				}
-				if len(result) != len(tt.expected) {
-					t.Errorf("GetTopologicalOrder() length = %d, want %d", len(result), len(tt.expected))
-					return
-				}
-				for i, expected := range tt.expected {
-					if result[i] != expected {
-						t.Errorf("GetTopologicalOrder()[%d] = %s, want %s", i, result[i], expected)
-					}
-				}
-			}
-		})
-	}
-}
-
-func TestJobManager_RenderToYAML(t *testing.T) {
-	tests := []struct {
-		name     string
-		jobs     []*Job
-		expected []string // Strings that should be present in the output
-	}{
-		{
-			name: "empty job manager",
-			jobs: []*Job{},
-			expected: []string{
-				"jobs:",
-			},
-		},
-		{
-			name: "single simple job",
+			name:   "jobs follow existing header content",
+			prefix: "name: \"test\"\n",
 			jobs: []*Job{
 				{
-					Name:   "test-job",
-					RunsOn: "runs-on: ubuntu-latest",
-					Steps:  []string{"      - name: Test\n        run: echo hello\n"},
+					Name:    "build",
+					RunsOn:  "runs-on: ubuntu-latest",
+					Steps:   []string{"      - name: Build\n        run: make build\n"},
+					Outputs: map[string]string{"sha": "${{ steps.build.outputs.sha }}"},
 				},
 			},
 			expected: []string{
+				"name: \"test\"",
 				"jobs:",
-				"  test-job:",
-				"    runs-on: ubuntu-latest",
-				"    steps:",
-				"      - name: Test",
-				"        run: echo hello",
-			},
-		},
-		{
-			name: "job with dependencies",
-			jobs: []*Job{
-				{
-					Name:   "job1",
-					RunsOn: "runs-on: ubuntu-latest",
-					Needs:  []string{"job2"},
-					Steps:  []string{"      - name: Step1\n        run: echo step1\n"},
-				},
-				{
-					Name:   "job2",
-					RunsOn: "runs-on: ubuntu-latest",
-					Steps:  []string{"      - name: Step2\n        run: echo step2\n"},
-				},
-			},
-			expected: []string{
-				"jobs:",
-				"  job1:",
-				"    needs: job2",
-				"    runs-on: ubuntu-latest",
-				"  job2:",
-				"    runs-on: ubuntu-latest",
-			},
-		},
-		{
-			name: "job with multiple dependencies",
-			jobs: []*Job{
-				{
-					Name:   "deploy",
-					RunsOn: "runs-on: ubuntu-latest",
-					Needs:  []string{"build", "test"},
-					Steps:  []string{"      - name: Deploy\n        run: echo deploy\n"},
-				},
-			},
-			expected: []string{
-				"jobs:",
-				"  deploy:",
-				"    needs:",
-				"      - build",
-				"      - test",
-				"    runs-on: ubuntu-latest",
-			},
-		},
-		{
-			name: "job with if condition",
-			jobs: []*Job{
-				{
-					Name:   "conditional-job",
-					RunsOn: "runs-on: ubuntu-latest",
-					If:     "github.event_name == 'push'",
-					Steps:  []string{"      - name: Conditional Step\n        run: echo conditional\n"},
-				},
-			},
-			expected: []string{
-				"jobs:",
-				"  conditional-job:",
-				"    if: github.event_name == 'push'",
-				"    runs-on: ubuntu-latest",
-			},
-		},
-		{
-			name: "job with outputs",
-			jobs: []*Job{
-				{
-					Name:   "output-job",
-					RunsOn: "runs-on: ubuntu-latest",
-					Outputs: map[string]string{
-						"result":  "${{ steps.test.outputs.result }}",
-						"version": "${{ steps.version.outputs.version }}",
-					},
-					Steps: []string{"      - name: Generate Output\n        run: echo output\n"},
-				},
-			},
-			expected: []string{
-				"jobs:",
-				"  output-job:",
+				"  build:",
 				"    runs-on: ubuntu-latest",
 				"    outputs:",
-				"      result: ${{ steps.test.outputs.result }}",
-				"      version: ${{ steps.version.outputs.version }}",
+				"      sha: ${{ steps.build.outputs.sha }}",
+				"    steps:",
+				"      - name: Build",
+				"        run: make build",
 			},
 		},
 		{
-			name: "jobs sorted alphabetically regardless of insertion order",
+			name:   "multiple jobs appended to header - order and separators correct",
+			prefix: "on: push\n\n",
 			jobs: []*Job{
 				{
-					Name:   "zebra-job",
+					Name:   "test",
 					RunsOn: "runs-on: ubuntu-latest",
-					Steps:  []string{"      - name: Zebra\n        run: echo zebra\n"},
+					Steps:  []string{"      - name: Test\n        run: echo test\n"},
 				},
-				{
-					Name:   "alpha-job",
-					RunsOn: "runs-on: ubuntu-latest",
-					Steps:  []string{"      - name: Alpha\n        run: echo alpha\n"},
-				},
-				{
-					Name:   "charlie-job",
-					RunsOn: "runs-on: ubuntu-latest",
-					Steps:  []string{"      - name: Charlie\n        run: echo charlie\n"},
-				},
-				{
-					Name:   "beta-job",
-					RunsOn: "runs-on: ubuntu-latest",
-					Steps:  []string{"      - name: Beta\n        run: echo beta\n"},
-				},
-			},
-			expected: []string{
-				"jobs:",
-				"  alpha-job:",
-				"  beta-job:",
-				"  charlie-job:",
-				"  zebra-job:",
-			},
-		},
-		{
-			name: "job with multiple dependencies sorted alphabetically",
-			jobs: []*Job{
 				{
 					Name:   "deploy",
 					RunsOn: "runs-on: ubuntu-latest",
-					Needs:  []string{"test", "activation", "build", "lint"},
+					Needs:  []string{"test"},
 					Steps:  []string{"      - name: Deploy\n        run: echo deploy\n"},
 				},
 			},
 			expected: []string{
+				"on: push",
 				"jobs:",
 				"  deploy:",
-				"    needs:",
-				"      - activation",
-				"      - build",
-				"      - lint",
-				"      - test",
-				"    runs-on: ubuntu-latest",
+				"    needs: test",
+				"  test:",
 			},
 		},
 	}
@@ -416,11 +256,15 @@ func TestJobManager_RenderToYAML(t *testing.T) {
 				}
 			}
 
-			result := jm.RenderToYAML()
+			// Write to a builder that already has content.
+			var b strings.Builder
+			b.WriteString(tt.prefix)
+			jm.WriteJobsYAML(&b)
+			result := b.String()
 
 			for _, expected := range tt.expected {
 				if !strings.Contains(result, expected) {
-					t.Errorf("RenderToYAML() result does not contain expected string: %s\nFull result:\n%s", expected, result)
+					t.Errorf("WriteJobsYAML() result does not contain %q\nFull result:\n%s", expected, result)
 				}
 			}
 		})

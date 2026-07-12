@@ -1,4 +1,4 @@
-// This file provides helper functions for updating GitHub entities.
+// This file provides shared infrastructure for updating GitHub entities.
 //
 // This file contains shared utilities for building update entity jobs (issues,
 // pull requests, discussions, releases). These helpers extract common patterns
@@ -12,6 +12,12 @@
 //   - Share common configuration patterns (target, max, field updates)
 //   - Support two field parsing modes (key existence vs. bool value)
 //   - Enable DRY principles for update operations
+//
+// Domain-specific configuration types and parsers live in dedicated files:
+//   - update_issue.go       — UpdateIssuesConfig, parseUpdateIssuesConfig
+//   - update_discussion.go  — UpdateDiscussionsConfig, parseUpdateDiscussionsConfig
+//   - update_pull_request.go — UpdatePullRequestsConfig, parseUpdatePullRequestsConfig
+//   - update_release.go             — UpdateReleaseConfig, parseUpdateReleaseConfig
 //
 // This follows the helper file conventions documented in the developer instructions.
 // See skills/developer/SKILL.md#helper-file-conventions for details.
@@ -40,12 +46,18 @@
 //     body: null     # Can update body (key exists)
 //     ```
 //
-//  2. **Bool Value Mode** (for pull requests):
-//     Fields are enabled based on explicit boolean values:
+//  2. **Bool Value Mode** (for body/footer fields in all entities):
+//     Fields are enabled based on explicit boolean values.
+//     Special case: null values are treated as true for backward compatibility:
 //     ```yaml
+//     update-issue:
+//       body: true     # Explicitly enable body updates
+//       body: false    # Explicitly disable body updates
+//       body: null     # Treated as true (backward compatibility)
+//       body:          # Same as null, treated as true
 //     update-pull-request:
-//     title: true    # Can update title
-//     body: false    # Cannot update body
+//       title: true    # Can update title
+//       body: false    # Cannot update body
 //     ```
 //
 // # When to Use vs Alternatives
@@ -113,7 +125,6 @@ type UpdateEntityJobBuilder struct {
 // parseUpdateEntityConfig is a generic function to parse update entity configurations
 func (c *Compiler) parseUpdateEntityConfig(outputMap map[string]any, params UpdateEntityJobParams, logger *logger.Logger, parseSpecificFields func(map[string]any, *UpdateEntityConfig)) *UpdateEntityConfig {
 	if configData, exists := outputMap[params.ConfigKey]; exists {
-		updateEntityHelpersLog.Printf("Parsing %s configuration", params.ConfigKey)
 		logger.Printf("Parsing %s configuration", params.ConfigKey)
 		config := &UpdateEntityConfig{}
 
@@ -121,8 +132,7 @@ func (c *Compiler) parseUpdateEntityConfig(outputMap map[string]any, params Upda
 			// Parse target config (target, target-repo) with validation
 			targetConfig, isInvalid := ParseTargetConfig(configMap)
 			if isInvalid {
-				updateEntityHelpersLog.Printf("Invalid target-repo configuration for %s", params.ConfigKey)
-				logger.Print("Invalid target-repo configuration")
+				logger.Printf("Invalid target-repo configuration for %s", params.ConfigKey)
 				return nil
 			}
 			config.SafeOutputTargetConfig = targetConfig
@@ -137,7 +147,7 @@ func (c *Compiler) parseUpdateEntityConfig(outputMap map[string]any, params Upda
 			c.parseBaseSafeOutputConfig(configMap, &config.BaseSafeOutputConfig, 1)
 		} else {
 			// If configData is nil or not a map, still set the default max
-			config.Max = 1
+			config.Max = defaultIntStr(1)
 		}
 
 		return config
@@ -194,9 +204,14 @@ const (
 	// FieldParsingKeyExistence mode: Field presence (even if nil) indicates it can be updated
 	// Used by update-issue and update-discussion
 	FieldParsingKeyExistence FieldParsingMode = iota
-	// FieldParsingBoolValue mode: Field's boolean value determines if it can be updated
-	// Used by update-pull-request (defaults to true if nil)
+	// FieldParsingBoolValue mode: Field's boolean value determines if it can be updated.
+	// Special case: nil values are treated as true for backward compatibility.
+	// Used by body/footer fields in all update entities.
 	FieldParsingBoolValue
+	// FieldParsingTemplatableBool mode: Field accepts a literal boolean or a GitHub Actions
+	// expression string (e.g. "${{ inputs.show-footer }}"). The parsed value is stored as a
+	// *string in the StringDest field of UpdateEntityFieldSpec.
+	FieldParsingTemplatableBool
 )
 
 // parseUpdateEntityBoolField is a generic helper that parses boolean fields from config maps
@@ -212,7 +227,9 @@ const (
 //
 // Behavior by mode:
 //   - FieldParsingKeyExistence: Returns new(bool) if key exists, nil otherwise
-//   - FieldParsingBoolValue: Returns &boolValue if key exists and is bool, nil otherwise
+//   - FieldParsingBoolValue: Returns &boolValue if key exists and is bool.
+//     Special case: if key exists with nil value (e.g., body: null), returns &true
+//     for backward compatibility. Returns nil for other non-bool values (invalid config).
 func parseUpdateEntityBoolField(configMap map[string]any, fieldName string, mode FieldParsingMode) *bool {
 	if configMap == nil {
 		return nil
@@ -233,7 +250,13 @@ func parseUpdateEntityBoolField(configMap map[string]any, fieldName string, mode
 		if boolVal, ok := val.(bool); ok {
 			return &boolVal
 		}
-		// If present but not a bool (e.g., null), return nil (no explicit setting)
+		// If value is explicitly nil (not a bool), treat as true (explicit enablement)
+		// This maintains backward compatibility where body: null enables the field
+		if val == nil {
+			trueVal := true
+			return &trueVal
+		}
+		// For other non-bool values (like strings), return nil (invalid config)
 		return nil
 
 	default:
@@ -241,11 +264,34 @@ func parseUpdateEntityBoolField(configMap map[string]any, fieldName string, mode
 	}
 }
 
+// parseUpdateEntityStringBoolField parses a FieldParsingTemplatableBool field from a config map.
+// It pre-processes the value to normalise literal booleans to strings, then returns the value
+// as *string.  Returns nil when the field is absent.
+func parseUpdateEntityStringBoolField(configMap map[string]any, fieldName string, debugLog *logger.Logger) *string {
+	if configMap == nil {
+		return nil
+	}
+	if _, exists := configMap[fieldName]; !exists {
+		return nil
+	}
+	if err := preprocessBoolFieldAsString(configMap, fieldName, debugLog); err != nil {
+		if debugLog != nil {
+			debugLog.Printf("Invalid %s value: %v", fieldName, err)
+		}
+		return nil
+	}
+	if strVal, ok := configMap[fieldName].(string); ok {
+		return &strVal
+	}
+	return nil
+}
+
 // UpdateEntityFieldSpec defines a boolean field to be parsed from config
 type UpdateEntityFieldSpec struct {
-	Name string           // Field name in config (e.g., "title", "body", "status")
-	Mode FieldParsingMode // Parsing mode for this field
-	Dest **bool           // Pointer to the destination field in the config struct
+	Name       string           // Field name in config (e.g., "title", "body", "status")
+	Mode       FieldParsingMode // Parsing mode for this field
+	Dest       **bool           // Pointer to the destination field (used with FieldParsingKeyExistence / FieldParsingBoolValue)
+	StringDest **string         // Pointer to the destination string field (used with FieldParsingTemplatableBool)
 }
 
 // UpdateEntityParseOptions holds options for parsing entity-specific configuration
@@ -277,6 +323,8 @@ func (c *Compiler) parseUpdateEntityConfigWithFields(
 	outputMap map[string]any,
 	opts UpdateEntityParseOptions,
 ) (*UpdateEntityConfig, map[string]any) {
+	updateEntityHelpersLog.Printf("Parsing update entity config with fields: entity=%s, config_key=%s, fields=%d", opts.EntityType, opts.ConfigKey, len(opts.Fields))
+
 	// Parse base configuration using helper
 	baseConfig, configMap := c.parseUpdateEntityBase(
 		outputMap,
@@ -290,7 +338,15 @@ func (c *Compiler) parseUpdateEntityConfigWithFields(
 
 	// Parse entity-specific bool fields according to specs
 	for _, field := range opts.Fields {
-		*field.Dest = parseUpdateEntityBoolField(configMap, field.Name, field.Mode)
+		if field.Mode == FieldParsingTemplatableBool {
+			if field.StringDest != nil {
+				*field.StringDest = parseUpdateEntityStringBoolField(configMap, field.Name, opts.Logger)
+			}
+		} else {
+			if field.Dest != nil {
+				*field.Dest = parseUpdateEntityBoolField(configMap, field.Name, field.Mode)
+			}
+		}
 	}
 
 	// Call custom parser if provided (e.g., for AllowedLabels in discussions)
@@ -298,6 +354,7 @@ func (c *Compiler) parseUpdateEntityConfigWithFields(
 		opts.CustomParser(configMap)
 	}
 
+	updateEntityHelpersLog.Printf("Completed parsing update entity config: entity=%s", opts.EntityType)
 	return baseConfig, configMap
 }
 

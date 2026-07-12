@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -48,7 +49,7 @@ func (g *ToolGraph) AddSequence(tools []string) {
 	}
 
 	// Add transitions between consecutive tools
-	for i := 0; i < len(tools)-1; i++ {
+	for i := range len(tools) - 1 {
 		from := tools[i]
 		to := tools[i+1]
 		key := fmt.Sprintf("%s->%s", from, to)
@@ -132,14 +133,27 @@ func (g *ToolGraph) GenerateMermaidGraph() string {
 	}
 
 	// Sort transitions by count (descending) for better visualization
-	sort.Slice(transitions, func(i, j int) bool {
-		if transitions[i].Count != transitions[j].Count {
-			return transitions[i].Count > transitions[j].Count
+	slices.SortFunc(transitions, func(a, b ToolTransition) int {
+		if a.Count != b.Count {
+			if a.Count > b.Count {
+				return -1
+			}
+			return 1
 		}
-		if transitions[i].From != transitions[j].From {
-			return transitions[i].From < transitions[j].From
+		if a.From != b.From {
+			if a.From < b.From {
+				return -1
+			}
+			return 1
 		}
-		return transitions[i].To < transitions[j].To
+		switch {
+		case a.To < b.To:
+			return -1
+		case a.To > b.To:
+			return 1
+		default:
+			return 0
+		}
 	})
 
 	for _, transition := range transitions {
@@ -156,49 +170,6 @@ func (g *ToolGraph) GenerateMermaidGraph() string {
 	}
 
 	sb.WriteString("```\n")
-	return sb.String()
-}
-
-// GetSummary returns a summary of the tool graph
-func (g *ToolGraph) GetSummary() string {
-	if len(g.Tools) == 0 {
-		return "No tool sequences found in the logs."
-	}
-
-	var sb strings.Builder
-	sb.WriteString("🔄 Tool Sequence Graph Summary\n")
-	fmt.Fprintf(&sb, "   • %d unique tools\n", len(g.Tools))
-	fmt.Fprintf(&sb, "   • %d tool transitions\n", len(g.Transitions))
-	fmt.Fprintf(&sb, "   • %d sequences analyzed\n", len(g.sequences))
-
-	// Find most common transitions
-	if len(g.Transitions) > 0 {
-		var topTransitions []ToolTransition
-		for key, count := range g.Transitions {
-			parts := strings.Split(key, "->")
-			if len(parts) == 2 {
-				topTransitions = append(topTransitions, ToolTransition{
-					From:  parts[0],
-					To:    parts[1],
-					Count: count,
-				})
-			}
-		}
-
-		sort.Slice(topTransitions, func(i, j int) bool {
-			return topTransitions[i].Count > topTransitions[j].Count
-		})
-
-		sb.WriteString("\nMost common tool transitions:\n")
-		for i, transition := range topTransitions {
-			if i >= 5 { // Show top 5
-				break
-			}
-			fmt.Fprintf(&sb, "   %d. %s → %s (%dx)\n",
-				i+1, transition.From, transition.To, transition.Count)
-		}
-	}
-
 	return sb.String()
 }
 
@@ -228,7 +199,7 @@ func generateToolGraph(processedRuns []ProcessedRun, verbose bool) {
 
 	// Generate and display Mermaid graph only
 	mermaidGraph := graph.GenerateMermaidGraph()
-	fmt.Println(mermaidGraph)
+	fmt.Fprintln(os.Stdout, mermaidGraph)
 }
 
 // extractToolSequencesFromRun extracts tool call sequences from a single run
@@ -260,7 +231,7 @@ func extractToolSequencesFromRun(run ProcessedRun, verbose bool) [][]string {
 		var tools []string
 		for _, toolCall := range metrics.ToolCalls {
 			// Add each tool based on its call count to approximate sequence
-			for i := 0; i < toolCall.CallCount; i++ {
+			for range toolCall.CallCount {
 				tools = append(tools, toolCall.Name)
 			}
 		}

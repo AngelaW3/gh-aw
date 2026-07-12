@@ -157,16 +157,14 @@ func TestClaudeEngine_ParseLogMetrics_WithDuration(t *testing.T) {
 		t.Fatalf("Expected 2 tool calls, got %d", len(metrics.ToolCalls))
 	}
 
-	// Check that both tools have duration set (from total workflow duration)
+	// Check that tools do NOT have duration set from total workflow duration.
+	// Claude logs provide duration_ms as the total job time, not per-tool timing.
+	// Assigning total job time as per-tool MaxDuration is misleading, so MaxDuration
+	// should remain 0 (displayed as N/A) for tools without individual call timing.
 	for _, toolCall := range metrics.ToolCalls {
-		if toolCall.MaxDuration == 0 {
-			t.Errorf("Tool %s should have duration set, but MaxDuration is 0", toolCall.Name)
-		}
-		// Duration should be 2.5 seconds (2500ms)
-		expectedDuration := 2500 * 1000000 // 2.5s in nanoseconds
-		if int64(toolCall.MaxDuration) != int64(expectedDuration) {
-			t.Errorf("Tool %s expected duration %d ns, got %d ns",
-				toolCall.Name, expectedDuration, int64(toolCall.MaxDuration))
+		if toolCall.MaxDuration != 0 {
+			t.Errorf("Tool %s should have MaxDuration=0 (no per-call timing), but got %d ns",
+				toolCall.Name, int64(toolCall.MaxDuration))
 		}
 	}
 
@@ -181,6 +179,38 @@ func TestClaudeEngine_ParseLogMetrics_WithDuration(t *testing.T) {
 	}
 	if !toolNames["github_search_issues"] {
 		t.Error("Expected github tool to be named 'github_search_issues'")
+	}
+}
+
+func TestClaudeEngine_ParseLogMetrics_BashWithoutCommandUsesFallbackName(t *testing.T) {
+	engine := NewClaudeEngine()
+
+	claudeLog := `[
+  {
+    "type": "assistant",
+    "message": {
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "tool_123",
+          "name": "Bash",
+          "input": {
+            "note": "no command field present"
+          }
+        }
+      ]
+    }
+  }
+]`
+
+	metrics := engine.ParseLogMetrics(claudeLog, false)
+
+	if len(metrics.ToolCalls) != 1 {
+		t.Fatalf("Expected 1 tool call, got %d", len(metrics.ToolCalls))
+	}
+
+	if metrics.ToolCalls[0].Name != "bash" {
+		t.Errorf("Expected fallback bash tool name 'bash', got %q", metrics.ToolCalls[0].Name)
 	}
 }
 

@@ -1,16 +1,21 @@
 ---
+private: true
+emoji: "📅"
 description: Creates a narrative chronicle of daily repository activity including commits, PRs, issues, and discussions
 on:
   schedule:
-    - cron: "0 16 * * 1-5"  # 8 AM PST (4 PM UTC), weekdays only
+    - cron: "daily around 16:00 on weekdays"  # ~8 AM PST (4 PM UTC), weekdays only
   workflow_dispatch:
 permissions:
   contents: read
   issues: read
   pull-requests: read
   discussions: read
+  copilot-requests: write
 tracker-id: daily-repo-chronicle
-engine: copilot
+engine:
+  id: copilot
+  copilot-sdk: true
 
 timeout-minutes: 45
 
@@ -22,23 +27,33 @@ network:
 sandbox:
   agent: awf  # Firewall enabled (migrated from network.firewall)
 tools:
+  cli-proxy: true
   edit:
   bash:
     - "*"
   github:
+    mode: gh-proxy
     toolsets:
       - default
       - discussions
 safe-outputs:
   upload-asset:
+    max: 3
+    allowed-exts: [.png, .jpg, .jpeg, .svg]
   create-discussion:
     expires: 3d
+    category: "announcements"
     title-prefix: "📰 "
     close-older-discussions: true
 imports:
-  - shared/mood.md
-  - shared/reporting.md
+  - uses: shared/daily-audit-base.md
+    with:
+      title-prefix: "[repo-chronicle] "
+      expires: 3d
   - shared/trends.md
+  - shared/otlp.md
+features:
+  gh-aw-detection: true
 ---
 
 {{#runtime-import? .github/shared-instructions.md}}
@@ -113,15 +128,15 @@ Generate exactly **2 high-quality trend charts**:
 
 **Phase 4: Upload Charts**
 
-1. Upload both charts using the `upload asset` tool
-2. Collect the returned URLs for embedding in the discussion
+1. Upload both charts using the `upload_asset` tool
+2. Collect the returned asset URLs for embedding in the discussion
 
 **Phase 5: Embed Charts in Discussion**
 
 Include the charts in your newspaper-style report with this structure:
 
 ```markdown
-## 📈 THE NUMBERS - Visualized
+### 📈 THE NUMBERS - Visualized
 
 ### Issues & Pull Requests Activity
 ![Issues and PR Trends](URL_FROM_UPLOAD_ASSET_CHART_1)
@@ -151,54 +166,6 @@ If insufficient data is available (less than 7 days):
 - Consider using a bar chart instead of line chart for very sparse data
 
 ---
-
-## 📝 Report Formatting Guidelines
-
-**CRITICAL**: Follow these formatting guidelines to create well-structured, readable reports:
-
-### 1. Header Levels
-**Use h3 (###) or lower for all headers in your report to maintain proper document hierarchy.**
-
-The discussion title serves as h1, so all content headers should start at h3:
-- Use `###` for main sections (e.g., "### 🗞️ Headline News", "### 📊 Development Desk")
-- Use `####` for subsections (e.g., "#### Featured Story", "#### Notable Commits")
-- Never use `##` (h2) or `#` (h1) in the report body
-
-### 2. Progressive Disclosure
-**Wrap long sections in `<details><summary><b>Section Name</b></summary>` tags to improve readability and reduce scrolling.**
-
-Use collapsible sections for:
-- Detailed commit lists and changelogs
-- Full PR descriptions and review discussions
-- Complete issue activity logs
-- Verbose contributor statistics
-
-Example:
-```markdown
-<details>
-<summary><b>Full Activity Details</b></summary>
-
-[Long detailed content here...]
-
-</details>
-```
-
-### 3. Report Structure Pattern
-
-Your report should follow this structure for optimal readability:
-
-1. **Brief Daily Summary** (always visible): 1-2 paragraph headline news overview
-2. **Key Highlights and Metrics** (always visible): Quick stats, top contributors, notable trends
-3. **Detailed Commit/PR/Issue Activity** (in `<details>` tags): Per-contributor breakdowns, full PR lists, commit histories
-4. **Notable Changes or Trends** (always visible): Significant insights, emerging patterns, editorial commentary
-
-### Design Principles
-
-Create reports that:
-- **Build trust through clarity**: Most important info (headline news, key metrics) immediately visible
-- **Exceed expectations**: Add helpful context, trends, comparisons to previous days
-- **Create delight**: Use progressive disclosure to reduce overwhelm for detailed data
-- **Maintain consistency**: Follow the same patterns as other reporting workflows
 
 ---
 
@@ -275,3 +242,5 @@ Transform the last 24 hours of repository activity into a compelling narrative t
 4. If there's no activity, write a "Quiet Day" edition acknowledging the calm.
 
 Remember: You're a newspaper editor, not a bot. Make it engaging! 📰
+
+{{#runtime-import shared/noop-reminder.md}}

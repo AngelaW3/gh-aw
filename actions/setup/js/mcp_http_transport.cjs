@@ -27,6 +27,7 @@ moduleLogger.debug("Module is being loaded");
 const http = require("http");
 const { randomUUID } = require("crypto");
 const { createServer, registerTool, handleRequest } = require("./mcp_server_core.cjs");
+const { ERR_SYSTEM } = require("./error_codes.cjs");
 
 /**
  * Simple MCP Server wrapper that provides a class-like interface
@@ -40,11 +41,12 @@ class MCPServer {
    * @param {Object} [options] - Server options
    * @param {Object} [options.capabilities] - Server capabilities
    * @param {string} [options.logDir] - Log directory path
+   * @param {(toolName: string, args: any) => any} [options.normalizeArguments] - Optional tool argument normalizer
    */
   constructor(serverInfo, options = {}) {
     // Extract logDir for createServer, keep capabilities for this class
-    const { capabilities, logDir } = options;
-    this._coreServer = createServer(serverInfo, { logDir });
+    const { capabilities, logDir, normalizeArguments } = options;
+    this._coreServer = createServer(serverInfo, { logDir, normalizeArguments });
     this.serverInfo = serverInfo;
     this.capabilities = capabilities || { tools: {} };
     this.tools = new Map();
@@ -140,7 +142,7 @@ class MCPHTTPTransport {
     const logger = createLogger("MCPHTTPTransport");
     logger.debug(`Called, started=${this.started}`);
     if (this.started) {
-      throw new Error("Transport already started");
+      throw new Error(`${ERR_SYSTEM}: Transport already started`);
     }
     this.started = true;
     logger.debug("Set started=true");

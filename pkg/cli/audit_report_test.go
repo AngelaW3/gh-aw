@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -20,23 +21,22 @@ import (
 // createTestProcessedRun creates a test ProcessedRun with customizable parameters
 func createTestProcessedRun(opts ...func(*ProcessedRun)) ProcessedRun {
 	run := WorkflowRun{
-		DatabaseID:    123456,
-		WorkflowName:  "Test Workflow",
-		Status:        "completed",
-		Conclusion:    "success",
-		CreatedAt:     time.Date(2024, 1, 1, 10, 0, 0, 0, time.UTC),
-		StartedAt:     time.Date(2024, 1, 1, 10, 0, 30, 0, time.UTC),
-		UpdatedAt:     time.Date(2024, 1, 1, 10, 5, 0, 0, time.UTC),
-		Duration:      4*time.Minute + 30*time.Second,
-		Event:         "push",
-		HeadBranch:    "main",
-		URL:           "https://github.com/org/repo/actions/runs/123456",
-		TokenUsage:    1500,
-		EstimatedCost: 0.025,
-		Turns:         5,
-		ErrorCount:    0,
-		WarningCount:  0,
-		LogsPath:      "/tmp/test-logs",
+		DatabaseID:   123456,
+		WorkflowName: "Test Workflow",
+		Status:       "completed",
+		Conclusion:   "success",
+		CreatedAt:    time.Date(2024, 1, 1, 10, 0, 0, 0, time.UTC),
+		StartedAt:    time.Date(2024, 1, 1, 10, 0, 30, 0, time.UTC),
+		UpdatedAt:    time.Date(2024, 1, 1, 10, 5, 0, 0, time.UTC),
+		Duration:     4*time.Minute + 30*time.Second,
+		Event:        "push",
+		HeadBranch:   "main",
+		URL:          "https://github.com/org/repo/actions/runs/123456",
+		TokenUsage:   1500,
+		Turns:        5,
+		ErrorCount:   0,
+		WarningCount: 0,
+		LogsPath:     "/tmp/test-logs",
 	}
 
 	processedRun := ProcessedRun{
@@ -99,7 +99,6 @@ func TestGenerateFindings(t *testing.T) {
 		processedRun  ProcessedRun
 		metrics       MetricsData
 		errors        []ErrorInfo
-		warnings      []ErrorInfo
 		expectedCount int
 		checkFindings func(t *testing.T, findings []Finding)
 	}{
@@ -111,14 +110,12 @@ func TestGenerateFindings(t *testing.T) {
 				return pr
 			}(),
 			metrics: MetricsData{
-				TokenUsage:    1000,
-				EstimatedCost: 0.01,
-				Turns:         3,
-				ErrorCount:    0,
-				WarningCount:  0,
+				TokenUsage:   1000,
+				Turns:        3,
+				ErrorCount:   0,
+				WarningCount: 0,
 			},
 			errors:        []ErrorInfo{},
-			warnings:      []ErrorInfo{},
 			expectedCount: 1, // Should have success finding
 			checkFindings: func(t *testing.T, findings []Finding) {
 				assertFindingExists(t, findings, "success", "info",
@@ -133,20 +130,146 @@ func TestGenerateFindings(t *testing.T) {
 				return pr
 			}(),
 			metrics: MetricsData{
-				TokenUsage:    1000,
-				EstimatedCost: 0.01,
-				Turns:         3,
-				ErrorCount:    2,
-				WarningCount:  0,
+				TokenUsage:   1000,
+				Turns:        3,
+				ErrorCount:   2,
+				WarningCount: 0,
 			},
 			errors:        []ErrorInfo{{Type: "error", Message: "Test error"}},
-			warnings:      []ErrorInfo{},
 			expectedCount: 1, // Should have failure finding
 			checkFindings: func(t *testing.T, findings []Finding) {
 				finding := findFindingByCategory(findings, "error")
 				require.NotNil(t, finding, "Failed workflow should generate an error finding")
 				assert.Equal(t, "critical", finding.Severity, "Error finding should have critical severity")
 				assert.Contains(t, finding.Title, "Failed", "Error finding should have 'Failed' in title")
+				assert.Contains(t, finding.Description, "Test error", "Error finding description should include the first error message")
+			},
+		},
+		{
+			name: "failed workflow with very long error message truncates in description",
+			processedRun: func() ProcessedRun {
+				pr := createTestProcessedRun()
+				pr.Run.Conclusion = "failure"
+				return pr
+			}(),
+			metrics:       MetricsData{ErrorCount: 1},
+			errors:        []ErrorInfo{{Type: "step_failure", Message: strings.Repeat("x", 500)}},
+			expectedCount: 1,
+			checkFindings: func(t *testing.T, findings []Finding) {
+				finding := findFindingByCategory(findings, "error")
+				require.NotNil(t, finding, "Should generate an error finding")
+				assert.LessOrEqual(t, len(finding.Description), 300, "Description should be truncated for long error messages")
+				assert.True(t, strings.HasSuffix(finding.Description, "..."), "Truncated description should end with ellipsis")
+			},
+		},
+		{
+			name: "failed workflow without errors surfaces no message in description",
+			processedRun: func() ProcessedRun {
+				pr := createTestProcessedRun()
+				pr.Run.Conclusion = "failure"
+				return pr
+			}(),
+			metrics: MetricsData{
+				ErrorCount: 1,
+			},
+			errors:        []ErrorInfo{},
+			expectedCount: 1,
+			checkFindings: func(t *testing.T, findings []Finding) {
+				finding := findFindingByCategory(findings, "error")
+				require.NotNil(t, finding, "Failed workflow should generate an error finding")
+				assert.Equal(t, "critical", finding.Severity, "Error finding should have critical severity")
+				assert.Equal(t, "Workflow 'Test Workflow' failed with 1 error(s)", finding.Description,
+					"Description should match standard format without error message suffix when no errors available")
+			},
+		},
+		{
+			name: "failed workflow uses actual error count not stale metrics.ErrorCount",
+			processedRun: func() ProcessedRun {
+				pr := createTestProcessedRun()
+				pr.Run.Conclusion = "failure"
+				return pr
+			}(),
+			metrics: MetricsData{
+				ErrorCount: 0, // metrics are wrong / stale — should not be used when errors slice is populated
+			},
+			errors: []ErrorInfo{
+				{Type: "step_failure", Message: "##[error]Process completed with exit code 1."},
+				{Type: "step_failure", Message: "##[error]Process completed with exit code 1."},
+			},
+			expectedCount: 1,
+			checkFindings: func(t *testing.T, findings []Finding) {
+				finding := findFindingByCategory(findings, "error")
+				require.NotNil(t, finding, "Failed workflow should generate an error finding")
+				assert.Equal(t, "critical", finding.Severity, "Error finding should have critical severity")
+				assert.Contains(t, finding.Description, "2 error(s)",
+					"Description should reflect the actual number of errors, not metrics.ErrorCount")
+				assert.NotContains(t, finding.Description, "0 error(s)",
+					"Description must not show 0 errors when the errors slice is non-empty")
+			},
+		},
+		{
+			name: "failed workflow with zero errors and no error details uses pre-activation message",
+			processedRun: func() ProcessedRun {
+				pr := createTestProcessedRun()
+				pr.Run.Conclusion = "failure"
+				return pr
+			}(),
+			metrics: MetricsData{
+				ErrorCount: 0, // no errors extracted — logs were not available
+			},
+			errors:        []ErrorInfo{},
+			expectedCount: 1,
+			checkFindings: func(t *testing.T, findings []Finding) {
+				finding := findFindingByCategory(findings, "error")
+				require.NotNil(t, finding, "Failed workflow should still generate an error finding")
+				assert.Equal(t, "critical", finding.Severity, "Error finding should have critical severity")
+				assert.Contains(t, finding.Description, "before agent activation",
+					"Description should indicate pre-activation failure when no logs are available")
+				assert.Contains(t, finding.Description, "no error logs",
+					"Description should mention that no error logs were available")
+				assert.NotContains(t, finding.Description, "0 error(s)",
+					"Description must not produce the contradictory 'failed with 0 error(s)' message")
+			},
+		},
+		{
+			name: "failed workflow with agent job failure and no telemetry uses post-activation message",
+			processedRun: func() ProcessedRun {
+				pr := createTestProcessedRun()
+				pr.Run.Conclusion = "failure"
+				pr.JobDetails = []JobInfoWithDuration{
+					{
+						JobInfo: JobInfo{
+							Name:       "activation",
+							Status:     "completed",
+							Conclusion: "success",
+						},
+						Duration: 37 * time.Second,
+					},
+					{
+						JobInfo: JobInfo{
+							Name:       "agent",
+							Status:     "completed",
+							Conclusion: "failure",
+						},
+						Duration: 2 * time.Minute,
+					},
+				}
+				return pr
+			}(),
+			metrics: MetricsData{
+				ErrorCount: 0,
+			},
+			errors:        []ErrorInfo{},
+			expectedCount: 1,
+			checkFindings: func(t *testing.T, findings []Finding) {
+				finding := findFindingByCategory(findings, "error")
+				require.NotNil(t, finding, "Failed workflow should still generate an error finding")
+				assert.Contains(t, finding.Description, "after agent activation",
+					"Description should indicate post-activation failure when agent job ran")
+				assert.Contains(t, finding.Description, "ran for 2.0m before failing",
+					"Description should include agent job runtime before failure")
+				assert.Contains(t, finding.Description, "no agent telemetry was available to analyze",
+					"Description should explain why no error details were available")
 			},
 		},
 		{
@@ -160,45 +283,10 @@ func TestGenerateFindings(t *testing.T) {
 				Turns: 20,
 			},
 			errors:        []ErrorInfo{},
-			warnings:      []ErrorInfo{},
 			expectedCount: 1, // Timeout finding
 			checkFindings: func(t *testing.T, findings []Finding) {
 				assertFindingContains(t, findings, "performance", "Timeout",
 					"Timed out workflow should generate a timeout finding")
-			},
-		},
-		{
-			name: "high cost workflow",
-			processedRun: func() ProcessedRun {
-				return createTestProcessedRun()
-			}(),
-			metrics: MetricsData{
-				EstimatedCost: 1.50, // > 1.0 threshold
-				Turns:         5,
-			},
-			errors:        []ErrorInfo{},
-			warnings:      []ErrorInfo{},
-			expectedCount: 1, // High cost finding
-			checkFindings: func(t *testing.T, findings []Finding) {
-				assertFindingExists(t, findings, "cost", "high",
-					"High cost workflow should generate a high cost finding")
-			},
-		},
-		{
-			name: "moderate cost workflow",
-			processedRun: func() ProcessedRun {
-				return createTestProcessedRun()
-			}(),
-			metrics: MetricsData{
-				EstimatedCost: 0.75, // Between 0.5 and 1.0
-				Turns:         5,
-			},
-			errors:        []ErrorInfo{},
-			warnings:      []ErrorInfo{},
-			expectedCount: 1, // Moderate cost finding
-			checkFindings: func(t *testing.T, findings []Finding) {
-				assertFindingExists(t, findings, "cost", "medium",
-					"Moderate cost workflow should generate a medium cost finding")
 			},
 		},
 		{
@@ -210,8 +298,7 @@ func TestGenerateFindings(t *testing.T) {
 				TokenUsage: 60000, // > 50000 threshold
 				Turns:      5,
 			},
-			errors:   []ErrorInfo{},
-			warnings: []ErrorInfo{},
+			errors: []ErrorInfo{},
 			checkFindings: func(t *testing.T, findings []Finding) {
 				assertFindingContains(t, findings, "performance", "Token Usage",
 					"High token usage should generate a performance finding")
@@ -225,8 +312,7 @@ func TestGenerateFindings(t *testing.T) {
 			metrics: MetricsData{
 				Turns: 15, // > 10 threshold
 			},
-			errors:   []ErrorInfo{},
-			warnings: []ErrorInfo{},
+			errors: []ErrorInfo{},
 			checkFindings: func(t *testing.T, findings []Finding) {
 				assertFindingContains(t, findings, "performance", "Iterations",
 					"Many iterations should generate a performance finding")
@@ -249,7 +335,6 @@ func TestGenerateFindings(t *testing.T) {
 				{Type: "error", Message: "Error 5"},
 				{Type: "error", Message: "Error 6"},
 			},
-			warnings: []ErrorInfo{},
 			checkFindings: func(t *testing.T, findings []Finding) {
 				assertFindingContains(t, findings, "error", "Multiple Errors",
 					"Multiple errors should generate an error finding")
@@ -267,8 +352,7 @@ func TestGenerateFindings(t *testing.T) {
 			metrics: MetricsData{
 				Turns: 5,
 			},
-			errors:   []ErrorInfo{},
-			warnings: []ErrorInfo{},
+			errors: []ErrorInfo{},
 			checkFindings: func(t *testing.T, findings []Finding) {
 				assertFindingContains(t, findings, "tooling", "MCP Server",
 					"MCP server failures should generate a tooling finding")
@@ -287,8 +371,7 @@ func TestGenerateFindings(t *testing.T) {
 			metrics: MetricsData{
 				Turns: 5,
 			},
-			errors:   []ErrorInfo{},
-			warnings: []ErrorInfo{},
+			errors: []ErrorInfo{},
 			checkFindings: func(t *testing.T, findings []Finding) {
 				assertFindingContains(t, findings, "tooling", "Tools Not Available",
 					"Missing tools should generate a tooling finding")
@@ -308,8 +391,7 @@ func TestGenerateFindings(t *testing.T) {
 			metrics: MetricsData{
 				Turns: 5,
 			},
-			errors:   []ErrorInfo{},
-			warnings: []ErrorInfo{},
+			errors: []ErrorInfo{},
 			checkFindings: func(t *testing.T, findings []Finding) {
 				assertFindingContains(t, findings, "network", "Blocked",
 					"Firewall blocked requests should generate a network finding")
@@ -319,7 +401,7 @@ func TestGenerateFindings(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			findings := generateFindings(tt.processedRun, tt.metrics, tt.errors, tt.warnings)
+			findings := generateFindings(tt.processedRun, tt.metrics, tt.errors)
 
 			if tt.expectedCount > 0 {
 				assert.GreaterOrEqual(t, len(findings), tt.expectedCount,
@@ -368,25 +450,6 @@ func TestGenerateRecommendations(t *testing.T) {
 			checkRecommendations: func(t *testing.T, recs []Recommendation) {
 				assertRecommendationExists(t, recs, "high", "error logs",
 					"Critical findings should generate high priority review recommendation")
-			},
-		},
-		{
-			name:         "high cost findings generate optimization recommendation",
-			processedRun: createTestProcessedRun(),
-			metrics:      MetricsData{EstimatedCost: 1.5},
-			findings: []Finding{
-				{Category: "cost", Severity: "high", Title: "High Cost"},
-			},
-			expectedMinCount: 1,
-			checkRecommendations: func(t *testing.T, recs []Recommendation) {
-				found := false
-				for _, r := range recs {
-					if strings.Contains(r.Action, "Optimize") || strings.Contains(r.Action, "prompt") {
-						found = true
-						break
-					}
-				}
-				assert.True(t, found, "High cost findings should generate optimization recommendation")
 			},
 		},
 		{
@@ -489,184 +552,6 @@ func TestGenerateRecommendations(t *testing.T) {
 	}
 }
 
-func TestGenerateFailureAnalysis(t *testing.T) {
-	tests := []struct {
-		name          string
-		processedRun  ProcessedRun
-		errors        []ErrorInfo
-		checkAnalysis func(t *testing.T, analysis *FailureAnalysis)
-	}{
-		{
-			name: "basic failure analysis",
-			processedRun: func() ProcessedRun {
-				pr := createTestProcessedRun()
-				pr.Run.Conclusion = "failure"
-				return pr
-			}(),
-			errors: []ErrorInfo{},
-			checkAnalysis: func(t *testing.T, analysis *FailureAnalysis) {
-				assert.Equal(t, "failure", analysis.PrimaryFailure,
-					"Primary failure should match workflow conclusion")
-			},
-		},
-		{
-			name: "failure with failed jobs",
-			processedRun: func() ProcessedRun {
-				pr := createTestProcessedRun()
-				pr.Run.Conclusion = "failure"
-				pr.JobDetails = []JobInfoWithDuration{
-					{JobInfo: JobInfo{Name: "build", Conclusion: "success"}},
-					{JobInfo: JobInfo{Name: "test", Conclusion: "failure"}},
-					{JobInfo: JobInfo{Name: "deploy", Conclusion: "cancelled"}},
-				}
-				return pr
-			}(),
-			errors: []ErrorInfo{},
-			checkAnalysis: func(t *testing.T, analysis *FailureAnalysis) {
-				assert.Len(t, analysis.FailedJobs, 2,
-					"Should have 2 failed jobs (failure and cancelled)")
-			},
-		},
-		{
-			name: "failure with single error",
-			processedRun: func() ProcessedRun {
-				pr := createTestProcessedRun()
-				pr.Run.Conclusion = "failure"
-				return pr
-			}(),
-			errors: []ErrorInfo{
-				{Type: "error", Message: "Build failed"},
-			},
-			checkAnalysis: func(t *testing.T, analysis *FailureAnalysis) {
-				assert.Equal(t, "Build failed", analysis.ErrorSummary,
-					"Error summary should contain single error message")
-			},
-		},
-		{
-			name: "failure with multiple errors",
-			processedRun: func() ProcessedRun {
-				pr := createTestProcessedRun()
-				pr.Run.Conclusion = "failure"
-				return pr
-			}(),
-			errors: []ErrorInfo{
-				{Type: "error", Message: "First error"},
-				{Type: "error", Message: "Second error"},
-				{Type: "error", Message: "Third error"},
-			},
-			checkAnalysis: func(t *testing.T, analysis *FailureAnalysis) {
-				assert.Contains(t, analysis.ErrorSummary, "3 errors",
-					"Error summary should indicate multiple errors")
-				assert.Contains(t, analysis.ErrorSummary, "First error",
-					"Error summary should include first error")
-			},
-		},
-		{
-			name: "failure with MCP server failure root cause",
-			processedRun: func() ProcessedRun {
-				pr := createTestProcessedRun()
-				pr.Run.Conclusion = "failure"
-				pr.MCPFailures = []MCPFailureReport{
-					{ServerName: "github-mcp", Status: "failed"},
-				}
-				return pr
-			}(),
-			errors: []ErrorInfo{},
-			checkAnalysis: func(t *testing.T, analysis *FailureAnalysis) {
-				assert.Contains(t, analysis.RootCause, "MCP server failure",
-					"Root cause should identify MCP server failure")
-			},
-		},
-		{
-			name: "failure with timeout error pattern",
-			processedRun: func() ProcessedRun {
-				pr := createTestProcessedRun()
-				pr.Run.Conclusion = "failure"
-				return pr
-			}(),
-			errors: []ErrorInfo{
-				{Type: "error", Message: "Connection timeout after 30s"},
-			},
-			checkAnalysis: func(t *testing.T, analysis *FailureAnalysis) {
-				assert.Equal(t, "Operation timeout", analysis.RootCause,
-					"Root cause should identify timeout")
-			},
-		},
-		{
-			name: "failure with permission error pattern",
-			processedRun: func() ProcessedRun {
-				pr := createTestProcessedRun()
-				pr.Run.Conclusion = "failure"
-				return pr
-			}(),
-			errors: []ErrorInfo{
-				{Type: "error", Message: "Permission blocked: cannot access file"},
-			},
-			checkAnalysis: func(t *testing.T, analysis *FailureAnalysis) {
-				assert.Equal(t, "Permission denied", analysis.RootCause,
-					"Root cause should identify permission issue")
-			},
-		},
-		{
-			name: "failure with not found error pattern",
-			processedRun: func() ProcessedRun {
-				pr := createTestProcessedRun()
-				pr.Run.Conclusion = "failure"
-				return pr
-			}(),
-			errors: []ErrorInfo{
-				{Type: "error", Message: "File not found: test.txt"},
-			},
-			checkAnalysis: func(t *testing.T, analysis *FailureAnalysis) {
-				assert.Equal(t, "Resource not found", analysis.RootCause,
-					"Root cause should identify missing resource")
-			},
-		},
-		{
-			name: "failure with authentication error pattern",
-			processedRun: func() ProcessedRun {
-				pr := createTestProcessedRun()
-				pr.Run.Conclusion = "failure"
-				return pr
-			}(),
-			errors: []ErrorInfo{
-				{Type: "error", Message: "Authentication failed for user"},
-			},
-			checkAnalysis: func(t *testing.T, analysis *FailureAnalysis) {
-				assert.Equal(t, "Authentication failure", analysis.RootCause,
-					"Root cause should identify authentication issue")
-			},
-		},
-		{
-			name: "unknown failure with no errors",
-			processedRun: func() ProcessedRun {
-				pr := createTestProcessedRun()
-				pr.Run.Conclusion = ""
-				return pr
-			}(),
-			errors: []ErrorInfo{},
-			checkAnalysis: func(t *testing.T, analysis *FailureAnalysis) {
-				assert.Equal(t, "unknown", analysis.PrimaryFailure,
-					"Primary failure should be 'unknown' for empty conclusion")
-				assert.Contains(t, analysis.ErrorSummary, "No specific errors",
-					"Error summary should indicate no errors found")
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			analysis := generateFailureAnalysis(tt.processedRun, tt.errors)
-
-			require.NotNil(t, analysis, "Failure analysis should be generated for failed workflow")
-
-			if tt.checkAnalysis != nil {
-				tt.checkAnalysis(t, analysis)
-			}
-		})
-	}
-}
-
 func TestGeneratePerformanceMetrics(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -689,70 +574,6 @@ func TestGeneratePerformanceMetrics(t *testing.T) {
 			checkMetrics: func(t *testing.T, pm *PerformanceMetrics) {
 				assert.InDelta(t, 500.0, pm.TokensPerMinute, 0.01,
 					"Tokens per minute should be 1000 tokens / 2 minutes = 500")
-			},
-		},
-		{
-			name: "cost efficiency - excellent",
-			processedRun: func() ProcessedRun {
-				pr := createTestProcessedRun()
-				pr.Run.Duration = 10 * time.Minute
-				return pr
-			}(),
-			metrics: MetricsData{
-				EstimatedCost: 0.05, // $0.005/min < $0.01 threshold
-			},
-			toolUsage: []ToolUsageInfo{},
-			checkMetrics: func(t *testing.T, pm *PerformanceMetrics) {
-				assert.Equal(t, "excellent", pm.CostEfficiency,
-					"Cost efficiency should be excellent for low cost per minute")
-			},
-		},
-		{
-			name: "cost efficiency - good",
-			processedRun: func() ProcessedRun {
-				pr := createTestProcessedRun()
-				pr.Run.Duration = 10 * time.Minute
-				return pr
-			}(),
-			metrics: MetricsData{
-				EstimatedCost: 0.25, // $0.025/min
-			},
-			toolUsage: []ToolUsageInfo{},
-			checkMetrics: func(t *testing.T, pm *PerformanceMetrics) {
-				assert.Equal(t, "good", pm.CostEfficiency,
-					"Cost efficiency should be good for moderate cost per minute")
-			},
-		},
-		{
-			name: "cost efficiency - moderate",
-			processedRun: func() ProcessedRun {
-				pr := createTestProcessedRun()
-				pr.Run.Duration = 10 * time.Minute
-				return pr
-			}(),
-			metrics: MetricsData{
-				EstimatedCost: 0.75, // $0.075/min
-			},
-			toolUsage: []ToolUsageInfo{},
-			checkMetrics: func(t *testing.T, pm *PerformanceMetrics) {
-				assert.Equal(t, "moderate", pm.CostEfficiency,
-					"Cost efficiency should be moderate for higher cost per minute")
-			},
-		},
-		{
-			name: "cost efficiency - poor",
-			processedRun: func() ProcessedRun {
-				pr := createTestProcessedRun()
-				pr.Run.Duration = 10 * time.Minute
-				return pr
-			}(),
-			metrics: MetricsData{
-				EstimatedCost: 1.50, // $0.15/min
-			},
-			toolUsage: []ToolUsageInfo{},
-			checkMetrics: func(t *testing.T, pm *PerformanceMetrics) {
-				assert.Equal(t, "poor", pm.CostEfficiency,
-					"Cost efficiency should be poor for high cost per minute")
 			},
 		},
 		{
@@ -847,23 +668,22 @@ func TestBuildAuditDataComplete(t *testing.T) {
 
 	processedRun := ProcessedRun{
 		Run: WorkflowRun{
-			DatabaseID:    12345,
-			WorkflowName:  "Complete Test Workflow",
-			Status:        "completed",
-			Conclusion:    "failure",
-			CreatedAt:     time.Date(2024, 1, 1, 10, 0, 0, 0, time.UTC),
-			StartedAt:     time.Date(2024, 1, 1, 10, 0, 30, 0, time.UTC),
-			UpdatedAt:     time.Date(2024, 1, 1, 10, 10, 0, 0, time.UTC),
-			Duration:      9*time.Minute + 30*time.Second,
-			Event:         "pull_request",
-			HeadBranch:    "feature-branch",
-			URL:           "https://github.com/test/repo/actions/runs/12345",
-			TokenUsage:    25000,
-			EstimatedCost: 0.75,
-			Turns:         8,
-			ErrorCount:    3,
-			WarningCount:  2,
-			LogsPath:      tmpDir,
+			DatabaseID:   12345,
+			WorkflowName: "Complete Test Workflow",
+			Status:       "completed",
+			Conclusion:   "failure",
+			CreatedAt:    time.Date(2024, 1, 1, 10, 0, 0, 0, time.UTC),
+			StartedAt:    time.Date(2024, 1, 1, 10, 0, 30, 0, time.UTC),
+			UpdatedAt:    time.Date(2024, 1, 1, 10, 10, 0, 0, time.UTC),
+			Duration:     9*time.Minute + 30*time.Second,
+			Event:        "pull_request",
+			HeadBranch:   "feature-branch",
+			URL:          "https://github.com/test/repo/actions/runs/12345",
+			TokenUsage:   25000,
+			Turns:        8,
+			ErrorCount:   3,
+			WarningCount: 2,
+			LogsPath:     tmpDir,
 		},
 		JobDetails: []JobInfoWithDuration{
 			{JobInfo: JobInfo{Name: "build", Status: "completed", Conclusion: "success"}, Duration: 2 * time.Minute},
@@ -895,9 +715,8 @@ func TestBuildAuditDataComplete(t *testing.T) {
 	}
 
 	metrics := workflow.LogMetrics{
-		TokenUsage:    25000,
-		EstimatedCost: 0.75,
-		Turns:         8,
+		TokenUsage: 25000,
+		Turns:      8,
 		ToolCalls: []workflow.ToolCallInfo{
 			{Name: "bash", CallCount: 15, MaxInputSize: 500, MaxOutputSize: 2000, MaxDuration: 5 * time.Second},
 			{Name: "github_issue_read", CallCount: 8, MaxInputSize: 100, MaxOutputSize: 5000, MaxDuration: 2 * time.Second},
@@ -963,12 +782,6 @@ func TestBuildAuditDataComplete(t *testing.T) {
 			"Should generate at least one recommendation")
 	})
 
-	// Verify failure analysis is generated
-	t.Run("FailureAnalysis", func(t *testing.T) {
-		assert.NotNil(t, auditData.FailureAnalysis,
-			"Failed workflow should generate failure analysis")
-	})
-
 	// Verify performance metrics are generated
 	t.Run("PerformanceMetrics", func(t *testing.T) {
 		assert.NotNil(t, auditData.PerformanceMetrics,
@@ -1029,6 +842,35 @@ func TestBuildAuditDataMinimal(t *testing.T) {
 	_ = auditData.Jobs
 }
 
+func TestBuildAuditDataFallbackMetricsWithoutAwInfo(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "audit-fallback-*")
+	logContent := `{"type":"result","subtype":"success","num_turns":7,"usage":{"input_tokens":100,"output_tokens":200}}`
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "agent-stdio.log"), []byte(logContent), 0o644))
+
+	processedRun := ProcessedRun{
+		Run: WorkflowRun{
+			DatabaseID:   42,
+			WorkflowName: "Fallback Metrics Workflow",
+			Status:       "completed",
+			Conclusion:   "success",
+			LogsPath:     tmpDir,
+			TokenUsage:   0,
+			Turns:        0,
+		},
+		TokenUsage: &TokenUsageSummary{
+			TotalInputTokens:      5944,
+			TotalOutputTokens:     8698,
+			TotalEffectiveTokens:  243846,
+			TotalCacheReadTokens:  1170605,
+			TotalCacheWriteTokens: 86049,
+		},
+	}
+
+	auditData := buildAuditData(processedRun, workflow.LogMetrics{}, nil)
+	assert.Equal(t, 14642, auditData.Metrics.TokenUsage, "token usage should fall back to input+output from agent usage summary")
+	assert.Equal(t, 7, auditData.Metrics.Turns, "turns should fall back to inferred value from agent log")
+}
+
 func TestRenderJSONComplete(t *testing.T) {
 	auditData := AuditData{
 		Overview: OverviewData{
@@ -1041,11 +883,10 @@ func TestRenderJSONComplete(t *testing.T) {
 			URL:          "https://github.com/test/repo/actions/runs/99999",
 		},
 		Metrics: MetricsData{
-			TokenUsage:    5000,
-			EstimatedCost: 0.10,
-			Turns:         4,
-			ErrorCount:    1,
-			WarningCount:  2,
+			TokenUsage:   5000,
+			Turns:        4,
+			ErrorCount:   1,
+			WarningCount: 2,
 		},
 		KeyFindings: []Finding{
 			{Category: "success", Severity: "info", Title: "Test Finding", Description: "Test description"},
@@ -1178,9 +1019,8 @@ func TestFindingSeverityOrdering(t *testing.T) {
 	}
 
 	metrics := MetricsData{
-		ErrorCount:    5,
-		EstimatedCost: 2.0, // High cost
-		Turns:         15,  // Many turns
+		ErrorCount: 5,
+		Turns:      15, // Many turns
 	}
 
 	errors := []ErrorInfo{
@@ -1192,7 +1032,7 @@ func TestFindingSeverityOrdering(t *testing.T) {
 		{Type: "error", Message: "Error 6"},
 	}
 
-	findings := generateFindings(processedRun, metrics, errors, []ErrorInfo{})
+	findings := generateFindings(processedRun, metrics, errors)
 
 	// Should have critical, high, and medium findings
 	severityCounts := make(map[string]int)
@@ -1226,9 +1066,7 @@ func TestRecommendationPriorityOrdering(t *testing.T) {
 		},
 	}
 
-	metrics := MetricsData{
-		EstimatedCost: 1.5,
-	}
+	metrics := MetricsData{}
 
 	findings := []Finding{
 		{Category: "error", Severity: "critical", Title: "Critical"},
@@ -1263,4 +1101,571 @@ func TestDescribeFileAdditionalPatterns(t *testing.T) {
 				"File description should match expected value")
 		})
 	}
+}
+
+func TestExtractCreatedItemsFromManifest(t *testing.T) {
+	t.Run("returns nil for empty logsPath", func(t *testing.T) {
+		items := extractCreatedItemsFromManifest("")
+		assert.Nil(t, items, "should return nil for empty logsPath")
+	})
+
+	t.Run("returns nil when manifest file does not exist", func(t *testing.T) {
+		dir := t.TempDir()
+		items := extractCreatedItemsFromManifest(dir)
+		assert.Nil(t, items, "should return nil when file does not exist")
+	})
+
+	t.Run("parses valid JSONL manifest", func(t *testing.T) {
+		dir := t.TempDir()
+		content := `{"type":"create_issue","url":"https://github.com/owner/repo/issues/1","number":1,"repo":"owner/repo","timestamp":"2024-01-01T00:00:00Z"}
+{"type":"add_comment","url":"https://github.com/owner/repo/issues/1#issuecomment-999","timestamp":"2024-01-01T00:01:00Z"}
+`
+		require.NoError(t, os.WriteFile(filepath.Join(dir, safeOutputItemsManifestFilename), []byte(content), 0600))
+
+		items := extractCreatedItemsFromManifest(dir)
+		require.Len(t, items, 2, "should parse 2 items from manifest")
+		assert.Equal(t, "create_issue", items[0].Type)
+		assert.Equal(t, "https://github.com/owner/repo/issues/1", items[0].URL)
+		assert.Equal(t, 1, items[0].Number)
+		assert.Equal(t, "owner/repo", items[0].Repo)
+		assert.Equal(t, "add_comment", items[1].Type)
+	})
+
+	t.Run("includes entries without URL (modification types like add_labels)", func(t *testing.T) {
+		dir := t.TempDir()
+		content := `{"type":"add_labels","number":20875,"timestamp":"2024-01-01T00:00:00Z"}
+{"type":"create_issue","url":"https://github.com/owner/repo/issues/2","timestamp":"2024-01-01T00:01:00Z"}
+`
+		require.NoError(t, os.WriteFile(filepath.Join(dir, safeOutputItemsManifestFilename), []byte(content), 0600))
+
+		items := extractCreatedItemsFromManifest(dir)
+		require.Len(t, items, 2, "should include both entries: one without URL and one with URL")
+		assert.Equal(t, "add_labels", items[0].Type)
+		assert.Empty(t, items[0].URL)
+		assert.Equal(t, 20875, items[0].Number)
+		assert.Equal(t, "https://github.com/owner/repo/issues/2", items[1].URL)
+	})
+
+	t.Run("parses execution metadata snapshots", func(t *testing.T) {
+		dir := t.TempDir()
+		content := `{"type":"update_issue","number":7,"repo":"owner/repo","before_state":{"title":"Before","labels":["triage"]},"after_state":{"title":"After","labels":["triage","done"]},"timestamp":"2024-01-01T00:00:00Z"}
+`
+		require.NoError(t, os.WriteFile(filepath.Join(dir, safeOutputItemsManifestFilename), []byte(content), 0600))
+
+		items := extractCreatedItemsFromManifest(dir)
+		require.Len(t, items, 1)
+		require.Equal(t, "update_issue", items[0].Type)
+		require.Equal(t, "Before", items[0].BeforeState["title"])
+		require.Equal(t, "After", items[0].AfterState["title"])
+		require.Equal(t, []any{"triage"}, items[0].BeforeState["labels"])
+		require.Equal(t, []any{"triage", "done"}, items[0].AfterState["labels"])
+	})
+
+	t.Run("skips entries without type field", func(t *testing.T) {
+		dir := t.TempDir()
+		content := `{"url":"https://github.com/owner/repo/issues/1","timestamp":"2024-01-01T00:00:00Z"}
+{"type":"add_comment","url":"https://github.com/owner/repo/issues/1#issuecomment-1","timestamp":"2024-01-01T00:02:00Z"}
+`
+		require.NoError(t, os.WriteFile(filepath.Join(dir, safeOutputItemsManifestFilename), []byte(content), 0600))
+
+		items := extractCreatedItemsFromManifest(dir)
+		require.Len(t, items, 1, "should skip entry without type and parse 1 valid one")
+		assert.Equal(t, "add_comment", items[0].Type)
+	})
+
+	t.Run("skips invalid JSON lines", func(t *testing.T) {
+		dir := t.TempDir()
+		content := `{"type":"create_issue","url":"https://github.com/owner/repo/issues/1","timestamp":"2024-01-01T00:00:00Z"}
+not-valid-json
+{"type":"add_comment","url":"https://github.com/owner/repo/issues/1#issuecomment-1","timestamp":"2024-01-01T00:02:00Z"}
+`
+		require.NoError(t, os.WriteFile(filepath.Join(dir, safeOutputItemsManifestFilename), []byte(content), 0600))
+
+		items := extractCreatedItemsFromManifest(dir)
+		require.Len(t, items, 2, "should skip invalid JSON lines and parse 2 valid ones")
+	})
+
+	t.Run("returns nil for empty manifest file", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, safeOutputItemsManifestFilename), []byte(""), 0600))
+
+		items := extractCreatedItemsFromManifest(dir)
+		assert.Nil(t, items, "should return nil for empty manifest")
+	})
+}
+
+func TestParseStepFilename(t *testing.T) {
+	tests := []struct {
+		name         string
+		filename     string
+		expectedNum  int
+		expectedName string
+	}{
+		{
+			name:         "typical step filename",
+			filename:     "12_Validate lockdown mode requirements.txt",
+			expectedNum:  12,
+			expectedName: "Validate lockdown mode requirements",
+		},
+		{
+			name:         "single digit step",
+			filename:     "1_Set up job.txt",
+			expectedNum:  1,
+			expectedName: "Set up job",
+		},
+		{
+			name:         "step with underscores in name",
+			filename:     "5_Run_shell_script.txt",
+			expectedNum:  5,
+			expectedName: "Run_shell_script",
+		},
+		{
+			name:         "no underscore separator",
+			filename:     "nomatch.txt",
+			expectedNum:  0,
+			expectedName: "nomatch",
+		},
+		{
+			name:         "non-numeric prefix",
+			filename:     "abc_Step name.txt",
+			expectedNum:  0,
+			expectedName: "abc_Step name",
+		},
+		{
+			name:         "leading underscore only",
+			filename:     "_Step name.txt",
+			expectedNum:  0,
+			expectedName: "_Step name",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			num, name := parseStepFilename(tt.filename)
+			assert.Equal(t, tt.expectedNum, num, "Step number should match")
+			assert.Equal(t, tt.expectedName, name, "Step name should match")
+		})
+	}
+}
+
+func TestStripGHALogTimestamps(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		expected string
+	}{
+		{
+			name:     "typical GHA log line with timestamp",
+			input:    "2024-01-15T10:30:45.1234567Z This is the log message",
+			expected: "This is the log message",
+		},
+		{
+			name:     "short fractional seconds",
+			input:    "2024-01-15T10:30:45.123Z Short fractional message",
+			expected: "Short fractional message",
+		},
+		{
+			name:     "no fractional seconds",
+			input:    "2024-01-15T10:30:45Z No fractional message",
+			expected: "No fractional message",
+		},
+		{
+			name:     "multiple lines with timestamps",
+			input:    "2024-01-15T10:30:45.1234567Z Line one\n2024-01-15T10:30:46.9876543Z Line two",
+			expected: "Line one\nLine two",
+		},
+		{
+			name:     "line without timestamp unchanged",
+			input:    "This line has no timestamp",
+			expected: "This line has no timestamp",
+		},
+		{
+			name:     "mixed lines",
+			input:    "2024-01-15T10:30:45.1234567Z Timestamped\nNot timestamped",
+			expected: "Timestamped\nNot timestamped",
+		},
+		{
+			name:     "empty string",
+			input:    "",
+			expected: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := stripGHALogTimestamps(tt.input)
+			assert.Equal(t, tt.expected, result, "Stripped content should match expected")
+		})
+	}
+}
+
+func TestExtractPreAgentStepErrors(t *testing.T) {
+	t.Run("returns nil when agent-stdio.log exists", func(t *testing.T) {
+		dir := testutil.TempDir(t, "audit-step-*")
+		// Create agent-stdio.log to indicate agent ran
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "agent-stdio.log"), []byte("agent output"), 0600))
+		// Create workflow-logs with a step log that has content
+		workflowLogsDir := filepath.Join(dir, "workflow-logs", "activation")
+		require.NoError(t, os.MkdirAll(workflowLogsDir, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(workflowLogsDir, "5_Generate agentic run info.txt"), []byte("Error: lockdown failed"), 0600))
+
+		errors := extractPreAgentStepErrors(dir)
+		assert.Nil(t, errors, "Should return nil when agent-stdio.log exists")
+	})
+
+	t.Run("returns nil when workflow-logs directory missing", func(t *testing.T) {
+		dir := testutil.TempDir(t, "audit-step-*")
+		// No agent-stdio.log and no workflow-logs directory
+		errors := extractPreAgentStepErrors(dir)
+		assert.Nil(t, errors, "Should return nil when no workflow-logs directory")
+	})
+
+	t.Run("extracts error from last step log file", func(t *testing.T) {
+		dir := testutil.TempDir(t, "audit-step-*")
+		// No agent-stdio.log
+		workflowLogsDir := filepath.Join(dir, "workflow-logs", "activation")
+		require.NoError(t, os.MkdirAll(workflowLogsDir, 0755))
+		// Create multiple step logs - last one should be selected
+		require.NoError(t, os.WriteFile(filepath.Join(workflowLogsDir, "1_Set up job.txt"), []byte("Setup complete"), 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(workflowLogsDir, "4_Check workflow lock file.txt"), []byte("Timestamp check complete"), 0600))
+		lockdownErr := "Lockdown mode is enabled (lockdown: true) but no custom GitHub token is configured.\n\nPlease configure one of the following as a repository secret:\n  - GH_AW_GITHUB_TOKEN (recommended)"
+		require.NoError(t, os.WriteFile(filepath.Join(workflowLogsDir, "5_Generate agentic run info.txt"), []byte(lockdownErr), 0600))
+
+		errors := extractPreAgentStepErrors(dir)
+		require.NotNil(t, errors, "Should return errors from step logs")
+		require.Len(t, errors, 1, "Should return exactly one error info")
+		assert.Equal(t, "step_failure", errors[0].Type, "Error type should be step_failure")
+		assert.Equal(t, "activation/Generate agentic run info", errors[0].File, "File should include job and step name")
+		assert.Contains(t, errors[0].Message, "Lockdown mode is enabled", "Message should contain lockdown error text")
+		assert.Contains(t, errors[0].Message, "GH_AW_GITHUB_TOKEN", "Message should contain token suggestion")
+	})
+
+	t.Run("strips GHA timestamps from step log content", func(t *testing.T) {
+		dir := testutil.TempDir(t, "audit-step-*")
+		workflowLogsDir := filepath.Join(dir, "workflow-logs", "agent")
+		require.NoError(t, os.MkdirAll(workflowLogsDir, 0755))
+		// Step log with GHA-style timestamps
+		logContent := "2024-01-15T10:30:45.1234567Z Error: something went wrong\n2024-01-15T10:30:46.9876543Z Please check your configuration"
+		require.NoError(t, os.WriteFile(filepath.Join(workflowLogsDir, "3_Run validation.txt"), []byte(logContent), 0600))
+
+		errors := extractPreAgentStepErrors(dir)
+		require.NotNil(t, errors, "Should extract errors from step log")
+		assert.Contains(t, errors[0].Message, "Error: something went wrong", "Should strip timestamps")
+		assert.NotContains(t, errors[0].Message, "2024-01-15T", "Should not contain timestamp prefix")
+	})
+
+	t.Run("truncates long step log content", func(t *testing.T) {
+		dir := testutil.TempDir(t, "audit-step-*")
+		workflowLogsDir := filepath.Join(dir, "workflow-logs", "agent")
+		require.NoError(t, os.MkdirAll(workflowLogsDir, 0755))
+		// Create a very long log message
+		longContent := strings.Repeat("This is a very long error message. ", 100)
+		require.NoError(t, os.WriteFile(filepath.Join(workflowLogsDir, "7_Long step.txt"), []byte(longContent), 0600))
+
+		errors := extractPreAgentStepErrors(dir)
+		require.NotNil(t, errors, "Should extract errors from long step log")
+		assert.LessOrEqual(t, len(errors[0].Message), 1503, "Message should be truncated to maxMessageLen (1500) + len(\"...\") (3)")
+		assert.True(t, strings.HasSuffix(errors[0].Message, "..."), "Truncated message should end with ellipsis")
+	})
+
+	t.Run("prioritizes ##[error] annotations over last step fallback", func(t *testing.T) {
+		dir := testutil.TempDir(t, "audit-step-*")
+		workflowLogsDir := filepath.Join(dir, "workflow-logs", "activation")
+		require.NoError(t, os.MkdirAll(workflowLogsDir, 0755))
+		// Step 3 has a ##[error] annotation (the real failure)
+		lockdownLog := "2026-02-23T23:46:10.9523559Z ##[error]Lockdown mode is enabled (lockdown: true) but no custom GitHub token is configured.\n2026-02-23T23:46:10.9523560Z Please configure GH_AW_GITHUB_TOKEN"
+		require.NoError(t, os.WriteFile(filepath.Join(workflowLogsDir, "3_Generate agentic run info.txt"), []byte(lockdownLog), 0600))
+		// Step 15 is the "Complete job" step with unrelated cleanup content (higher step number)
+		completeJobLog := "2026-02-23T23:46:13.5790741Z Evaluate and set job outputs\n2026-02-23T23:46:13.5790742Z Set output 'checkout_pr_success'\n2026-02-23T23:46:13.5790743Z Set output 'has_patch'"
+		require.NoError(t, os.WriteFile(filepath.Join(workflowLogsDir, "15_Complete job.txt"), []byte(completeJobLog), 0600))
+
+		errors := extractPreAgentStepErrors(dir)
+		require.NotNil(t, errors, "Should return errors from ##[error] annotations")
+		require.Len(t, errors, 1, "Should return one error for the step with ##[error]")
+		assert.Equal(t, "activation/Generate agentic run info", errors[0].File, "Should reference the step with ##[error], not Complete job")
+		assert.Contains(t, errors[0].Message, "Lockdown mode is enabled", "Message should contain the actual ##[error] annotation content")
+		assert.NotContains(t, errors[0].Message, "Evaluate and set job outputs", "Message should not contain Complete job cleanup content")
+		assert.NotContains(t, errors[0].Message, "2026-02-23T", "Should strip GHA timestamps from ##[error] lines")
+	})
+
+	t.Run("returns ##[error] annotations from multiple steps", func(t *testing.T) {
+		dir := testutil.TempDir(t, "audit-step-*")
+		workflowLogsDir := filepath.Join(dir, "workflow-logs", "agent")
+		require.NoError(t, os.MkdirAll(workflowLogsDir, 0755))
+		// Two steps each with ##[error] annotations
+		require.NoError(t, os.WriteFile(filepath.Join(workflowLogsDir, "3_Step A.txt"),
+			[]byte("2024-01-01T00:00:01Z ##[error]First error"), 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(workflowLogsDir, "5_Step B.txt"),
+			[]byte("2024-01-01T00:00:02Z ##[error]Second error"), 0600))
+		// Higher-numbered step with no ##[error]
+		require.NoError(t, os.WriteFile(filepath.Join(workflowLogsDir, "10_Complete job.txt"),
+			[]byte("Cleanup content"), 0600))
+
+		errors := extractPreAgentStepErrors(dir)
+		require.NotNil(t, errors, "Should return errors")
+		assert.Len(t, errors, 2, "Should return one ErrorInfo per step with ##[error] annotations")
+		// All returned errors should be from steps with ##[error], not the cleanup step
+		for _, e := range errors {
+			assert.NotEqual(t, "agent/Complete job", e.File, "Should not include cleanup step in errors")
+		}
+	})
+
+	t.Run("falls back to last step when no ##[error] annotations exist", func(t *testing.T) {
+		dir := testutil.TempDir(t, "audit-step-*")
+		workflowLogsDir := filepath.Join(dir, "workflow-logs", "agent")
+		require.NoError(t, os.MkdirAll(workflowLogsDir, 0755))
+		// Step 3 has non-annotated error content
+		require.NoError(t, os.WriteFile(filepath.Join(workflowLogsDir, "3_Some step.txt"), []byte("Some content"), 0600))
+		// Step 7 is the last step and has the actual failure (no ##[error] prefix)
+		require.NoError(t, os.WriteFile(filepath.Join(workflowLogsDir, "7_Failing step.txt"), []byte("Error: installation failed"), 0600))
+
+		errors := extractPreAgentStepErrors(dir)
+		require.NotNil(t, errors, "Should fall back to last step content")
+		require.Len(t, errors, 1, "Fallback should return one error")
+		assert.Equal(t, "agent/Failing step", errors[0].File, "Fallback should use the last step")
+		assert.Contains(t, errors[0].Message, "Error: installation failed", "Fallback should use last step content")
+	})
+
+	t.Run("builds error summary from step errors in buildAuditData", func(t *testing.T) {
+		dir := testutil.TempDir(t, "audit-step-*")
+		// No agent-stdio.log
+		workflowLogsDir := filepath.Join(dir, "workflow-logs", "activation")
+		require.NoError(t, os.MkdirAll(workflowLogsDir, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(workflowLogsDir, "5_Generate agentic run info.txt"),
+			[]byte("Lockdown mode is enabled but no token configured"), 0600))
+
+		run := WorkflowRun{
+			DatabaseID:   123,
+			Conclusion:   "failure",
+			LogsPath:     dir,
+			WorkflowName: "Test Workflow",
+		}
+		processedRun := ProcessedRun{Run: run}
+		metrics := LogMetrics{}
+
+		data := buildAuditData(processedRun, metrics, nil)
+
+		require.NotEmpty(t, data.Errors, "Should have errors extracted from step logs for failed run")
+		assert.Contains(t, data.Errors[0].Message, "Lockdown mode is enabled",
+			"Error should contain the actual error from the step log")
+	})
+
+	t.Run("extracts ##[error] from flat job log files", func(t *testing.T) {
+		// GitHub Actions log zips may use a flat structure where each job is a single file
+		// at the root of workflow-logs/ (e.g., 3_activation.txt) rather than a subdirectory.
+		dir := testutil.TempDir(t, "audit-step-*")
+		workflowLogsDir := filepath.Join(dir, "workflow-logs")
+		require.NoError(t, os.MkdirAll(workflowLogsDir, 0755))
+		// Flat job log with ##[error] annotation
+		lockdownLog := "2026-02-23T23:46:10.9523559Z ##[error]Lockdown mode is enabled (lockdown: true) but no custom GitHub token is configured.\n2026-02-23T23:46:10.9523560Z Please configure GH_AW_GITHUB_TOKEN"
+		require.NoError(t, os.WriteFile(filepath.Join(workflowLogsDir, "3_activation.txt"), []byte(lockdownLog), 0600))
+
+		errors := extractPreAgentStepErrors(dir)
+		require.NotNil(t, errors, "Should extract errors from flat job log")
+		require.Len(t, errors, 1, "Should return one error info for the flat job log")
+		assert.Equal(t, "step_failure", errors[0].Type, "Error type should be step_failure")
+		assert.Equal(t, "activation", errors[0].File, "File should be the job name from flat log")
+		assert.Contains(t, errors[0].Message, "Lockdown mode is enabled", "Message should contain the ##[error] content")
+		assert.NotContains(t, errors[0].Message, "2026-02-23T", "Should strip GHA timestamps")
+	})
+
+	t.Run("falls back to last flat job log when no ##[error] in flat files", func(t *testing.T) {
+		dir := testutil.TempDir(t, "audit-step-*")
+		workflowLogsDir := filepath.Join(dir, "workflow-logs")
+		require.NoError(t, os.MkdirAll(workflowLogsDir, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(workflowLogsDir, "1_setup.txt"), []byte("Setup output"), 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(workflowLogsDir, "3_activation.txt"), []byte("Error: lockdown check failed"), 0600))
+
+		errors := extractPreAgentStepErrors(dir)
+		require.NotNil(t, errors, "Should fall back to last flat job log content")
+		require.Len(t, errors, 1, "Fallback should return one error")
+		assert.Equal(t, "activation", errors[0].File, "Fallback should use the last flat log (highest number)")
+		assert.Contains(t, errors[0].Message, "Error: lockdown check failed", "Should use last flat log content")
+	})
+
+	t.Run("flat job logs and subdirectory step logs are both scanned", func(t *testing.T) {
+		// Mixed structure: some jobs as flat files, some as subdirectories
+		dir := testutil.TempDir(t, "audit-step-*")
+		workflowLogsDir := filepath.Join(dir, "workflow-logs")
+		require.NoError(t, os.MkdirAll(workflowLogsDir, 0755))
+		// Flat job log with ##[error]
+		require.NoError(t, os.WriteFile(filepath.Join(workflowLogsDir, "2_activation.txt"),
+			[]byte("2024-01-01T00:00:01Z ##[error]Flat job error"), 0600))
+		// Subdirectory job with ##[error] in a step
+		agentDir := filepath.Join(workflowLogsDir, "agent")
+		require.NoError(t, os.MkdirAll(agentDir, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(agentDir, "5_Run agent.txt"),
+			[]byte("2024-01-01T00:00:02Z ##[error]Subdirectory step error"), 0600))
+
+		errors := extractPreAgentStepErrors(dir)
+		require.NotNil(t, errors, "Should extract errors from both flat and subdirectory logs")
+		assert.Len(t, errors, 2, "Should return errors from both flat and subdirectory sources")
+		files := []string{errors[0].File, errors[1].File}
+		assert.Contains(t, files, "activation", "Should include flat job log error")
+		assert.Contains(t, files, "agent/Run agent", "Should include subdirectory step error")
+	})
+}
+
+func TestBuildAuditDataActionMinutes(t *testing.T) {
+	// Verify that action_minutes is populated from run.Duration even when
+	// token/turn metrics are zero (e.g. Codex runs that exit early).
+	// math.Ceil should be applied, and a pre-set run.ActionMinutes should take precedence.
+	t.Run("derived from Duration with ceil", func(t *testing.T) {
+		processedRun := ProcessedRun{
+			Run: WorkflowRun{
+				DatabaseID:   42,
+				WorkflowName: "Codex Test",
+				Status:       "completed",
+				Conclusion:   "failure",
+				Duration:     6*time.Minute + 30*time.Second, // 6.5 minutes → ceil = 7
+				TokenUsage:   0,
+				Turns:        0,
+				ErrorCount:   1,
+				WarningCount: 0,
+			},
+		}
+
+		metrics := workflow.LogMetrics{}
+		auditData := buildAuditData(processedRun, metrics, nil)
+
+		assert.InDelta(t, 7.0, auditData.Metrics.ActionMinutes, 0.01,
+			"ActionMinutes should be ceil of duration minutes (6.5m → 7)")
+		assert.Equal(t, 0, auditData.Metrics.TokenUsage,
+			"TokenUsage should be 0 when no log metrics available")
+		assert.Equal(t, 0, auditData.Metrics.Turns,
+			"Turns should be 0 when no log metrics available")
+	})
+
+	t.Run("uses pre-set ActionMinutes when available", func(t *testing.T) {
+		processedRun := ProcessedRun{
+			Run: WorkflowRun{
+				DatabaseID:    43,
+				WorkflowName:  "Pre-set Test",
+				Status:        "completed",
+				Conclusion:    "success",
+				Duration:      6 * time.Minute,
+				ActionMinutes: 8.0, // pre-set by orchestrator, takes precedence
+			},
+		}
+
+		metrics := workflow.LogMetrics{}
+		auditData := buildAuditData(processedRun, metrics, nil)
+
+		assert.InDelta(t, 8.0, auditData.Metrics.ActionMinutes, 0.01,
+			"Pre-set ActionMinutes should take precedence over Duration")
+	})
+}
+
+func TestGenerateFindingsFirewallWithBlockedDomains(t *testing.T) {
+	// A single blocked domain should produce a finding naming the domain.
+	pr := createTestProcessedRun()
+	fw := &FirewallAnalysis{
+		TotalRequests:    1,
+		BlockedRequests:  1,
+		AllowedRequests:  0,
+		RequestsByDomain: map[string]DomainRequestStats{},
+	}
+	fw.SetBlockedDomains([]string{"chatgpt.com"})
+	pr.FirewallAnalysis = fw
+
+	findings := generateFindings(pr, MetricsData{}, nil)
+
+	var networkFinding *Finding
+	for i := range findings {
+		if findings[i].Category == "network" {
+			networkFinding = &findings[i]
+			break
+		}
+	}
+	require.NotNil(t, networkFinding, "Should generate a network finding when firewall blocks a domain")
+	assert.Contains(t, networkFinding.Description, "chatgpt.com",
+		"Finding description should name the blocked domain")
+}
+
+func TestGenerateRecommendationsFirewallSingleBlock(t *testing.T) {
+	// Even a single blocked request (threshold changed from >10 to >0)
+	// should generate a recommendation with the domain name in the example.
+	pr := createTestProcessedRun()
+	fw := &FirewallAnalysis{
+		TotalRequests:    1,
+		BlockedRequests:  1,
+		AllowedRequests:  0,
+		RequestsByDomain: map[string]DomainRequestStats{},
+	}
+	fw.SetBlockedDomains([]string{"chatgpt.com"})
+	pr.FirewallAnalysis = fw
+
+	findings := []Finding{{Category: "network", Severity: "medium", Title: "Blocked Network Requests"}}
+	recs := generateRecommendations(pr, MetricsData{}, findings)
+
+	var networkRec *Recommendation
+	for i := range recs {
+		if strings.Contains(recs[i].Action, "network") || strings.Contains(recs[i].Action, "blocked") {
+			networkRec = &recs[i]
+			break
+		}
+	}
+	require.NotNil(t, networkRec, "Should generate a network recommendation for any firewall block")
+	assert.Contains(t, networkRec.Example, "chatgpt.com",
+		"Recommendation example should include the blocked domain name")
+}
+
+func TestGenerateRecommendationsFiltersDashPlaceholder(t *testing.T) {
+	// Defense-in-depth: even if "-" somehow appears in BlockedDomains (e.g. from
+	// extractFirewallFromAgentLog or a future code path), the recommendation must
+	// not include it as an allow-list entry.  In practice, parseFirewallLog now
+	// replaces "-" with the unknownDomain sentinel, but other ingestion paths may
+	// still produce "-" entries.
+	pr := createTestProcessedRun()
+	fw := &FirewallAnalysis{
+		TotalRequests:    1,
+		BlockedRequests:  1,
+		AllowedRequests:  0,
+		RequestsByDomain: map[string]DomainRequestStats{"-": {Blocked: 1}},
+	}
+	fw.SetBlockedDomains([]string{"-"})
+	pr.FirewallAnalysis = fw
+
+	findings := []Finding{{Category: "network", Severity: "medium", Title: "Blocked Network Requests"}}
+	recs := generateRecommendations(pr, MetricsData{}, findings)
+
+	var networkRec *Recommendation
+	for i := range recs {
+		if strings.Contains(recs[i].Action, "network") || strings.Contains(recs[i].Action, "blocked") {
+			networkRec = &recs[i]
+			break
+		}
+	}
+	require.NotNil(t, networkRec, "Should still generate a network recommendation when blocked requests exist")
+	assert.NotContains(t, networkRec.Example, "    - -",
+		"Recommendation example should not include the \"-\" placeholder as an allow-list entry")
+}
+
+func TestGenerateRecommendationsFiltersUnknownSentinel(t *testing.T) {
+	// When blocked domains only contain the unknownDomain sentinel (from iptables drops
+	// where no destination info is available), the recommendation should not include the
+	// sentinel in the allow-list example.
+	pr := createTestProcessedRun()
+	fw := &FirewallAnalysis{
+		TotalRequests:    1,
+		BlockedRequests:  1,
+		AllowedRequests:  0,
+		RequestsByDomain: map[string]DomainRequestStats{unknownDomain: {Blocked: 1}},
+	}
+	fw.SetBlockedDomains([]string{unknownDomain})
+	pr.FirewallAnalysis = fw
+
+	findings := []Finding{{Category: "network", Severity: "medium", Title: "Blocked Network Requests"}}
+	recs := generateRecommendations(pr, MetricsData{}, findings)
+
+	var networkRec *Recommendation
+	for i := range recs {
+		if strings.Contains(recs[i].Action, "network") || strings.Contains(recs[i].Action, "blocked") {
+			networkRec = &recs[i]
+			break
+		}
+	}
+	require.NotNil(t, networkRec, "Should still generate a network recommendation when blocked requests exist")
+	assert.NotContains(t, networkRec.Example, unknownDomain,
+		"Recommendation example should not include the unknownDomain sentinel as an allow-list entry")
 }

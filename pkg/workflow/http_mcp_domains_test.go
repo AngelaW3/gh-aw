@@ -3,6 +3,7 @@
 package workflow
 
 import (
+	"sort"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/constants"
@@ -60,9 +61,7 @@ func TestExtractHTTPMCPDomains(t *testing.T) {
 					"type": "http",
 					"url":  "https://mcp.tavily.com/mcp/",
 				},
-				"playwright": map[string]any{
-					"allowed_domains": []string{"github.com"},
-				},
+				"playwright": map[string]any{},
 			},
 			expected: []string{constants.GitHubCopilotMCPDomain, "mcp.tavily.com"},
 		},
@@ -111,8 +110,8 @@ func TestExtractHTTPMCPDomains(t *testing.T) {
 			result := extractHTTPMCPDomains(tt.tools)
 
 			// Sort both slices for comparison
-			SortStrings(result)
-			SortStrings(tt.expected)
+			sort.Strings(result)
+			sort.Strings(tt.expected)
 
 			assert.Equal(t, tt.expected, result, "Extracted domains should match expected")
 		})
@@ -184,7 +183,7 @@ func TestGetCodexAllowedDomainsWithTools(t *testing.T) {
 		},
 	}
 
-	result := GetCodexAllowedDomainsWithTools(network, tools)
+	result := GetAllowedDomainsForEngine(constants.CodexEngine, network, tools, nil)
 
 	// Should include Codex defaults, GitHub ecosystem, and Tavily domain
 	require.Contains(t, result, "mcp.tavily.com", "Should include HTTP MCP domain")
@@ -204,7 +203,7 @@ func TestGetCopilotAllowedDomainsWithTools(t *testing.T) {
 		},
 	}
 
-	result := GetCopilotAllowedDomainsWithTools(network, tools)
+	result := GetAllowedDomainsForEngine(constants.CopilotEngine, network, tools, nil)
 
 	// Should include Copilot defaults, Python ecosystem, and custom HTTP MCP domain
 	require.Contains(t, result, "api.custom.com", "Should include HTTP MCP domain")
@@ -225,10 +224,108 @@ func TestGetClaudeAllowedDomainsWithTools(t *testing.T) {
 		},
 	}
 
-	result := GetClaudeAllowedDomainsWithTools(network, tools)
+	result := GetAllowedDomainsForEngine(constants.ClaudeEngine, network, tools, nil)
 
 	// Should include Claude defaults, Node ecosystem, and example HTTP MCP domain
 	require.Contains(t, result, "mcp.example.org", "Should include HTTP MCP domain")
 	require.Contains(t, result, "anthropic.com", "Should include Claude defaults")
 	require.Contains(t, result, "registry.npmjs.org", "Should include Node ecosystem")
+}
+
+// TestExtractPlaywrightDomains tests extraction of Playwright ecosystem domains when Playwright tool is configured
+func TestExtractPlaywrightDomains(t *testing.T) {
+	tests := []struct {
+		name     string
+		tools    map[string]any
+		expected []string
+	}{
+		{
+			name: "playwright tool configured",
+			tools: map[string]any{
+				"playwright": map[string]any{},
+			},
+			expected: []string{"playwright.download.prss.microsoft.com", "cdn.playwright.dev"},
+		},
+		{
+			name: "playwright tool with empty config",
+			tools: map[string]any{
+				"playwright": map[string]any{},
+			},
+			expected: []string{"playwright.download.prss.microsoft.com", "cdn.playwright.dev"},
+		},
+		{
+			name: "playwright tool with null config",
+			tools: map[string]any{
+				"playwright": nil,
+			},
+			expected: []string{"playwright.download.prss.microsoft.com", "cdn.playwright.dev"},
+		},
+		{
+			name: "no playwright tool",
+			tools: map[string]any{
+				"github": map[string]any{
+					"mode": "local",
+				},
+			},
+			expected: []string{},
+		},
+		{
+			name:     "empty tools",
+			tools:    map[string]any{},
+			expected: []string{},
+		},
+		{
+			name:     "nil tools",
+			tools:    nil,
+			expected: []string{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := extractPlaywrightDomains(tt.tools)
+
+			// Sort both slices for comparison
+			sort.Strings(result)
+			sort.Strings(tt.expected)
+
+			assert.Equal(t, tt.expected, result, "Extracted Playwright domains should match expected")
+		})
+	}
+}
+
+// TestGetCopilotAllowedDomainsWithPlaywright tests that Playwright domains are automatically included for Copilot engine
+func TestGetCopilotAllowedDomainsWithPlaywright(t *testing.T) {
+	network := &NetworkPermissions{
+		Allowed: []string{"defaults"},
+	}
+
+	tools := map[string]any{
+		"playwright": map[string]any{},
+	}
+
+	result := GetAllowedDomainsForEngine(constants.CopilotEngine, network, tools, nil)
+
+	// Should include Copilot defaults and Playwright ecosystem domains
+	require.Contains(t, result, "playwright.download.prss.microsoft.com", "Should include Playwright download domain")
+	require.Contains(t, result, "cdn.playwright.dev", "Should include Playwright CDN domain")
+	require.Contains(t, result, "api.githubcopilot.com", "Should include Copilot defaults")
+}
+
+// TestGetCodexAllowedDomainsWithPlaywright tests that Playwright domains are automatically included for Codex engine
+func TestGetCodexAllowedDomainsWithPlaywright(t *testing.T) {
+	network := &NetworkPermissions{
+		Allowed: []string{"defaults"},
+	}
+
+	tools := map[string]any{
+		"playwright": map[string]any{},
+	}
+
+	result := GetAllowedDomainsForEngine(constants.CodexEngine, network, tools, nil)
+
+	// Should include Codex defaults and Playwright ecosystem domains
+	require.Contains(t, result, "playwright.download.prss.microsoft.com", "Should include Playwright download domain")
+	require.Contains(t, result, "cdn.playwright.dev", "Should include Playwright CDN domain")
+	require.Contains(t, result, "api.openai.com", "Should include Codex defaults")
 }

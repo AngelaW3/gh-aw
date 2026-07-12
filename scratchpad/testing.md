@@ -4,7 +4,7 @@ This document covers testing patterns, conventions, and the testing framework fo
 
 ## Testing Guidelines for Contributors
 
-GitHub Agentic Workflows has extensive testing practices (699 test files, 1,061+ table-driven tests). Understanding these patterns helps maintain code quality and consistency.
+GitHub Agentic Workflows uses 699 test files and 1,061+ table-driven tests. Understanding these patterns helps maintain code quality and consistency.
 
 ### Test Organization
 
@@ -209,7 +209,7 @@ make agent-finish   # Runs build, test, recompile, fmt, lint
 
 ## Testing Framework
 
-This section describes the testing framework added to ensure the Go implementation of gh-aw matches the bash version exactly and maintains high quality standards.
+This section describes the testing framework added to ensure the Go implementation of gh-aw matches the bash version exactly.
 
 ### Overview
 
@@ -233,7 +233,7 @@ go test -fuzz=FuzzExpressionParser -fuzztime=1m ./pkg/workflow/
 
 # Run seed corpus only (no fuzzing)
 go test -run FuzzExpressionParser ./pkg/workflow/
-```text
+```
 
 **Available Fuzz Tests:**
 - **FuzzParseFrontmatter** (`pkg/parser/frontmatter_fuzz_test.go`): Tests YAML frontmatter parsing for edge cases and malformed input
@@ -264,7 +264,7 @@ Fuzz tests can be run in CI with time limits:
 ```yaml
 - name: Fuzz test expression parser
   run: go test -fuzz=FuzzExpressionParser -fuzztime=30s ./pkg/workflow/
-```text
+```
 
 ### 3. Security Regression Tests (`*_security_regression_test.go`)
 
@@ -282,7 +282,7 @@ go test -v -run '^TestSecurity' ./pkg/workflow/... ./pkg/cli/...
 go test -v -run 'TestSecurityTemplate' ./pkg/workflow/
 go test -v -run 'TestSecurityDoS' ./pkg/workflow/
 go test -v -run 'TestSecurityCLI' ./pkg/cli/
-```text
+```
 
 **Security Test Categories:**
 
@@ -350,7 +350,7 @@ go test -bench=. -benchtime=3x -run=^$ ./pkg/... > bench_baseline.txt
 # ... make changes ...
 go test -bench=. -benchtime=3x -run=^$ ./pkg/... > bench_new.txt
 benchstat bench_baseline.txt bench_new.txt
-```text
+```
 
 **Note**: Benchmarks use `-benchtime=3x` (3 iterations) for fast CI execution. For more accurate measurements, use `-benchtime=100x` or longer durations.
 
@@ -406,7 +406,7 @@ make test-security
 
 # Run validation
 go run test_validation.go
-```text
+```
 
 ### Test Results Summary
 - **Unit Tests**: ⚠️ Partial - Parser & Workflow packages pass, CLI package has known failures (see #48)
@@ -494,4 +494,4 @@ The testing framework is designed to be:
 
 ## Conclusion
 
-This testing framework provides a solid foundation for ensuring the Go implementation of gh-aw maintains compatibility with the bash version while providing high-quality, reliable, and secure functionality. The framework is immediately useful for current development and ready to scale as implementation progresses.
+This testing framework ensures the Go implementation of gh-aw maintains compatibility with the bash version. Tests cover unit, security regression, fuzz, and benchmark scenarios, and scale incrementally as implementation progresses.

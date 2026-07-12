@@ -1,10 +1,14 @@
 package workflow
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
+	"reflect"
+	"sort"
 
 	"github.com/github/gh-aw/pkg/logger"
-	"github.com/goccy/go-yaml"
 )
 
 var stepTypesLog = logger.New("workflow:step_types")
@@ -28,11 +32,6 @@ type WorkflowStep struct {
 // IsUsesStep returns true if this step uses an action (has a "uses" field)
 func (s *WorkflowStep) IsUsesStep() bool {
 	return s.Uses != ""
-}
-
-// IsRunStep returns true if this step runs a command (has a "run" field)
-func (s *WorkflowStep) IsRunStep() bool {
-	return s.Run != ""
 }
 
 // ToMap converts a WorkflowStep to a map[string]any for YAML generation
@@ -82,7 +81,7 @@ func (s *WorkflowStep) ToMap() map[string]any {
 func MapToStep(stepMap map[string]any) (*WorkflowStep, error) {
 	stepTypesLog.Printf("Converting map to workflow step: map_keys=%d", len(stepMap))
 	if stepMap == nil {
-		return nil, fmt.Errorf("step map is nil")
+		return nil, errors.New("step map is nil")
 	}
 
 	step := &WorkflowStep{}
@@ -117,6 +116,12 @@ func MapToStep(stepMap map[string]any) (*WorkflowStep, error) {
 		for k, v := range env {
 			if strVal, ok := v.(string); ok {
 				step.Env[k] = strVal
+			} else if v != nil {
+				// Arrays and maps are serialized as JSON so that shell consumers
+				// (e.g. jq --argjson) receive valid JSON. This handles both the
+				// []any / map[string]any case returned by encoding/json and the
+				// typed-slice case (e.g. []string) returned by goccy/go-yaml.
+				step.Env[k] = marshalEnvValue(v)
 			}
 		}
 	}
@@ -154,32 +159,15 @@ func (s *WorkflowStep) Clone() *WorkflowStep {
 
 	if s.With != nil {
 		clone.With = make(map[string]any, len(s.With))
-		for k, v := range s.With {
-			clone.With[k] = v
-		}
+		maps.Copy(clone.With, s.With)
 	}
 
 	if s.Env != nil {
 		clone.Env = make(map[string]string, len(s.Env))
-		for k, v := range s.Env {
-			clone.Env[k] = v
-		}
+		maps.Copy(clone.Env, s.Env)
 	}
 
 	return clone
-}
-
-// ToYAML converts the WorkflowStep to YAML string
-func (s *WorkflowStep) ToYAML() (string, error) {
-	stepTypesLog.Printf("Converting step to YAML: name=%s", s.Name)
-	stepMap := s.ToMap()
-	yamlBytes, err := yaml.Marshal(stepMap)
-	if err != nil {
-		stepTypesLog.Printf("Failed to marshal step to YAML: %v", err)
-		return "", fmt.Errorf("failed to marshal step to YAML: %w", err)
-	}
-	stepTypesLog.Printf("Successfully converted step to YAML: size=%d bytes", len(yamlBytes))
-	return string(yamlBytes), nil
 }
 
 // SliceToSteps converts a slice of any (typically []map[string]any from YAML parsing)
@@ -226,4 +214,52 @@ func StepsToSlice(steps []*WorkflowStep) []any {
 
 	stepTypesLog.Printf("Successfully converted %d typed steps to slice", len(result))
 	return result
+}
+
+// marshalEnvValue serializes a non-string env var value to a string suitable
+// for use in a GitHub Actions step env block.
+// Arrays and maps are serialized as JSON (e.g. ["a","b"]) so that shell
+// consumers such as `jq --argjson` receive valid JSON.
+// Typed slices produced by goccy/go-yaml (e.g. []string instead of []any)
+// are normalized via reflection before marshaling.
+// Scalar values (int, bool, float64, etc.) fall back to fmt.Sprint.
+func marshalEnvValue(v any) string {
+	switch val := v.(type) {
+	case []any:
+		if b, err := json.Marshal(val); err == nil {
+			return string(b)
+		}
+	case map[string]any:
+		if b, err := json.Marshal(val); err == nil {
+			return string(b)
+		}
+	case nil:
+		return ""
+	default:
+		rv := reflect.ValueOf(v)
+		switch rv.Kind() {
+		case reflect.Slice:
+			normalized := make([]any, rv.Len())
+			for i := range rv.Len() {
+				normalized[i] = rv.Index(i).Interface()
+			}
+			if b, err := json.Marshal(normalized); err == nil {
+				return string(b)
+			}
+		case reflect.Map:
+			keys := make([]string, 0, rv.Len())
+			for _, key := range rv.MapKeys() {
+				keys = append(keys, key.String())
+			}
+			sort.Strings(keys)
+			normalized := make(map[string]any, rv.Len())
+			for _, k := range keys {
+				normalized[k] = rv.MapIndex(reflect.ValueOf(k)).Interface()
+			}
+			if b, err := json.Marshal(normalized); err == nil {
+				return string(b)
+			}
+		}
+	}
+	return fmt.Sprint(v)
 }

@@ -58,9 +58,9 @@ This workflow uses repo memory.
 		t.Error("Expected push step in compiled workflow")
 	}
 
-	// Check for prompt
-	if !strings.Contains(lockFile, "## Repo Memory Available") {
-		t.Error("Expected repo memory prompt in compiled workflow")
+	// Check for prompt template file reference
+	if !strings.Contains(lockFile, "repo_memory_prompt.md") {
+		t.Error("Expected repo memory template file reference in compiled workflow")
 	}
 
 	// Check for memory directory path
@@ -189,9 +189,9 @@ This workflow uses multiple repo memories.
 		t.Error("Expected logs memory directory")
 	}
 
-	// Check for plural form in prompt
-	if !strings.Contains(lockFile, "## Repo Memory Locations Available") {
-		t.Error("Expected plural form in prompt for multiple memories")
+	// Check for plural form in prompt (multi template is used for multiple memories)
+	if !strings.Contains(lockFile, "repo_memory_prompt_multi.md") {
+		t.Error("Expected multi memory template file reference for multiple memories")
 	}
 }
 
@@ -243,7 +243,7 @@ This workflow has file validation.
 	}
 
 	// Check that push_repo_memory.cjs is being required (not inlined)
-	if !strings.Contains(lockFile, "require('/opt/gh-aw/actions/push_repo_memory.cjs')") {
+	if !strings.Contains(lockFile, "require('${{ runner.temp }}/gh-aw/actions/push_repo_memory.cjs')") {
 		t.Error("Expected push_repo_memory script to be loaded via require")
 	}
 
@@ -304,5 +304,63 @@ This workflow has repo-memory disabled.
 
 	if strings.Contains(lockFile, "## Repo Memory") {
 		t.Error("Should not have repo memory prompt when disabled")
+	}
+}
+
+// TestRepoMemoryGitHubEnterpriseSupport tests that GITHUB_SERVER_URL is used for GHE compatibility
+func TestRepoMemoryGitHubEnterpriseSupport(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-*")
+	workflowPath := filepath.Join(tmpDir, "test-workflow.md")
+
+	content := `---
+name: Test Repo Memory GHE
+on: workflow_dispatch
+engine: copilot
+tools:
+  repo-memory: true
+---
+
+# Test Workflow
+
+This workflow tests GitHub Enterprise support.
+`
+
+	if err := os.WriteFile(workflowPath, []byte(content), 0644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	compiler := NewCompiler()
+	if err := compiler.CompileWorkflow(workflowPath); err != nil {
+		t.Fatalf("Failed to compile workflow: %v", err)
+	}
+
+	// Read the generated lock file
+	lockPath := stringutil.MarkdownToLockFile(workflowPath)
+	lockContent, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+	lockFile := string(lockContent)
+
+	// Check that GITHUB_SERVER_URL is passed to clone step
+	if !strings.Contains(lockFile, "GITHUB_SERVER_URL: ${{ github.server_url }}") {
+		t.Error("Expected GITHUB_SERVER_URL environment variable in clone step")
+	}
+
+	// Check that GITHUB_SERVER_URL is passed to push step (in push_repo_memory job)
+	// The push step should include GITHUB_SERVER_URL in the env section
+	if !strings.Contains(lockFile, "GITHUB_SERVER_URL: ${{ github.server_url }}") {
+		t.Error("Expected GITHUB_SERVER_URL environment variable in push step")
+	}
+
+	// Verify that hardcoded github.com is NOT in git URLs
+	// The workflow should NOT contain hardcoded github.com URLs in git commands
+	if strings.Contains(lockFile, "@github.com/") {
+		t.Error("Found hardcoded @github.com in workflow - should use dynamic server URL")
+	}
+
+	// Check for the shell script that uses GITHUB_SERVER_URL
+	if !strings.Contains(lockFile, "bash \"${RUNNER_TEMP}/gh-aw/actions/clone_repo_memory_branch.sh\"") {
+		t.Error("Expected clone_repo_memory_branch.sh script invocation")
 	}
 }

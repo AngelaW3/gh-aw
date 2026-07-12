@@ -45,6 +45,54 @@ func TestGetWorkflowIDFromPath(t *testing.T) {
 	}
 }
 
+func TestSanitizeWorkflowIDForCacheKey(t *testing.T) {
+	tests := []struct {
+		name       string
+		workflowID string
+		expected   string
+	}{
+		{
+			name:       "smoke-copilot with hyphens",
+			workflowID: "smoke-copilot",
+			expected:   "smokecopilot",
+		},
+		{
+			name:       "Smoke-Copilot with capital letters",
+			workflowID: "Smoke-Copilot",
+			expected:   "smokecopilot",
+		},
+		{
+			name:       "multiple hyphens",
+			workflowID: "daily-code-metrics",
+			expected:   "dailycodemetrics",
+		},
+		{
+			name:       "no hyphens",
+			workflowID: "simple",
+			expected:   "simple",
+		},
+		{
+			name:       "uppercase no hyphens",
+			workflowID: "SIMPLE",
+			expected:   "simple",
+		},
+		{
+			name:       "mixed case with many hyphens",
+			workflowID: "Test-Workflow-With-Many-Parts",
+			expected:   "testworkflowwithmanyparts",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := SanitizeWorkflowIDForCacheKey(tt.workflowID)
+			if result != tt.expected {
+				t.Errorf("SanitizeWorkflowIDForCacheKey(%q) = %q, want %q", tt.workflowID, result, tt.expected)
+			}
+		})
+	}
+}
+
 // TestBuildJobsAndValidate tests the buildJobsAndValidate helper function
 func TestBuildJobsAndValidate(t *testing.T) {
 	tests := []struct {
@@ -177,6 +225,20 @@ func TestGenerateWorkflowHeader(t *testing.T) {
 			},
 		},
 		{
+			name: "header with env sources from main and import",
+			data: &WorkflowData{
+				EnvSources: map[string]string{
+					"MAIN_VAR":     "(main workflow)",
+					"IMPORTED_VAR": ".github/shared/target.md",
+				},
+			},
+			expectInStr: []string{
+				"# Frontmatter env variables:",
+				"#   - IMPORTED_VAR: .github/shared/target.md",
+				"#   - MAIN_VAR: (main workflow)",
+			},
+		},
+		{
 			name:        "minimal header",
 			data:        &WorkflowData{},
 			expectInStr: []string{},
@@ -188,7 +250,7 @@ func TestGenerateWorkflowHeader(t *testing.T) {
 			compiler := NewCompiler()
 			var yaml strings.Builder
 
-			compiler.generateWorkflowHeader(&yaml, tt.data, "")
+			compiler.generateWorkflowHeader(&yaml, tt.data, "", "", nil, nil)
 			result := yaml.String()
 
 			for _, expected := range tt.expectInStr {
@@ -304,6 +366,7 @@ func TestGenerateYAMLRefactored(t *testing.T) {
 					ID: "copilot",
 				},
 				MarkdownContent: "Test content",
+				RawMarkdown:     "# Test Workflow",
 			},
 			expectInStr: []string{
 				"# Test description",
@@ -321,7 +384,7 @@ func TestGenerateYAMLRefactored(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			compiler := NewCompiler()
 
-			result, err := compiler.generateYAML(tt.data, "test.md")
+			result, _, _, err := compiler.generateYAML(tt.data, "test.md")
 
 			if tt.shouldError && err == nil {
 				t.Errorf("generateYAML() expected error but got none")
@@ -339,57 +402,6 @@ func TestGenerateYAMLRefactored(t *testing.T) {
 			}
 		})
 	}
-}
-
-// TestGenerateCheckoutGitHubFolder verifies that when sparse checkout is generated,
-// it includes both .github and .agents folders
-func TestGenerateCheckoutGitHubFolder(t *testing.T) {
-	compiler := NewCompiler()
-
-	// Test that when checkout is generated, it includes both folders
-	// Note: Due to complex logic in shouldAddCheckoutStep, the sparse checkout
-	// may not be generated in simple test scenarios. This test verifies the
-	// output format when it is generated.
-	workflowData := &WorkflowData{
-		Permissions: "permissions:\n  contents: read",
-	}
-
-	result := compiler.generateCheckoutGitHubFolder(workflowData)
-
-	// If result is generated, verify it includes both .github and .agents
-	if result != nil {
-		checkoutStr := strings.Join(result, "")
-
-		if !strings.Contains(checkoutStr, "Checkout .github and .agents folders") {
-			t.Errorf("Step name should mention both .github and .agents folders, got: %s", checkoutStr)
-		}
-
-		if !strings.Contains(checkoutStr, ".github") || !strings.Contains(checkoutStr, ".agents") {
-			t.Errorf("Sparse checkout should include both .github and .agents folders, got: %s", checkoutStr)
-		}
-
-		t.Log("✓ Sparse checkout includes both .github and .agents folders")
-	} else {
-		t.Log("Sparse checkout not generated (expected with default logic)")
-	}
-
-	// Test negative cases
-	t.Run("without_contents_permission", func(t *testing.T) {
-		data := &WorkflowData{Permissions: "permissions: {}"}
-		if compiler.generateCheckoutGitHubFolder(data) != nil {
-			t.Error("Should not generate checkout without contents permission")
-		}
-	})
-
-	t.Run("with_action_tag", func(t *testing.T) {
-		data := &WorkflowData{
-			Permissions: "permissions:\n  contents: read",
-			Features:    map[string]any{"action-tag": "abc123"},
-		}
-		if compiler.generateCheckoutGitHubFolder(data) != nil {
-			t.Error("Should not generate checkout with action-tag")
-		}
-	})
 }
 
 // TestGeneratePlaceholderSubstitutionStep tests the generatePlaceholderSubstitutionStep function
@@ -461,7 +473,7 @@ func TestGeneratePlaceholderSubstitutionStep(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var yaml strings.Builder
-			generatePlaceholderSubstitutionStep(&yaml, tt.mappings, "      ")
+			generatePlaceholderSubstitutionStep(&yaml, tt.mappings, "      ", nil)
 			result := yaml.String()
 
 			for _, expected := range tt.expectInStr {

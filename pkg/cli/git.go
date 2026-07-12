@@ -1,36 +1,27 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 
-	"github.com/charmbracelet/huh"
+	"github.com/github/gh-aw/pkg/constants"
+
 	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/fileutil"
+	"github.com/github/gh-aw/pkg/gitutil"
 	"github.com/github/gh-aw/pkg/logger"
 )
 
 var gitLog = logger.New("cli:git")
 
 func isGitRepo() bool {
-	cmd := exec.Command("git", "rev-parse", "--git-dir")
-	return cmd.Run() == nil
-}
-
-// findGitRoot finds the root directory of the git repository
-func findGitRoot() (string, error) {
-	gitLog.Print("Finding git root directory")
-	cmd := exec.Command("git", "rev-parse", "--show-toplevel")
-	output, err := cmd.Output()
-	if err != nil {
-		gitLog.Printf("Failed to find git root: %v", err)
-		return "", fmt.Errorf("not in a git repository or git command failed: %w", err)
-	}
-	gitRoot := strings.TrimSpace(string(output))
-	gitLog.Printf("Found git root: %s", gitRoot)
-	return gitRoot, nil
+	_, err := gitutil.FindGitRoot()
+	return err == nil
 }
 
 // findGitRootForPath finds the root directory of the git repository containing the specified path
@@ -43,61 +34,197 @@ func findGitRootForPath(path string) (string, error) {
 		return "", fmt.Errorf("failed to get absolute path: %w", err)
 	}
 
+	// Validate the absolute path
+	absPath, err = fileutil.ValidateAbsolutePath(absPath)
+	if err != nil {
+		return "", fmt.Errorf("invalid path: %w", err)
+	}
+
 	// Use the directory containing the file
 	dir := filepath.Dir(absPath)
 
-	// Run git command in the file's directory
-	cmd := exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel")
-	output, err := cmd.Output()
+	// Find git root using filesystem traversal from the file's directory
+	gitRoot, err := gitutil.FindGitRootFrom(dir)
 	if err != nil {
 		return "", fmt.Errorf("failed to get repository root for path %s: %w", path, err)
 	}
-	gitRoot := strings.TrimSpace(string(output))
 	gitLog.Printf("Found git root for path: %s", gitRoot)
 	return gitRoot, nil
 }
 
 // parseGitHubRepoSlugFromURL extracts owner/repo from a GitHub URL
-// Supports both HTTPS (https://github.com/owner/repo) and SSH (git@github.com:owner/repo) formats
+// Supports HTTPS (https://github.com/owner/repo), SCP-style SSH (git@github.com:owner/repo),
+// and SSH URL scheme (ssh://git@github.com/owner/repo) formats.
+// Also supports GitHub Enterprise URLs.
 func parseGitHubRepoSlugFromURL(url string) string {
 	gitLog.Printf("Parsing GitHub repo slug from URL: %s", url)
 
 	// Remove .git suffix if present
 	url = strings.TrimSuffix(url, ".git")
 
-	// Handle HTTPS URLs: https://github.com/owner/repo
-	if strings.HasPrefix(url, "https://github.com/") {
-		slug := strings.TrimPrefix(url, "https://github.com/")
+	githubHost := getGitHubHost()
+	githubHostWithoutScheme := strings.TrimPrefix(strings.TrimPrefix(githubHost, "https://"), "http://")
+
+	// Handle HTTPS URLs: https://github.com/owner/repo or https://enterprise.github.com/owner/repo
+	if after, ok := strings.CutPrefix(url, githubHost+"/"); ok {
+		slug := after
 		gitLog.Printf("Extracted slug from HTTPS URL: %s", slug)
 		return slug
 	}
 
-	// Handle SSH URLs: git@github.com:owner/repo
-	if strings.HasPrefix(url, "git@github.com:") {
-		slug := strings.TrimPrefix(url, "git@github.com:")
+	// Handle SCP-style SSH URLs: git@github.com:owner/repo or git@enterprise.github.com:owner/repo
+	sshPrefix := "git@" + githubHostWithoutScheme + ":"
+	if after, ok := strings.CutPrefix(url, sshPrefix); ok {
+		slug := after
 		gitLog.Printf("Extracted slug from SSH URL: %s", slug)
 		return slug
+	}
+
+	// Handle SSH URL scheme: ssh://git@github.com/owner/repo or ssh://github.com/owner/repo
+	if after, ok := strings.CutPrefix(url, "ssh://"); ok {
+		// Strip optional user info (e.g. "git@")
+		if _, userStripped, hasAt := strings.Cut(after, "@"); hasAt {
+			after = userStripped
+		}
+		if slug, ok := strings.CutPrefix(after, githubHostWithoutScheme+"/"); ok {
+			gitLog.Printf("Extracted slug from SSH URL scheme: %s", slug)
+			return slug
+		}
 	}
 
 	gitLog.Print("Could not extract slug from URL")
 	return ""
 }
 
-// getRepositorySlugFromRemote extracts the repository slug (owner/repo) from git remote URL
+// extractHostFromRemoteURL extracts the host (optionally including port) from a git remote URL.
+// Supports HTTPS (https://host[:port]/path), HTTP (http://host[:port]/path), and SSH (git@host[:port]:path or ssh://git@host[:port]/path) formats.
+// Returns the host portion as "host[:port]" when parsed, or "github.com" as the default if the URL cannot be parsed.
+func extractHostFromRemoteURL(remoteURL string) string {
+	// HTTPS / HTTP format: https://[userinfo@]host/path or http://[userinfo@]host/path
+	// Use net/url.Parse to correctly handle all userinfo variants (user@, user:pass@,
+	// and passwords containing '@') and to extract the bare host without credentials.
+	for _, scheme := range []string{"https://", "http://"} {
+		if strings.HasPrefix(remoteURL, scheme) {
+			if u, err := url.Parse(remoteURL); err == nil && u.Host != "" {
+				return u.Host
+			}
+			// Fallback: strip scheme and any userinfo manually.
+			after := remoteURL[len(scheme):]
+			if host, _, found := strings.Cut(after, "/"); found {
+				// Strip optional userinfo (everything up to and including the last '@').
+				if idx := strings.LastIndex(host, "@"); idx >= 0 {
+					host = host[idx+1:]
+				}
+				return host
+			}
+			if idx := strings.LastIndex(after, "@"); idx >= 0 {
+				return after[idx+1:]
+			}
+			return after
+		}
+	}
+
+	// SSH scp-like format: git@host:path
+	if after, ok := strings.CutPrefix(remoteURL, "git@"); ok {
+		if host, _, found := strings.Cut(after, ":"); found {
+			return host
+		}
+	}
+
+	// SSH URL format: ssh://git@host/path or ssh://host/path
+	if after, ok := strings.CutPrefix(remoteURL, "ssh://"); ok {
+		// Strip optional user info (e.g. "git@")
+		if _, userStripped, hasAt := strings.Cut(after, "@"); hasAt {
+			after = userStripped
+		}
+		if host, _, found := strings.Cut(after, "/"); found {
+			return host
+		}
+		return after
+	}
+
+	return "github.com"
+}
+
+// resolveRemoteURL resolves the best git remote URL to use for a given directory.
+// It first tries the 'origin' remote for backward compatibility. If 'origin' is not
+// configured but exactly one other remote exists, that remote is used instead.
+// Returns the remote URL, the remote name used, and any error.
+// dir may be empty to use the current working directory.
+func resolveRemoteURL(dir string) (string, string, error) {
+	gitArgs := func(args ...string) *exec.Cmd {
+		if dir != "" {
+			return exec.Command("git", append([]string{"-C", dir}, args...)...)
+		}
+		return exec.Command("git", args...)
+	}
+
+	// First try 'origin' for backward compatibility
+	if output, err := gitArgs("config", "--get", "remote.origin.url").Output(); err == nil {
+		url := strings.TrimSpace(string(output))
+		if url != "" {
+			gitLog.Print("Using 'origin' remote")
+			return url, "origin", nil
+		}
+	}
+
+	// Fall back: list all remotes
+	output, err := gitArgs("remote").Output()
+	if err != nil {
+		return "", "", fmt.Errorf("failed to list git remotes: %w", err)
+	}
+
+	remoteNames := strings.Fields(strings.TrimSpace(string(output)))
+	if len(remoteNames) == 0 {
+		return "", "", errors.New("no git remotes configured")
+	}
+	if len(remoteNames) > 1 {
+		return "", "", fmt.Errorf("multiple git remotes configured (%s), no 'origin' remote found", strings.Join(remoteNames, ", "))
+	}
+
+	// Exactly one remote — use it
+	remoteName := remoteNames[0]
+	urlOutput, err := gitArgs("config", "--get", "remote."+remoteName+".url").Output()
+	if err != nil {
+		return "", "", fmt.Errorf("failed to get URL for remote %q: %w", remoteName, err)
+	}
+
+	url := strings.TrimSpace(string(urlOutput))
+	gitLog.Printf("No 'origin' remote found; using single configured remote %q", remoteName)
+	return url, remoteName, nil
+}
+
+// getHostFromOriginRemote returns the hostname of the git remote.
+// It prefers the 'origin' remote for backward compatibility. If 'origin' is not
+// configured but exactly one other remote exists, that remote is used instead.
+// For example, a remote URL of "https://ghes.example.com/org/repo.git" returns "ghes.example.com",
+// and "git@github.com:owner/repo.git" returns "github.com".
+// Returns "github.com" as the default if the remote URL cannot be determined.
+func getHostFromOriginRemote() string {
+	remoteURL, remoteName, err := resolveRemoteURL("")
+	if err != nil {
+		gitLog.Printf("Failed to resolve remote URL: %v", err)
+		return "github.com"
+	}
+
+	host := extractHostFromRemoteURL(remoteURL)
+	gitLog.Printf("Detected GitHub host from remote %q: %s", remoteName, host)
+	return host
+}
+
+// getRepositorySlugFromRemote extracts the repository slug (owner/repo) from git remote URL.
+// It prefers the 'origin' remote for backward compatibility. If 'origin' is not
+// configured but exactly one other remote exists, that remote is used instead.
 func getRepositorySlugFromRemote() string {
 	gitLog.Print("Getting repository slug from git remote")
 
-	// Try to get from git remote URL
-	cmd := exec.Command("git", "config", "--get", "remote.origin.url")
-	output, err := cmd.Output()
+	remoteURL, _, err := resolveRemoteURL("")
 	if err != nil {
-		gitLog.Printf("Failed to get remote URL: %v", err)
+		gitLog.Printf("Failed to resolve remote URL: %v", err)
 		return ""
 	}
 
-	url := strings.TrimSpace(string(output))
-	slug := parseGitHubRepoSlugFromURL(url)
-
+	slug := parseGitHubRepoSlugFromURL(remoteURL)
 	if slug != "" {
 		gitLog.Printf("Repository slug: %s", slug)
 	}
@@ -105,8 +232,61 @@ func getRepositorySlugFromRemote() string {
 	return slug
 }
 
+// getRepositorySlugFromRemotePreferringUpstream extracts the repository slug (owner/repo)
+// from git remotes, preferring the 'upstream' remote when available.
+// This keeps schedule scattering stable for fork checkouts where origin points to the fork.
+func getRepositorySlugFromRemotePreferringUpstream() string {
+	return getRepositorySlugFromDirPreferringUpstream("")
+}
+
+// getRepositorySlugFromDirPreferringUpstream extracts the repository slug (owner/repo)
+// for a git working directory, preferring the 'upstream' remote when available.
+func getRepositorySlugFromDirPreferringUpstream(dir string) string {
+	gitArgs := func(args ...string) *exec.Cmd {
+		if dir != "" {
+			return exec.Command("git", append([]string{"-C", dir}, args...)...)
+		}
+		return exec.Command("git", args...)
+	}
+
+	if output, err := gitArgs("config", "--get", "remote.upstream.url").Output(); err == nil {
+		upstreamURL := strings.TrimSpace(string(output))
+		if upstreamURL != "" {
+			slug := parseGitHubRepoSlugFromURL(upstreamURL)
+			if slug != "" {
+				gitLog.Printf("Repository slug from upstream remote: %s", slug)
+				return slug
+			}
+			gitLog.Printf("Unable to parse repository slug from upstream remote URL %q; falling back", upstreamURL)
+		}
+	}
+
+	remoteURL, _, err := resolveRemoteURL(dir)
+	if err != nil {
+		if dir == "" {
+			gitLog.Printf("Failed to resolve remote URL: %v", err)
+		} else {
+			gitLog.Printf("Failed to resolve remote URL for path: %v", err)
+		}
+		return ""
+	}
+
+	slug := parseGitHubRepoSlugFromURL(remoteURL)
+	if slug != "" {
+		if dir == "" {
+			gitLog.Printf("Repository slug: %s", slug)
+		} else {
+			gitLog.Printf("Repository slug for path: %s", slug)
+		}
+	}
+
+	return slug
+}
+
 // getRepositorySlugFromRemoteForPath extracts the repository slug (owner/repo) from the git remote URL
-// of the repository containing the specified file path
+// of the repository containing the specified file path.
+// It prefers the 'upstream' remote when available, and otherwise follows standard
+// remote resolution (origin first, then single-remote fallback).
 func getRepositorySlugFromRemoteForPath(path string) string {
 	gitLog.Printf("Getting repository slug for path: %s", path)
 
@@ -117,52 +297,45 @@ func getRepositorySlugFromRemoteForPath(path string) string {
 		return ""
 	}
 
-	// Use the directory containing the file
-	dir := filepath.Dir(absPath)
-
-	// Try to get from git remote URL in the file's repository
-	cmd := exec.Command("git", "-C", dir, "config", "--get", "remote.origin.url")
-	output, err := cmd.Output()
+	// Validate the absolute path
+	absPath, err = fileutil.ValidateAbsolutePath(absPath)
 	if err != nil {
-		gitLog.Printf("Failed to get remote URL for path: %v", err)
+		gitLog.Printf("Invalid path: %v", err)
 		return ""
 	}
 
-	url := strings.TrimSpace(string(output))
-	slug := parseGitHubRepoSlugFromURL(url)
+	// Use the directory containing the file
+	dir := filepath.Dir(absPath)
 
-	if slug != "" {
-		gitLog.Printf("Repository slug for path: %s", slug)
-	}
-
-	return slug
+	return getRepositorySlugFromDirPreferringUpstream(dir)
 }
 
 func stageWorkflowChanges() {
 	// Find git root and add .github/workflows relative to it
-	if gitRoot, err := findGitRoot(); err == nil {
-		workflowsPath := filepath.Join(gitRoot, ".github/workflows/")
+	if gitRoot, err := gitutil.FindGitRoot(); err == nil {
+		workflowsPath := filepath.Join(gitRoot, constants.WorkflowsDirSlash)
 		_ = exec.Command("git", "-C", gitRoot, "add", workflowsPath).Run()
 
 		// Also stage .gitattributes if it was modified
 		_ = stageGitAttributesIfChanged()
 	} else {
 		// Fallback to relative path if git root can't be found
-		_ = exec.Command("git", "add", ".github/workflows/").Run()
+		_ = exec.Command("git", "add", constants.WorkflowsDirSlash).Run()
 		_ = exec.Command("git", "add", ".gitattributes").Run()
 	}
 }
 
-// ensureGitAttributes ensures that .gitattributes contains the entry to mark .lock.yml files as generated
-func ensureGitAttributes() error {
+// ensureGitAttributes ensures that .gitattributes contains the entry to mark .lock.yml files as generated.
+// It returns true if the file was modified, false if it was already up to date.
+func ensureGitAttributes() (bool, error) {
 	gitLog.Print("Ensuring .gitattributes is updated")
-	gitRoot, err := findGitRoot()
+	gitRoot, err := gitutil.FindGitRoot()
 	if err != nil {
-		return err // Not in a git repository, skip
+		return false, err // Not in a git repository, skip
 	}
 
 	gitAttributesPath := filepath.Join(gitRoot, ".gitattributes")
-	lockYmlEntry := ".github/workflows/*.lock.yml linguist-generated=true merge=ours"
+	lockYmlEntry := constants.WorkflowsLockYmlGitAttributesEntry
 	requiredEntries := []string{lockYmlEntry}
 
 	// Read existing .gitattributes file if it exists
@@ -184,7 +357,7 @@ func ensureGitAttributes() error {
 				break
 			}
 			// Check for old format entries that need updating
-			if strings.HasPrefix(trimmedLine, ".github/workflows/*.lock.yml") && required == lockYmlEntry {
+			if strings.HasPrefix(trimmedLine, constants.WorkflowsLockYmlGlob) && required == lockYmlEntry {
 				gitLog.Print("Updating old .gitattributes entry format")
 				lines[i] = lockYmlEntry
 				found = true
@@ -205,23 +378,23 @@ func ensureGitAttributes() error {
 
 	if !modified {
 		gitLog.Print(".gitattributes already contains required entries")
-		return nil
+		return false, nil
 	}
 
 	// Write back to file with owner-only read/write permissions (0600) for security best practices
 	content := strings.Join(lines, "\n")
-	if err := os.WriteFile(gitAttributesPath, []byte(content), 0600); err != nil {
+	if err := os.WriteFile(gitAttributesPath, []byte(content), constants.FilePermSensitive); err != nil {
 		gitLog.Printf("Failed to write .gitattributes: %v", err)
-		return fmt.Errorf("failed to write .gitattributes: %w", err)
+		return false, fmt.Errorf("failed to write .gitattributes: %w", err)
 	}
 
 	gitLog.Print("Successfully updated .gitattributes")
-	return nil
+	return true, nil
 }
 
 // stageGitAttributesIfChanged stages .gitattributes if it was modified
 func stageGitAttributesIfChanged() error {
-	gitRoot, err := findGitRoot()
+	gitRoot, err := gitutil.FindGitRoot()
 	if err != nil {
 		return err
 	}
@@ -232,25 +405,24 @@ func stageGitAttributesIfChanged() error {
 // ensureLogsGitignore ensures that .github/aw/logs/.gitignore exists to ignore log files
 func ensureLogsGitignore() error {
 	gitLog.Print("Ensuring .github/aw/logs/.gitignore exists")
-	gitRoot, err := findGitRoot()
+	gitRoot, err := gitutil.FindGitRoot()
 	if err != nil {
 		return err // Not in a git repository, skip
 	}
 
-	logsDir := filepath.Join(gitRoot, ".github", "aw", "logs")
-	gitignorePath := filepath.Join(logsDir, ".gitignore")
+	gitignorePath := filepath.Join(gitRoot, ".github", "aw", "logs", ".gitignore")
 
 	// Check if .gitignore already exists
 	if _, err := os.Stat(gitignorePath); err == nil {
-		gitLog.Print(".github/aw/logs/.gitignore already exists")
+		gitLog.Print(".github/aw/logs/.gitignore already exists") //nolint:hardcodedfilepath
 		return nil
 	}
 
 	gitLog.Print("Creating .github/aw/logs directory and .gitignore")
 	// Create the logs directory if it doesn't exist
-	if err := os.MkdirAll(logsDir, 0755); err != nil {
-		gitLog.Printf("Failed to create logs directory: %v", err)
-		return fmt.Errorf("failed to create .github/aw/logs directory: %w", err)
+	if err := fileutil.EnsureParentDir(gitignorePath, constants.DirPermPublic); err != nil {
+		gitLog.Printf("Failed to ensure .github/aw/logs/.gitignore parent directory: %v", err)
+		return fmt.Errorf("failed to create parent directory for .github/aw/logs/.gitignore: %w", err)
 	}
 
 	// Write the .gitignore file with owner-only read/write permissions (0600) for security best practices
@@ -260,7 +432,7 @@ func ensureLogsGitignore() error {
 # But keep the .gitignore file itself
 !.gitignore
 `
-	if err := os.WriteFile(gitignorePath, []byte(gitignoreContent), 0600); err != nil {
+	if err := os.WriteFile(gitignorePath, []byte(gitignoreContent), constants.FilePermSensitive); err != nil {
 		gitLog.Printf("Failed to write .gitignore: %v", err)
 		return fmt.Errorf("failed to write .github/aw/logs/.gitignore: %w", err)
 	}
@@ -282,7 +454,7 @@ func getCurrentBranch() (string, error) {
 	branch := strings.TrimSpace(string(output))
 	if branch == "" {
 		gitLog.Print("Could not determine current branch")
-		return "", fmt.Errorf("could not determine current branch")
+		return "", errors.New("could not determine current branch")
 	}
 
 	gitLog.Printf("Current branch: %s", branch)
@@ -291,7 +463,7 @@ func getCurrentBranch() (string, error) {
 
 // createAndSwitchBranch creates a new branch and switches to it
 func createAndSwitchBranch(branchName string, verbose bool) error {
-	console.LogVerbose(verbose, fmt.Sprintf("Creating and switching to branch: %s", branchName))
+	console.LogVerbose(verbose, "Creating and switching to branch: "+branchName)
 
 	cmd := exec.Command("git", "checkout", "-b", branchName)
 	if err := cmd.Run(); err != nil {
@@ -303,7 +475,7 @@ func createAndSwitchBranch(branchName string, verbose bool) error {
 
 // switchBranch switches to the specified branch
 func switchBranch(branchName string, verbose bool) error {
-	console.LogVerbose(verbose, fmt.Sprintf("Switching to branch: %s", branchName))
+	console.LogVerbose(verbose, "Switching to branch: "+branchName)
 
 	cmd := exec.Command("git", "checkout", branchName)
 	if err := cmd.Run(); err != nil {
@@ -315,11 +487,13 @@ func switchBranch(branchName string, verbose bool) error {
 
 // commitChanges commits all staged changes with the given message
 func commitChanges(message string, verbose bool) error {
-	console.LogVerbose(verbose, fmt.Sprintf("Committing changes with message: %s", message))
+	console.LogVerbose(verbose, "Committing changes with message: "+message)
 
 	cmd := exec.Command("git", "commit", "-m", message)
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("failed to commit changes: %w", err)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		gitLog.Printf("Failed to commit: %v, output: %s", err, string(output))
+		outputStr := strings.TrimSpace(string(output))
+		return fmt.Errorf("failed to commit changes: %w\n%s", err, outputStr)
 	}
 
 	return nil
@@ -327,7 +501,7 @@ func commitChanges(message string, verbose bool) error {
 
 // pushBranch pushes the specified branch to origin
 func pushBranch(branchName string, verbose bool) error {
-	console.LogVerbose(verbose, fmt.Sprintf("Pushing branch: %s", branchName))
+	console.LogVerbose(verbose, "Pushing branch: "+branchName)
 
 	cmd := exec.Command("git", "push", "-u", "origin", branchName)
 	if err := cmd.Run(); err != nil {
@@ -348,7 +522,7 @@ func checkCleanWorkingDirectory(verbose bool) error {
 	}
 
 	if len(strings.TrimSpace(string(output))) > 0 {
-		return fmt.Errorf("working directory has uncommitted changes, please commit or stash them first")
+		return errors.New("working directory has uncommitted changes, please commit or stash them first")
 	}
 
 	console.LogVerbose(verbose, "Working directory is clean")
@@ -360,63 +534,6 @@ type WorkflowFileStatus struct {
 	IsModified         bool // File has unstaged changes
 	IsStaged           bool // File has staged changes
 	HasUnpushedCommits bool // File has unpushed commits affecting it
-}
-
-// ToGitRootRelativePath converts a path to be relative to the git root directory
-// This provides stable paths regardless of the current working directory
-func ToGitRootRelativePath(path string) string {
-	gitLog.Printf("Normalizing path to git root: %s", path)
-
-	// If it's not an absolute path, try to make it absolute first
-	absPath := path
-	if !filepath.IsAbs(path) {
-		wd, err := os.Getwd()
-		if err != nil {
-			gitLog.Printf("Failed to get working directory: %v", err)
-			return path
-		}
-		absPath = filepath.Join(wd, path)
-		gitLog.Printf("Converted to absolute path: %s", absPath)
-	}
-
-	// Clean the absolute path
-	absPath = filepath.Clean(absPath)
-
-	// Find the git root by looking for .github directory
-	// Walk up the directory tree to find it
-	currentDir := filepath.Dir(absPath)
-	for {
-		githubDir := filepath.Join(currentDir, ".github")
-		if info, err := os.Stat(githubDir); err == nil && info.IsDir() {
-			gitLog.Printf("Found .github directory at: %s", currentDir)
-			// Found the git root, now make path relative to it
-			relPath, err := filepath.Rel(currentDir, absPath)
-			if err != nil {
-				gitLog.Printf("Failed to make path relative to git root: %v", err)
-				return path
-			}
-			gitLog.Printf("Normalized path: %s", relPath)
-			return relPath
-		}
-
-		// Move up one directory
-		parentDir := filepath.Dir(currentDir)
-		if parentDir == currentDir {
-			// Reached the root of the filesystem without finding .github
-			// Fall back to current working directory relative path
-			gitLog.Printf("Could not find .github directory, falling back to current working directory")
-			wd, err := os.Getwd()
-			if err != nil {
-				return path
-			}
-			relPath, err := filepath.Rel(wd, absPath)
-			if err != nil {
-				return path
-			}
-			return relPath
-		}
-		currentDir = parentDir
-	}
 }
 
 // checkWorkflowFileStatus checks if a workflow file has local modifications, staged changes, or unpushed commits
@@ -432,7 +549,7 @@ func checkWorkflowFileStatus(workflowPath string) (*WorkflowFileStatus, error) {
 	}
 
 	// Get the absolute path relative to git root
-	gitRoot, err := findGitRoot()
+	gitRoot, err := gitutil.FindGitRoot()
 	if err != nil {
 		gitLog.Printf("Failed to find git root: %v", err)
 		return status, nil // Not in a git repository, return empty status
@@ -499,7 +616,7 @@ func checkWorkflowFileStatus(workflowPath string) (*WorkflowFileStatus, error) {
 	gitLog.Printf("Upstream branch: %s", upstream)
 
 	// Check if there are commits in the current branch that affect this file and aren't in upstream
-	cmd = exec.Command("git", "-C", gitRoot, "log", fmt.Sprintf("%s..HEAD", upstream), "--oneline", "--", relPath)
+	cmd = exec.Command("git", "-C", gitRoot, "log", upstream+"..HEAD", "--oneline", "--", relPath)
 	output, err = cmd.Output()
 	if err != nil {
 		gitLog.Printf("Failed to check unpushed commits: %v", err)
@@ -514,43 +631,6 @@ func checkWorkflowFileStatus(workflowPath string) (*WorkflowFileStatus, error) {
 	return status, nil
 }
 
-// hasChangesToCommit checks if there are any changes in the working directory
-func hasChangesToCommit() (bool, error) {
-	gitLog.Print("Checking for modified files")
-	cmd := exec.Command("git", "status", "--porcelain")
-	output, err := cmd.Output()
-	if err != nil {
-		gitLog.Printf("Failed to check git status: %v", err)
-		return false, fmt.Errorf("failed to check git status: %w", err)
-	}
-
-	hasChanges := len(strings.TrimSpace(string(output))) > 0
-	gitLog.Printf("Has changes to commit: %v", hasChanges)
-	return hasChanges, nil
-}
-
-// hasRemote checks if a remote repository named 'origin' is configured
-func hasRemote() bool {
-	gitLog.Print("Checking for remote repository")
-	cmd := exec.Command("git", "remote", "get-url", "origin")
-	err := cmd.Run()
-	hasRemoteRepo := err == nil
-	gitLog.Printf("Has remote repository: %v", hasRemoteRepo)
-	return hasRemoteRepo
-}
-
-// pullFromRemote pulls the latest changes from the remote repository using rebase
-func pullFromRemote(verbose bool) error {
-	gitLog.Print("Pulling latest changes from remote")
-	pullCmd := exec.Command("git", "pull", "--rebase")
-	if output, err := pullCmd.CombinedOutput(); err != nil {
-		gitLog.Printf("Failed to pull changes: %v, output: %s", err, string(output))
-		return fmt.Errorf("failed to pull changes: %w", err)
-	}
-	gitLog.Print("Successfully pulled latest changes")
-	return nil
-}
-
 // stageAllChanges stages all modified files using git add -A
 func stageAllChanges(verbose bool) error {
 	gitLog.Print("Staging all changes")
@@ -560,187 +640,5 @@ func stageAllChanges(verbose bool) error {
 		return fmt.Errorf("failed to stage changes: %w", err)
 	}
 	gitLog.Print("Successfully staged all changes")
-	return nil
-}
-
-// pushToRemote pushes the current branch to the remote repository
-func pushToRemote(verbose bool) error {
-	gitLog.Print("Pushing changes to remote")
-	pushCmd := exec.Command("git", "push")
-	if output, err := pushCmd.CombinedOutput(); err != nil {
-		gitLog.Printf("Failed to push changes: %v, output: %s", err, string(output))
-		return fmt.Errorf("failed to push changes: %w\nOutput: %s", err, string(output))
-	}
-	gitLog.Print("Successfully pushed changes to remote")
-	return nil
-}
-
-// commitAndPushChanges is a helper that orchestrates the full commit and push workflow
-// It checks for changes, pulls from remote (if exists), stages all changes, commits, and pushes (if remote exists)
-func commitAndPushChanges(commitMessage string, verbose bool) error {
-	gitLog.Printf("Starting commit and push workflow with message: %s", commitMessage)
-
-	// Check if there are any changes to commit
-	hasChanges, err := hasChangesToCommit()
-	if err != nil {
-		return err
-	}
-
-	if !hasChanges {
-		gitLog.Print("No changes to commit")
-		return nil
-	}
-
-	// Pull latest changes from remote before committing (if remote exists)
-	if hasRemote() {
-		gitLog.Print("Remote repository exists, pulling latest changes")
-		if err := pullFromRemote(verbose); err != nil {
-			return err
-		}
-	} else {
-		gitLog.Print("No remote repository configured, skipping pull")
-	}
-
-	// Stage all modified files
-	if err := stageAllChanges(verbose); err != nil {
-		return err
-	}
-
-	// Commit the changes
-	gitLog.Printf("Committing changes with message: %s", commitMessage)
-	if err := commitChanges(commitMessage, verbose); err != nil {
-		gitLog.Printf("Failed to commit changes: %v", err)
-		return fmt.Errorf("failed to commit changes: %w", err)
-	}
-
-	// Push the changes (only if remote exists)
-	if hasRemote() {
-		gitLog.Print("Remote repository exists, pushing changes")
-		if err := pushToRemote(verbose); err != nil {
-			return err
-		}
-	} else {
-		gitLog.Print("No remote repository configured, skipping push")
-	}
-
-	gitLog.Print("Commit and push workflow completed successfully")
-	return nil
-}
-
-// getDefaultBranch gets the default branch name for the repository
-func getDefaultBranch() (string, error) {
-	gitLog.Print("Getting default branch name")
-
-	// Get repository slug (owner/repo)
-	repoSlug := getRepositorySlugFromRemote()
-	if repoSlug == "" {
-		gitLog.Print("No remote repository configured, cannot determine default branch")
-		return "", fmt.Errorf("no remote repository configured")
-	}
-
-	// Parse owner and repo from slug
-	parts := strings.Split(repoSlug, "/")
-	if len(parts) != 2 {
-		gitLog.Printf("Invalid repository slug format: %s", repoSlug)
-		return "", fmt.Errorf("invalid repository slug format: %s", repoSlug)
-	}
-
-	owner, repo := parts[0], parts[1]
-
-	// Use gh CLI to get default branch from GitHub API
-	cmd := exec.Command("gh", "api", fmt.Sprintf("/repos/%s/%s", owner, repo), "--jq", ".default_branch")
-	output, err := cmd.Output()
-	if err != nil {
-		gitLog.Printf("Failed to get default branch: %v", err)
-		return "", fmt.Errorf("failed to get default branch: %w", err)
-	}
-
-	defaultBranch := strings.TrimSpace(string(output))
-	if defaultBranch == "" {
-		gitLog.Print("Empty default branch returned")
-		return "", fmt.Errorf("could not determine default branch")
-	}
-
-	gitLog.Printf("Default branch: %s", defaultBranch)
-	return defaultBranch, nil
-}
-
-// checkOnDefaultBranch checks if the current branch is the default branch
-// Returns an error if no remote is configured or if not on the default branch
-func checkOnDefaultBranch(verbose bool) error {
-	gitLog.Print("Checking if on default branch")
-
-	// Get current branch
-	currentBranch, err := getCurrentBranch()
-	if err != nil {
-		return fmt.Errorf("failed to get current branch: %w", err)
-	}
-
-	// Get default branch
-	defaultBranch, err := getDefaultBranch()
-	if err != nil {
-		// If no remote is configured, fail the push operation
-		if strings.Contains(err.Error(), "no remote repository configured") {
-			gitLog.Print("No remote configured, cannot push")
-			return fmt.Errorf("--push requires a remote repository to be configured")
-		}
-		return fmt.Errorf("failed to get default branch: %w", err)
-	}
-
-	// Compare branches
-	if currentBranch != defaultBranch {
-		gitLog.Printf("Not on default branch: current=%s, default=%s", currentBranch, defaultBranch)
-		return fmt.Errorf("not on default branch: current branch is '%s', default branch is '%s'", currentBranch, defaultBranch)
-	}
-
-	gitLog.Printf("On default branch: %s", currentBranch)
-	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("✓ On default branch: %s", currentBranch)))
-	}
-	return nil
-}
-
-// confirmPushOperation prompts the user to confirm push operation (skips in CI)
-func confirmPushOperation(verbose bool) error {
-	gitLog.Print("Checking if user confirmation is needed for push operation")
-
-	// Skip confirmation in CI environments
-	if IsRunningInCI() {
-		gitLog.Print("Running in CI, skipping user confirmation")
-		if verbose {
-			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Running in CI - skipping confirmation prompt"))
-		}
-		return nil
-	}
-
-	// Prompt user for confirmation
-	gitLog.Print("Prompting user for push confirmation")
-	fmt.Fprintln(os.Stderr, "")
-	fmt.Fprintln(os.Stderr, console.FormatWarningMessage("This will commit and push changes to the remote repository."))
-
-	var confirmed bool
-	form := huh.NewForm(
-		huh.NewGroup(
-			huh.NewConfirm().
-				Title("Do you want to proceed with commit and push?").
-				Description("This will stage all changes, commit them, and push to the remote repository").
-				Value(&confirmed),
-		),
-	).WithAccessible(console.IsAccessibleMode())
-
-	if err := form.Run(); err != nil {
-		gitLog.Printf("Confirmation prompt failed: %v", err)
-		return fmt.Errorf("confirmation prompt failed: %w", err)
-	}
-
-	if !confirmed {
-		gitLog.Print("User declined push operation")
-		return fmt.Errorf("push operation cancelled by user")
-	}
-
-	gitLog.Print("User confirmed push operation")
-	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("✓ Push operation confirmed"))
-	}
 	return nil
 }

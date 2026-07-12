@@ -1,7 +1,10 @@
 ---
+private: true
+emoji: "🔒"
 description: Security-focused AI agent that reviews pull requests to identify changes that could weaken security posture or extend AWF boundaries
 on:
   slash_command:
+    strategy: centralized
     name: security-review
     events: [pull_request_comment, pull_request_review_comment]
 permissions:
@@ -11,8 +14,8 @@ permissions:
   discussions: read
   issues: read
   security-events: read
+  copilot-requests: write
 tools:
-  cache-memory: true
   github:
     toolsets: [all]
   agentic-workflows:
@@ -20,19 +23,17 @@ tools:
   edit:
   web-fetch:
 safe-outputs:
-  add-comment:
-    max: 1
-  create-pull-request-review-comment:
-    max: 10
-    side: "RIGHT"
   messages:
-    footer: "> 🔒 *Security review by [{workflow_name}]({run_url})*"
+    footer: "> 🔒 *Security review by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
     run-started: "🔍 [{workflow_name}]({run_url}) is analyzing this {event_type} for security implications..."
     run-success: "🔒 [{workflow_name}]({run_url}) completed the security review."
     run-failure: "⚠️ [{workflow_name}]({run_url}) {status} during security review."
 timeout-minutes: 15
 imports:
-  - shared/mood.md
+  - uses: shared/pr-review-base.md
+  - shared/security-analysis-base.md
+
+  - shared/otlp.md
 ---
 
 # Security Review Agent 🔒
@@ -50,7 +51,7 @@ Carefully review pull request changes to identify any modifications that could:
 
 - **Repository**: ${{ github.repository }}
 - **Pull Request**: #${{ github.event.issue.number }}
-- **Comment**: "${{ needs.activation.outputs.text }}"
+- **Comment**: "${{ steps.sanitized.outputs.text }}"
 
 ## Security Review Areas
 
@@ -99,7 +100,7 @@ The AWF controls network access, sandboxing, and command execution. Look for:
 - Target repositories being expanded (`target-repo:`)
 - Label or permission restrictions being removed
 
-**Safe Inputs (`safe-inputs:` field)**
+**MCP Scripts (`mcp-scripts:` field)**
 - New scripts being added with secret access
 - Environment variables exposing sensitive data
 - External command execution in scripts
@@ -175,9 +176,9 @@ For each security concern found:
    - Potential attack vector or risk
    - Recommended mitigation or alternative
 
-### Step 5: Summary Comment
+### Step 5: Submit the Review
 
-Create a summary comment with:
+Submit a review using `submit_pull_request_review` with:
 - Total number of security concerns by severity
 - Overview of boundaries affected
 - Recommendations for the PR author
@@ -239,3 +240,5 @@ Use cache memory at `/tmp/gh-aw/cache-memory/` to:
 - Acknowledge when security improvements are made (not just concerns)
 
 Begin your security review. 🔒
+
+{{#runtime-import shared/noop-reminder.md}}

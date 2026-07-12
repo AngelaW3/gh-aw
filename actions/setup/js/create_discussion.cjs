@@ -10,12 +10,28 @@ const HANDLER_TYPE = "create_discussion";
 
 const { getTrackerID } = require("./get_tracker_id.cjs");
 const { sanitizeTitle, applyTitlePrefix } = require("./sanitize_title.cjs");
-const { replaceTemporaryIdReferences } = require("./temporary_id.cjs");
-const { parseAllowedRepos, getDefaultTargetRepo, validateRepo, parseRepoSlug } = require("./repo_helpers.cjs");
+const { generateTemporaryId, isTemporaryId, normalizeTemporaryId, getOrGenerateTemporaryId, replaceTemporaryIdReferences } = require("./temporary_id.cjs");
+const { resolveTargetRepoConfig, resolveAndValidateRepo } = require("./repo_helpers.cjs");
+const { createAuthenticatedGitHubClient } = require("./handler_auth.cjs");
 const { removeDuplicateTitleFromDescription } = require("./remove_duplicate_title.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
-const { createExpirationLine, generateFooterWithExpiration } = require("./ephemerals.cjs");
-const { generateWorkflowIdMarker } = require("./generate_footer.cjs");
+const { ERR_VALIDATION } = require("./error_codes.cjs");
+const { createExpirationLine, generateFooterWithExpiration, addExpirationToFooter } = require("./ephemerals.cjs");
+const { assembleMarkdownBodyParts } = require("./markdown_body_helpers.cjs");
+const { getBodyHeader } = require("./messages_header.cjs");
+const { generateWorkflowIdMarker, generateWorkflowCallIdMarker, generateCloseKeyMarker, normalizeCloseOlderKey } = require("./generate_footer.cjs");
+const { sanitizeContent } = require("./sanitize_content.cjs");
+const { sanitizeLabelContent } = require("./sanitize_label_content.cjs");
+const { tryEnforceArrayLimit } = require("./limit_enforcement_helpers.cjs");
+const { logStagedPreviewInfo } = require("./staged_preview.cjs");
+const { isStagedMode } = require("./safe_output_helpers.cjs");
+const { closeOlderDiscussions: closeOlderDiscussionsFunc } = require("./close_older_discussions.cjs");
+const { parseBoolTemplatable } = require("./templatable.cjs");
+const { buildWorkflowRunUrl } = require("./workflow_metadata_helpers.cjs");
+const { generateHistoryLink, generateHistoryUrl } = require("./generate_history_link.cjs");
+const { MAX_LABELS } = require("./constants.cjs");
+const { fetchAllRepoLabels } = require("./github_api_helpers.cjs");
+const { resolveAllowedMentionsFromPayload } = require("./resolve_mentions_from_payload.cjs");
 
 /**
  * Fetch repository ID and discussion categories for a repository
@@ -23,7 +39,7 @@ const { generateWorkflowIdMarker } = require("./generate_footer.cjs");
  * @param {string} repo - Repository name
  * @returns {Promise<{repositoryId: string, discussionCategories: Array<{id: string, name: string, slug: string, description: string}>}|null>}
  */
-async function fetchRepoDiscussionInfo(owner, repo) {
+async function fetchRepoDiscussionInfo(githubClient, owner, repo) {
   const repositoryQuery = `
     query($owner: String!, $repo: String!) {
       repository(owner: $owner, name: $repo) {
@@ -39,7 +55,7 @@ async function fetchRepoDiscussionInfo(owner, repo) {
       }
     }
   `;
-  const queryResult = await github.graphql(repositoryQuery, {
+  const queryResult = await githubClient.graphql(repositoryQuery, {
     owner: owner,
     repo: repo,
   });
@@ -85,8 +101,21 @@ function resolveCategoryId(categoryConfig, itemCategory, categories) {
     }
   }
 
-  // Fall back to first category if available
+  // Fall back to "Announcements" category if available, otherwise first category
   if (categories.length > 0) {
+    // Try to find an "Announcements" category (case-insensitive)
+    const announcementCategory = categories.find(cat => cat.name.toLowerCase() === "announcements" || cat.slug.toLowerCase() === "announcements");
+
+    if (announcementCategory) {
+      return {
+        id: announcementCategory.id,
+        matchType: "fallback-announcement",
+        name: announcementCategory.name,
+        requestedCategory: categoryToMatch,
+      };
+    }
+
+    // Otherwise use first category
     return {
       id: categories[0].id,
       matchType: "fallback",
@@ -99,19 +128,111 @@ function resolveCategoryId(categoryConfig, itemCategory, categories) {
 }
 
 /**
+ * Fetches label node IDs for the given label names
+ * @param {string} owner - Repository owner
+ * @param {string} repo - Repository name
+ * @param {string[]} labelNames - Array of label names to fetch IDs for
+ * @returns {Promise<Array<{name: string, id: string}>>} Array of label objects with name and ID
+ */
+async function fetchLabelIds(githubClient, owner, repo, labelNames) {
+  if (!labelNames || labelNames.length === 0) {
+    return [];
+  }
+
+  try {
+    const allLabels = await fetchAllRepoLabels(githubClient, owner, repo);
+    const labelMap = new Map(allLabels.map(label => [label.name.toLowerCase(), label]));
+
+    // Match requested labels (case-insensitive)
+    const matchedLabels = [];
+    const unmatchedLabels = [];
+
+    for (const requestedLabel of labelNames) {
+      const normalizedName = requestedLabel.toLowerCase();
+      const matchedLabel = labelMap.get(normalizedName);
+      if (matchedLabel) {
+        matchedLabels.push({ name: matchedLabel.name, id: matchedLabel.id });
+      } else {
+        unmatchedLabels.push(requestedLabel);
+      }
+    }
+
+    if (unmatchedLabels.length > 0) {
+      core.warning(`Could not find label IDs for: ${unmatchedLabels.join(", ")}`);
+      const MAX_DISPLAY = 20;
+      const displayedLabels = allLabels.slice(0, MAX_DISPLAY).map(l => l.name);
+      const truncationNote = allLabels.length > MAX_DISPLAY ? ` … (${allLabels.length} total)` : "";
+      core.info(`These labels may not exist in the repository. Available labels: ${displayedLabels.join(", ")}${truncationNote}`);
+    }
+
+    return matchedLabels;
+  } catch (error) {
+    core.warning(`Failed to fetch label IDs: ${getErrorMessage(error)}`);
+    return [];
+  }
+}
+
+/**
+ * Applies labels to a discussion using GraphQL
+ * @param {string} discussionId - Discussion node ID
+ * @param {string[]} labelIds - Array of label node IDs to add
+ * @returns {Promise<boolean>} True if labels were applied successfully
+ */
+async function applyLabelsToDiscussion(githubClient, discussionId, labelIds) {
+  if (!labelIds || labelIds.length === 0) {
+    return true; // Nothing to do
+  }
+
+  try {
+    const addLabelsMutation = `
+      mutation($labelableId: ID!, $labelIds: [ID!]!) {
+        addLabelsToLabelable(input: {
+          labelableId: $labelableId,
+          labelIds: $labelIds
+        }) {
+          labelable {
+            ... on Discussion {
+              id
+              labels(first: 10) {
+                nodes {
+                  name
+                }
+              }
+            }
+          }
+        }
+      }
+    `;
+
+    const mutationResult = await githubClient.graphql(addLabelsMutation, {
+      labelableId: discussionId,
+      labelIds: labelIds,
+    });
+
+    const appliedLabels = mutationResult?.addLabelsToLabelable?.labelable?.labels?.nodes || [];
+    core.info(`Successfully applied ${appliedLabels.length} labels to discussion`);
+    return true;
+  } catch (error) {
+    core.warning(`Failed to apply labels to discussion: ${getErrorMessage(error)}`);
+    return false;
+  }
+}
+
+/**
  * Checks if an error is a permissions-related error
  * @param {string} errorMessage - The error message to check
  * @returns {boolean} True if the error is permissions-related
  */
 function isPermissionsError(errorMessage) {
+  const msg = errorMessage.toLowerCase();
   return (
-    errorMessage.includes("Resource not accessible") ||
-    errorMessage.includes("Insufficient permissions") ||
-    errorMessage.includes("Bad credentials") ||
-    errorMessage.includes("Not Authenticated") ||
-    errorMessage.includes("requires authentication") ||
-    errorMessage.includes("Discussions not enabled") ||
-    errorMessage.includes("Failed to fetch repository information")
+    msg.includes("resource not accessible") ||
+    msg.includes("insufficient permissions") ||
+    msg.includes("bad credentials") ||
+    msg.includes("not authenticated") ||
+    msg.includes("requires authentication") ||
+    msg.includes("discussions not enabled") ||
+    msg.includes("failed to fetch repository information")
   );
 }
 
@@ -127,7 +248,7 @@ function isPermissionsError(errorMessage) {
 async function handleFallbackToIssue(createIssueHandler, item, qualifiedItemRepo, resolvedTemporaryIds, contextMessage) {
   try {
     // Prepare issue message with a note about the fallback
-    const fallbackNote = `\n\n---\n\n> **Note:** This was intended to be a discussion, but discussions could not be created due to permissions issues. This issue was created as a fallback.\n`;
+    const fallbackNote = `\n\n---\n\n> [!WARNING]\n> This was intended to be a discussion, but discussions could not be created due to permissions issues. This issue was created as a fallback.\n> To enable discussions, ensure the repository has an Announcements category (announcement-capable) configured.\n`;
     const issueMessage = {
       ...item,
       body: (item.body || "") + fallbackNote,
@@ -170,14 +291,36 @@ async function handleFallbackToIssue(createIssueHandler, item, qualifiedItemRepo
  */
 async function main(config = {}) {
   // Extract configuration
-  const allowedRepos = parseAllowedRepos(config.allowed_repos);
-  const defaultTargetRepo = getDefaultTargetRepo(config);
+  const { defaultTargetRepo, allowedRepos } = resolveTargetRepoConfig(config);
   const titlePrefix = config.title_prefix || "";
   const configCategory = config.category || "";
   const maxCount = config.max || 10;
   const expiresHours = config.expires ? parseInt(String(config.expires), 10) : 0;
+  const minBodyLength = config.min_body_length ? parseInt(String(config.min_body_length), 10) : 0;
   const fallbackToIssue = config.fallback_to_issue !== false; // Default to true
-  const closeOlderDiscussions = config.close_older_discussions === true || config.close_older_discussions === "true";
+  const closeOlderDiscussionsEnabled = parseBoolTemplatable(config.close_older_discussions, false);
+  const rawCloseOlderKey = config.close_older_key ? String(config.close_older_key) : "";
+  const closeOlderKey = rawCloseOlderKey ? normalizeCloseOlderKey(rawCloseOlderKey) : "";
+  if (rawCloseOlderKey && !closeOlderKey) {
+    throw new Error(`${ERR_VALIDATION}: close-older-key "${rawCloseOlderKey}" is invalid: it must contain at least one alphanumeric character after normalization`);
+  }
+  if (isNaN(minBodyLength) || minBodyLength < 0) {
+    throw new Error(`${ERR_VALIDATION}: min_body_length must be a non-negative integer (got: ${config.min_body_length})`);
+  }
+  const includeFooter = parseBoolTemplatable(config.footer, true);
+
+  // Create an authenticated GitHub client. Uses config["github-token"] when set
+  // (for cross-repository operations), otherwise falls back to the step-level github.
+  const githubClient = await createAuthenticatedGitHubClient(config);
+  let allowedMentionAliases = [];
+  if (Array.isArray(config.allowedMentionAliases)) {
+    allowedMentionAliases = config.allowedMentionAliases;
+  } else if (config.mentions != null) {
+    allowedMentionAliases = await resolveAllowedMentionsFromPayload(context, githubClient, core, config.mentions);
+  }
+
+  // Check if we're in staged mode
+  const isStaged = isStagedMode(config);
 
   // Parse labels from config
   const labelsConfig = config.labels || [];
@@ -189,6 +332,9 @@ async function main(config = {}) {
         .filter(l => l.length > 0);
 
   core.info(`Create discussion configuration: max=${maxCount}`);
+  if (minBodyLength > 0) {
+    core.info(`Minimum discussion body length guard enabled: ${minBodyLength}`);
+  }
   core.info(`Default target repo: ${defaultTargetRepo}`);
   if (allowedRepos.size > 0) {
     core.info(`Allowed repos: ${Array.from(allowedRepos).join(", ")}`);
@@ -196,8 +342,11 @@ async function main(config = {}) {
   if (fallbackToIssue) {
     core.info("Fallback to issue enabled: will create an issue if discussion creation fails due to permissions");
   }
-  if (closeOlderDiscussions) {
+  if (closeOlderDiscussionsEnabled) {
     core.info("Close older discussions enabled: will close older discussions/issues with same workflow-id marker");
+    if (closeOlderKey) {
+      core.info(`  Using explicit close-older-key: "${closeOlderKey}"`);
+    }
   }
 
   // Track state
@@ -215,7 +364,8 @@ async function main(config = {}) {
       max: maxCount,
       expires: expiresHours,
       // Map close_older_discussions to close_older_issues for fallback issues
-      close_older_issues: closeOlderDiscussions,
+      close_older_issues: closeOlderDiscussionsEnabled,
+      close_older_key: closeOlderKey,
     });
   }
 
@@ -248,43 +398,22 @@ async function main(config = {}) {
       }
     }
 
-    // Determine target repository
-    const itemRepo = item.repo ? String(item.repo).trim() : defaultTargetRepo;
-
-    // Validate repository
-    const repoValidation = validateRepo(itemRepo, defaultTargetRepo, allowedRepos);
-    if (!repoValidation.valid) {
-      // When valid is false, error is guaranteed to be non-null
-      const errorMessage = repoValidation.error;
-      if (!errorMessage) {
-        throw new Error("Internal error: repoValidation.error should not be null when valid is false");
-      }
-      core.warning(`Skipping discussion: ${errorMessage}`);
+    // Resolve and validate target repository
+    const repoResult = resolveAndValidateRepo(item, defaultTargetRepo, allowedRepos, "discussion");
+    if (!repoResult.success) {
+      core.warning(`Skipping discussion: ${repoResult.error}`);
       return {
         success: false,
-        error: errorMessage,
+        error: repoResult.error,
       };
     }
-
-    // Use the qualified repo from validation (handles bare names like "gh-aw" -> "github/gh-aw")
-    const qualifiedItemRepo = repoValidation.qualifiedRepo;
-
-    // Parse repository slug
-    const repoParts = parseRepoSlug(qualifiedItemRepo);
-    if (!repoParts) {
-      const error = `Invalid repository format '${itemRepo}'. Expected 'owner/repo'.`;
-      core.warning(`Skipping discussion: ${error}`);
-      return {
-        success: false,
-        error,
-      };
-    }
+    const { repo: qualifiedItemRepo, repoParts } = repoResult;
 
     // Get repository info (cached)
     let repoInfo = repoInfoCache.get(qualifiedItemRepo);
     if (!repoInfo) {
       try {
-        const fetchedInfo = await fetchRepoDiscussionInfo(repoParts.owner, repoParts.repo);
+        const fetchedInfo = await fetchRepoDiscussionInfo(githubClient, repoParts.owner, repoParts.repo);
         if (!fetchedInfo) {
           const error = `Failed to fetch repository information for '${qualifiedItemRepo}'`;
           core.warning(error);
@@ -335,10 +464,52 @@ async function main(config = {}) {
     const categoryId = resolvedCategory.id;
     core.info(`Using category: ${resolvedCategory.name} (${resolvedCategory.matchType})`);
 
+    // Get or generate the temporary ID for this discussion
+    const tempIdResult = getOrGenerateTemporaryId(message, "discussion");
+    if (tempIdResult.error) {
+      core.warning(`Skipping discussion: ${tempIdResult.error}`);
+      return {
+        success: false,
+        error: tempIdResult.error,
+      };
+    }
+    // At this point, temporaryId is guaranteed to be a string (not null)
+    const temporaryId = /** @type {string} */ tempIdResult.temporaryId;
+    core.info(`Processing create_discussion: title=${message.title}, bodyLength=${message.body?.length ?? 0}, temporaryId=${temporaryId}, repo=${qualifiedItemRepo}`);
+
+    // Build labels array (merge config labels with item-specific labels)
+    const discussionLabels = [...labels, ...(Array.isArray(item.labels) ? item.labels : [])]
+      .filter(Boolean)
+      .map(label => String(label).trim())
+      .filter(Boolean)
+      .map(label => sanitizeLabelContent(label))
+      .filter(Boolean)
+      .map(label => (label.length > 64 ? label.substring(0, 64) : label))
+      .filter((label, index, arr) => arr.indexOf(label) === index);
+
+    // Enforce max limits on labels before API calls
+    const limitResult = tryEnforceArrayLimit(discussionLabels, MAX_LABELS, "labels");
+    if (!limitResult.success) {
+      core.warning(`Discussion limit exceeded: ${limitResult.error}`);
+      return { success: false, error: limitResult.error };
+    }
+
     // Build title
     let title = item.title ? item.title.trim() : "";
     let processedBody = replaceTemporaryIdReferences(item.body || "", temporaryIdMap, qualifiedItemRepo);
     processedBody = removeDuplicateTitleFromDescription(title, processedBody);
+    const preSanitizeBodyLength = processedBody.trim().length;
+
+    // Sanitize body content to neutralize @mentions, URLs, and other security risks
+    processedBody = sanitizeContent(processedBody, { allowedAliases: allowedMentionAliases });
+    if (minBodyLength > 0 && preSanitizeBodyLength < minBodyLength) {
+      const error = `Discussion body length ${preSanitizeBodyLength} is below configured minimum ${minBodyLength}`;
+      core.error(error);
+      return {
+        success: false,
+        error,
+      };
+    }
 
     if (!title) {
       title = item.body || "Discussion";
@@ -361,28 +532,98 @@ async function main(config = {}) {
 
     const workflowName = process.env.GH_AW_WORKFLOW_NAME || "Workflow";
     const workflowId = process.env.GH_AW_WORKFLOW_ID || "";
-    const runId = context.runId;
-    const githubServer = process.env.GITHUB_SERVER_URL || "https://github.com";
-    const runUrl = context.payload.repository ? `${context.payload.repository.html_url}/actions/runs/${runId}` : `${githubServer}/${context.repo.owner}/${context.repo.repo}/actions/runs/${runId}`;
+    // GH_AW_CALLER_WORKFLOW_ID is set at compile time to `github.repository/<workflow-id>`.
+    // When multiple workflows call the same reusable workflow via workflow_call they all
+    // share the same GH_AW_WORKFLOW_ID. We embed a separate gh-aw-workflow-call-id marker
+    // with the caller's identity so close-older-discussions can distinguish callers precisely.
+    const callerWorkflowId = process.env.GH_AW_CALLER_WORKFLOW_ID || "";
+    const runUrl = buildWorkflowRunUrl(context, context.repo);
 
-    // Generate footer with expiration using helper
-    const footer = generateFooterWithExpiration({
-      footerText: `> AI generated by [${workflowName}](${runUrl})`,
-      expiresHours,
-      entityType: "Discussion",
+    // Inject body header before user content (unshifted first, so caution will appear before it)
+    const bodyHeader = getBodyHeader({ workflowName, runUrl });
+    if (bodyHeader) {
+      bodyLines.unshift(...bodyHeader.split("\n"), "");
+    }
+
+    const triggeringIssueNumber = context.payload?.issue?.number && !context.payload?.issue?.pull_request ? context.payload.issue.number : undefined;
+    const triggeringPRNumber = context.payload?.pull_request?.number || (context.payload?.issue?.pull_request ? context.payload.issue.number : undefined);
+    const triggeringDiscussionNumber = context.payload?.discussion?.number;
+    const historyUrl = includeFooter
+      ? (generateHistoryUrl({
+          owner: repoParts.owner,
+          repo: repoParts.repo,
+          itemType: "discussion",
+          workflowCallId: callerWorkflowId,
+          workflowId,
+          serverUrl: context.serverUrl,
+        }) ?? undefined)
+      : undefined;
+    const markdownParts = assembleMarkdownBodyParts({
+      includeFooter,
+      workflowName,
+      runUrl,
+      workflowSource: process.env.GH_AW_WORKFLOW_SOURCE ?? "",
+      workflowSourceURL: process.env.GH_AW_WORKFLOW_SOURCE_URL ?? "",
+      triggeringIssueNumber,
+      triggeringPRNumber,
+      triggeringDiscussionNumber,
+      historyUrl,
     });
 
-    bodyLines.push(``, ``, footer);
+    // Inject CAUTION at top of body if threat detection warning was raised
+    // (unshifted after header so it appears first in the final output)
+    const detectionCaution = markdownParts.detectionCaution;
+    if (detectionCaution) {
+      bodyLines.unshift(...detectionCaution.split("\n"), "");
+    }
+
+    // Generate footer with expiration using helper
+    if (includeFooter) {
+      const footer = addExpirationToFooter(markdownParts.footer, expiresHours, "Discussion");
+      bodyLines.push(``, ``, footer);
+    }
 
     // Add standalone workflow-id marker for searchability (consistent with comments)
+    // Always add XML markers even when footer is disabled
     if (workflowId) {
       bodyLines.push(``, generateWorkflowIdMarker(workflowId));
+    }
+    // Add workflow-call-id marker when available to allow close-older-discussions to
+    // distinguish callers that share the same reusable workflow (and GH_AW_WORKFLOW_ID)
+    if (callerWorkflowId) {
+      bodyLines.push(generateWorkflowCallIdMarker(callerWorkflowId));
+    }
+    // Add explicit close-key marker when a custom deduplication key is provided
+    if (closeOlderKey) {
+      bodyLines.push(generateCloseKeyMarker(closeOlderKey));
     }
 
     bodyLines.push("");
     const body = bodyLines.join("\n").trim();
 
     core.info(`Creating discussion in ${qualifiedItemRepo} with title: ${title}`);
+
+    // If in staged mode, preview the discussion without creating it
+    if (isStaged) {
+      logStagedPreviewInfo(`Would create discussion in ${qualifiedItemRepo}`);
+      return {
+        success: true,
+        staged: true,
+        previewInfo: {
+          repo: qualifiedItemRepo,
+          title,
+          bodyLength: body.length,
+          temporaryId,
+        },
+      };
+    }
+
+    // Track whether the discussion was successfully created to guard against
+    // double-posting: if the discussion is created but a subsequent operation
+    // (e.g., close-older-discussions search) unexpectedly escapes its own
+    // try-catch and reaches the outer catch, we must NOT fall back to creating
+    // an issue — the discussion already exists.
+    let createdDiscussion = null;
 
     try {
       const createDiscussionMutation = `
@@ -403,7 +644,7 @@ async function main(config = {}) {
         }
       `;
 
-      const mutationResult = await github.graphql(createDiscussionMutation, {
+      const mutationResult = await githubClient.graphql(createDiscussionMutation, {
         repositoryId: repoInfo.repositoryId,
         categoryId: categoryId,
         title: title,
@@ -420,7 +661,55 @@ async function main(config = {}) {
         };
       }
 
+      // Mark the discussion as created so the outer catch won't trigger a
+      // fallback issue even if a post-creation operation fails unexpectedly.
+      createdDiscussion = discussion;
       core.info(`Created discussion ${qualifiedItemRepo}#${discussion.number}: ${discussion.url}`);
+
+      // Close older discussions if enabled
+      if (closeOlderDiscussionsEnabled) {
+        if (workflowId || closeOlderKey) {
+          const searchKey = closeOlderKey ? `close-older-key: ${closeOlderKey}` : `workflow-id: ${workflowId}`;
+          core.info(`Attempting to close older discussions for ${qualifiedItemRepo}#${discussion.number} using ${searchKey}`);
+          try {
+            const closedDiscussions = await closeOlderDiscussionsFunc(
+              github,
+              repoParts.owner,
+              repoParts.repo,
+              workflowId,
+              categoryId || undefined,
+              { number: discussion.number, url: discussion.url },
+              workflowName,
+              runUrl,
+              callerWorkflowId,
+              closeOlderKey
+            );
+            if (closedDiscussions.length > 0) {
+              core.info(`Closed ${closedDiscussions.length} older discussion(s)`);
+            }
+          } catch (error) {
+            // Log error but don't fail the workflow
+            core.warning(`Failed to close older discussions: ${getErrorMessage(error)}`);
+          }
+        } else {
+          core.warning("Close older discussions enabled but GH_AW_WORKFLOW_ID environment variable not set - skipping");
+        }
+      }
+
+      // Apply labels if configured
+      if (discussionLabels.length > 0) {
+        core.info(`Applying ${discussionLabels.length} labels to discussion: ${discussionLabels.join(", ")}`);
+        const labelIdsData = await fetchLabelIds(githubClient, repoParts.owner, repoParts.repo, discussionLabels);
+        if (labelIdsData.length > 0) {
+          const labelIds = labelIdsData.map(l => l.id);
+          const labelsApplied = await applyLabelsToDiscussion(githubClient, discussion.id, labelIds);
+          if (labelsApplied) {
+            core.info(`✓ Applied labels: ${labelIdsData.map(l => l.name).join(", ")}`);
+          }
+        } else if (discussionLabels.length > 0) {
+          core.warning(`⚠ No matching labels found in repository for: ${discussionLabels.join(", ")}`);
+        }
+      }
 
       return {
         success: true,
@@ -430,6 +719,38 @@ async function main(config = {}) {
       };
     } catch (error) {
       const errorMessage = getErrorMessage(error);
+
+      // Guard against double-posting: detect cases where the discussion was
+      // already persisted even though an error was thrown.
+      //
+      // Two scenarios can cause this:
+      //
+      // 1. A post-creation operation (close-older-discussions, label application)
+      //    unexpectedly escaped its inner try-catch and reached this outer catch
+      //    after `createdDiscussion` was set.
+      //
+      // 2. @octokit/graphql threw a GraphqlResponseError that contains BOTH the
+      //    created discussion (partial success) AND errors — for example, when
+      //    GitHub returns `{"data": {"createDiscussion": {...}}, "errors": [...]}`.
+      //    In that case `createdDiscussion` is still null but the discussion was
+      //    already persisted in GitHub's database.
+      //
+      // In either case we must NOT fall back to creating an issue, as that would
+      // result in both a discussion and a fallback issue existing at the same time.
+      // prettier-ignore
+      const errorAny = /** @type {any} */ (error);
+      /** @type {{id: string, number: number, title: string, url: string} | null | undefined} */
+      const partialDiscussion = errorAny?.data?.createDiscussion?.discussion;
+      const resolvedDiscussion = createdDiscussion || partialDiscussion;
+      if (resolvedDiscussion) {
+        core.warning(`Discussion ${qualifiedItemRepo}#${resolvedDiscussion.number} was created but a post-creation operation failed: ${errorMessage}`);
+        return {
+          success: true,
+          repo: qualifiedItemRepo,
+          number: resolvedDiscussion.number,
+          url: resolvedDiscussion.url,
+        };
+      }
 
       // Check if this is a permissions error and fallback is enabled
       if (fallbackToIssue && createIssueHandler && isPermissionsError(errorMessage)) {

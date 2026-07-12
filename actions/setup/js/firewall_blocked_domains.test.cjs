@@ -2,6 +2,13 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "fs";
 import path from "path";
 import os from "os";
+import { fileURLToPath } from "url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// Path to the template file in the source tree (used in tests instead of RUNNER_TEMP)
+const TEMPLATE_PATH = path.join(__dirname, "../md/firewall_blocked_domains.md");
 
 describe("firewall_blocked_domains.cjs", () => {
   let parseFirewallLogLine;
@@ -112,7 +119,7 @@ describe("firewall_blocked_domains.cjs", () => {
     it("should extract and sanitize domain from domain:port format", () => {
       expect(extractAndSanitizeDomain("example.com:443")).toBe("example.com");
       expect(extractAndSanitizeDomain("api.github.com:443")).toBe("api.github.com");
-      expect(extractAndSanitizeDomain("sub.domain.example.com:8080")).toBe("sub.domain.example...");
+      expect(extractAndSanitizeDomain("sub.domain.example.com:8080")).toBe("sub.domain.example.com");
     });
 
     it("should handle placeholder domain", () => {
@@ -230,7 +237,58 @@ describe("firewall_blocked_domains.cjs", () => {
 
       const result = getBlockedDomains(logsDir);
 
-      expect(result).toEqual(["blocked.example.com"]);
+      // The iptables-dropped entry uses destIpPort (140.82.112.22) as fallback
+      expect(result).toContain("blocked.example.com");
+      expect(result).toContain("140.82.112.22");
+    });
+
+    it("should use destIpPort as fallback when domain is placeholder", () => {
+      const logsDir = path.join(testDir, "logs-iptables");
+      fs.mkdirSync(logsDir, { recursive: true });
+
+      // Simulate iptables-dropped traffic: domain="-", destIpPort has actual destination
+      const logContent = [
+        '1761332530.474 172.30.0.20:35288 - 8.8.8.8:53 - - 0 NONE_NONE:HIER_NONE - "-"', // iptables-dropped DNS query
+        '1761332530.475 172.30.0.20:35289 - 1.2.3.4:443 - - 0 NONE_NONE:HIER_NONE - "-"', // iptables-dropped HTTPS
+        '1761332530.476 172.30.0.20:35290 - - - - 0 NONE_NONE:HIER_NONE - "-"', // truly unknown (both domain and destIpPort are "-")
+        '1761332530.477 172.30.0.20:35291 allowed.example.com:443 5.5.5.5:443 1.1 CONNECT 200 TCP_TUNNEL:HIER_DIRECT allowed.example.com:443 "-"', // allowed request
+      ].join("\n");
+
+      fs.writeFileSync(path.join(logsDir, "access.log"), logContent);
+
+      const result = getBlockedDomains(logsDir);
+
+      // iptables-dropped entries should use destIpPort as domain identifier
+      expect(result).toContain("8.8.8.8");
+      expect(result).toContain("1.2.3.4");
+      // truly unknown (both domain and destIpPort are "-") should be excluded
+      expect(result).not.toContain("-");
+      // allowed domains should not appear
+      expect(result).not.toContain("allowed.example.com");
+    });
+
+    it("should filter out internal Squid error entries (::1 client, -:- destination)", () => {
+      const logsDir = path.join(testDir, "logs-squid-internal");
+      fs.mkdirSync(logsDir, { recursive: true });
+
+      // Internal Squid error entries from localhost (::1) should be ignored
+      const logContent = [
+        '1773003472.027 ::1:52010 - -:- 0.0 - 0 NONE_NONE:HIER_NONE error:transaction-end-before-headers "-"',
+        '1773003475.167 172.30.0.30:50232 api.anthropic.com:443 18.64.224.91:443 1.1 CONNECT 200 TCP_TUNNEL:HIER_DIRECT api.anthropic.com:443 "-"',
+        '1773003477.068 ::1:35712 - -:- 0.0 - 0 NONE_NONE:HIER_NONE error:transaction-end-before-headers "-"',
+        '1773003480.123 172.30.0.30:50235 blocked.example.com:443 10.0.0.1:443 1.1 CONNECT 403 NONE_NONE:HIER_NONE blocked.example.com:443 "-"',
+      ].join("\n");
+
+      fs.writeFileSync(path.join(logsDir, "access.log"), logContent);
+
+      const result = getBlockedDomains(logsDir);
+
+      // Real blocked domain should appear
+      expect(result).toContain("blocked.example.com");
+      // Internal Squid error entries should not appear as "-:-"
+      expect(result).not.toContain("-:-");
+      // Allowed domains should not appear
+      expect(result).not.toContain("api.anthropic.com");
     });
 
     it("should handle invalid log lines gracefully", () => {
@@ -254,48 +312,86 @@ describe("firewall_blocked_domains.cjs", () => {
       expect(generateBlockedDomainsSection(undefined)).toBe("");
     });
 
-    it("should generate details section for single blocked domain", () => {
-      const result = generateBlockedDomainsSection(["blocked.example.com"]);
+    it("should generate warning section for single blocked domain", () => {
+      const result = generateBlockedDomainsSection(["blocked.example.com"], TEMPLATE_PATH);
 
       expect(result).toContain("> [!WARNING]");
       expect(result).toContain("> <details>");
+      expect(result).toContain("> <summary>Firewall blocked 1 domain</summary>");
       expect(result).toContain("> </details>");
-      expect(result).toContain("> <summary>⚠️ Firewall blocked 1 domain</summary>");
       expect(result).toContain("> - `blocked.example.com`");
       expect(result).toContain("> The following domain was blocked by the firewall during workflow execution:");
+      expect(result).toContain('> ```yaml\n> network:\n>   allowed:\n>     - defaults\n>     - "blocked.example.com"\n> ```');
+      expect(result).toContain("> See [Network Configuration](https://github.github.com/gh-aw/reference/network/) for more information.");
     });
 
-    it("should generate details section for multiple blocked domains", () => {
+    it("should generate warning section for multiple blocked domains", () => {
       const domains = ["alpha.example.com", "beta.example.com", "gamma.example.com"];
-      const result = generateBlockedDomainsSection(domains);
+      const result = generateBlockedDomainsSection(domains, TEMPLATE_PATH);
 
       expect(result).toContain("> [!WARNING]");
       expect(result).toContain("> <details>");
+      expect(result).toContain("> <summary>Firewall blocked 3 domains</summary>");
       expect(result).toContain("> </details>");
-      expect(result).toContain("> <summary>⚠️ Firewall blocked 3 domains</summary>");
       expect(result).toContain("> - `alpha.example.com`");
       expect(result).toContain("> - `beta.example.com`");
       expect(result).toContain("> - `gamma.example.com`");
+      expect(result).toContain('> ```yaml\n> network:\n>   allowed:\n>     - defaults\n>     - "alpha.example.com"\n>     - "beta.example.com"\n>     - "gamma.example.com"\n> ```');
+      expect(result).toContain("> See [Network Configuration](https://github.github.com/gh-aw/reference/network/) for more information.");
     });
 
     it("should use correct singular/plural form", () => {
-      const singleResult = generateBlockedDomainsSection(["single.com"]);
+      const singleResult = generateBlockedDomainsSection(["single.com"], TEMPLATE_PATH);
       expect(singleResult).toContain("1 domain");
       expect(singleResult).toContain("domain was blocked");
 
-      const multiResult = generateBlockedDomainsSection(["one.com", "two.com"]);
+      const multiResult = generateBlockedDomainsSection(["one.com", "two.com"], TEMPLATE_PATH);
       expect(multiResult).toContain("2 domains");
       expect(multiResult).toContain("domains were blocked");
     });
 
     it("should format domains with backticks", () => {
-      const result = generateBlockedDomainsSection(["example.com"]);
+      const result = generateBlockedDomainsSection(["example.com"], TEMPLATE_PATH);
       expect(result).toMatch(/> - `example\.com`/);
     });
 
     it("should start with double newline and warning alert", () => {
-      const result = generateBlockedDomainsSection(["example.com"]);
+      const result = generateBlockedDomainsSection(["example.com"], TEMPLATE_PATH);
       expect(result).toMatch(/^\n\n> \[!WARNING\]/);
+    });
+
+    it("should suggest gh-proxy mode when api.github.com is blocked", () => {
+      const result = generateBlockedDomainsSection(["api.github.com"], TEMPLATE_PATH);
+
+      expect(result).toContain("> [!WARNING]");
+      expect(result).toContain("> <details>");
+      expect(result).toContain("> <summary>Firewall blocked 1 domain</summary>");
+      expect(result).toContain("> - `api.github.com`");
+      expect(result).toContain("`tools.github.mode: gh-proxy`");
+      expect(result).toContain("> ```yaml\n> tools:\n>   github:\n>     mode: gh-proxy\n> ```");
+      expect(result).toContain("> See [GitHub Tools](https://github.github.com/gh-aw/reference/github-tools/) for more information on `gh-proxy` mode.");
+      expect(result).toContain("> See [Network Configuration](https://github.github.com/gh-aw/reference/network/) for more information.");
+    });
+
+    it("should suggest gh-proxy mode when api.github.com is among other blocked domains", () => {
+      const domains = ["api.github.com", "other.example.com"];
+      const result = generateBlockedDomainsSection(domains, TEMPLATE_PATH);
+
+      expect(result).toContain("> [!WARNING]");
+      expect(result).toContain("> <details>");
+      expect(result).toContain("> <summary>Firewall blocked 2 domains</summary>");
+      expect(result).toContain("> - `api.github.com`");
+      expect(result).toContain("> - `other.example.com`");
+      expect(result).toContain("> ```yaml\n> tools:\n>   github:\n>     mode: gh-proxy\n> ```");
+      expect(result).toContain("> See [GitHub Tools](https://github.github.com/gh-aw/reference/github-tools/) for more information on `gh-proxy` mode.");
+    });
+
+    it("should not suggest gh-proxy mode when api.github.com is not blocked", () => {
+      const result = generateBlockedDomainsSection(["other.example.com"], TEMPLATE_PATH);
+
+      expect(result).not.toContain("gh-proxy");
+      expect(result).not.toContain("GitHub Tools");
+      expect(result).toContain("> See [Network Configuration](https://github.github.com/gh-aw/reference/network/) for more information.");
     });
   });
 });

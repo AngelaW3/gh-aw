@@ -3,12 +3,12 @@
 package workflow
 
 import (
+	"context"
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/stringutil"
-	"github.com/stretchr/testify/require"
 )
 
 // TestActionModeValidation tests the ActionMode type validation
@@ -20,6 +20,7 @@ func TestActionModeValidation(t *testing.T) {
 		{ActionModeDev, true},
 		{ActionModeRelease, true},
 		{ActionModeScript, true},
+		{ActionModeAction, true},
 		{ActionMode("invalid"), false},
 		{ActionMode(""), false},
 	}
@@ -42,6 +43,7 @@ func TestActionModeString(t *testing.T) {
 		{ActionModeDev, "dev"},
 		{ActionModeRelease, "release"},
 		{ActionModeScript, "script"},
+		{ActionModeAction, "action"},
 	}
 
 	for _, tt := range tests {
@@ -55,7 +57,7 @@ func TestActionModeString(t *testing.T) {
 
 // TestCompilerActionModeDefault tests that the compiler defaults to dev mode
 func TestCompilerActionModeDefault(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 	if compiler.GetActionMode() != ActionModeDev {
 		t.Errorf("Default action mode should be dev, got %s", compiler.GetActionMode())
 	}
@@ -63,7 +65,7 @@ func TestCompilerActionModeDefault(t *testing.T) {
 
 // TestCompilerSetActionMode tests setting the action mode
 func TestCompilerSetActionMode(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	compiler.SetActionMode(ActionModeRelease)
 	if compiler.GetActionMode() != ActionModeRelease {
@@ -79,6 +81,11 @@ func TestCompilerSetActionMode(t *testing.T) {
 	if compiler.GetActionMode() != ActionModeScript {
 		t.Errorf("Expected action mode script, got %s", compiler.GetActionMode())
 	}
+
+	compiler.SetActionMode(ActionModeAction)
+	if compiler.GetActionMode() != ActionModeAction {
+		t.Errorf("Expected action mode action, got %s", compiler.GetActionMode())
+	}
 }
 
 // TestActionModeIsScript tests the IsScript() method
@@ -90,6 +97,7 @@ func TestActionModeIsScript(t *testing.T) {
 		{ActionModeDev, false},
 		{ActionModeRelease, false},
 		{ActionModeScript, true},
+		{ActionModeAction, false},
 	}
 
 	for _, tt := range tests {
@@ -101,127 +109,24 @@ func TestActionModeIsScript(t *testing.T) {
 	}
 }
 
-// TestScriptRegistryWithAction tests registering scripts with action paths
-func TestScriptRegistryWithAction(t *testing.T) {
-	registry := NewScriptRegistry()
-
-	testScript := `console.log('test');`
-	actionPath := "./actions/test-action"
-
-	err := registry.RegisterWithAction("test_script", testScript, RuntimeModeGitHubScript, actionPath)
-	require.NoError(t, err)
-
-	if !registry.Has("test_script") {
-		t.Error("Script should be registered")
+// TestActionModeIsAction tests the IsAction() method
+func TestActionModeIsAction(t *testing.T) {
+	tests := []struct {
+		mode     ActionMode
+		isAction bool
+	}{
+		{ActionModeDev, false},
+		{ActionModeRelease, false},
+		{ActionModeScript, false},
+		{ActionModeAction, true},
 	}
 
-	if got := registry.GetActionPath("test_script"); got != actionPath {
-		t.Errorf("Expected action path %q, got %q", actionPath, got)
-	}
-
-	if got := registry.GetSource("test_script"); got != testScript {
-		t.Errorf("Expected source %q, got %q", testScript, got)
-	}
-}
-
-// TestScriptRegistryActionPathEmpty tests that scripts without action paths return empty string
-func TestScriptRegistryActionPathEmpty(t *testing.T) {
-	registry := NewScriptRegistry()
-
-	testScript := `console.log('test');`
-	registry.Register("test_script", testScript)
-
-	if got := registry.GetActionPath("test_script"); got != "" {
-		t.Errorf("Expected empty action path, got %q", got)
-	}
-}
-
-// TestCustomActionModeCompilation tests workflow compilation with custom action mode
-func TestCustomActionModeCompilation(t *testing.T) {
-	// Create a temporary directory for the test
-	tempDir := t.TempDir()
-
-	// Create a test workflow file
-	workflowContent := `---
-name: Test Custom Actions
-on: issues
-safe-outputs:
-  create-issue:
-    max: 1
----
-
-Test workflow with safe-outputs.
-`
-
-	workflowPath := tempDir + "/test-workflow.md"
-	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
-		t.Fatalf("Failed to write test workflow: %v", err)
-	}
-
-	// Register a test script with an action path
-	// Save original state first
-	origSource := DefaultScriptRegistry.GetSource("create_issue")
-	origActionPath := DefaultScriptRegistry.GetActionPath("create_issue")
-
-	testScript := `
-const { core } = require('@actions/core');
-core.info('Creating issue');
-`
-	err := DefaultScriptRegistry.RegisterWithAction(
-		"create_issue",
-		testScript,
-		RuntimeModeGitHubScript,
-		"./actions/create-issue",
-	)
-	require.NoError(t, err)
-
-	// Restore after test
-	defer func() {
-		if origSource != "" {
-			if origActionPath != "" {
-				_ = DefaultScriptRegistry.RegisterWithAction("create_issue", origSource, RuntimeModeGitHubScript, origActionPath)
-			} else {
-				_ = DefaultScriptRegistry.RegisterWithMode("create_issue", origSource, RuntimeModeGitHubScript)
+	for _, tt := range tests {
+		t.Run(string(tt.mode), func(t *testing.T) {
+			if got := tt.mode.IsAction(); got != tt.isAction {
+				t.Errorf("ActionMode(%q).IsAction() = %v, want %v", tt.mode, got, tt.isAction)
 			}
-		}
-	}()
-
-	// Compile with dev action mode
-	compiler := NewCompilerWithVersion("1.0.0")
-	compiler.SetActionMode(ActionModeDev)
-	compiler.SetNoEmit(false)
-
-	if err := compiler.CompileWorkflow(workflowPath); err != nil {
-		t.Fatalf("Compilation failed: %v", err)
-	}
-
-	// Read the generated lock file
-	lockPath := stringutil.MarkdownToLockFile(workflowPath)
-	lockContent, err := os.ReadFile(lockPath)
-	if err != nil {
-		t.Fatalf("Failed to read lock file: %v", err)
-	}
-
-	lockStr := string(lockContent)
-
-	// Verify safe_outputs job exists (consolidated mode)
-	safeOutputsJobStart := strings.Index(lockStr, "safe_outputs:")
-	if safeOutputsJobStart == -1 {
-		t.Fatal("safe_outputs job not found in lock file")
-	}
-
-	// Verify handler manager step is present (create_issue is now handled by handler manager)
-	if !strings.Contains(lockStr, "id: process_safe_outputs") {
-		t.Error("Expected process_safe_outputs step in compiled workflow (create-issue is now handled by handler manager)")
-	}
-	// Verify handler config contains create_issue
-	if !strings.Contains(lockStr, "create_issue") {
-		t.Error("Expected create_issue in handler config")
-	}
-
-	// Verify the workflow compiles successfully with custom action mode
-	if !strings.Contains(lockStr, "actions/github-script") {
-		t.Error("Expected github-script action in compiled workflow")
+		})
 	}
 }
 
@@ -248,7 +153,7 @@ Test workflow with dev mode.
 	}
 
 	// Compile with dev mode (default)
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 	compiler.SetActionMode(ActionModeDev)
 	compiler.SetNoEmit(false)
 
@@ -281,73 +186,6 @@ Test workflow with dev mode.
 	}
 }
 
-// TestCustomActionModeFallback tests that compilation falls back to inline mode
-// when action path is not registered
-func TestCustomActionModeFallback(t *testing.T) {
-	// Create a temporary directory for the test
-	tempDir := t.TempDir()
-
-	// Create a test workflow file
-	workflowContent := `---
-name: Test Fallback
-on: issues
-safe-outputs:
-  create-issue:
-    max: 1
----
-
-Test fallback to inline mode.
-`
-
-	workflowPath := tempDir + "/test-workflow.md"
-	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
-		t.Fatalf("Failed to write test workflow: %v", err)
-	}
-
-	// Ensure create_issue is registered without an action path
-	// Save original state first
-	origSource := DefaultScriptRegistry.GetSource("create_issue")
-	origActionPath := DefaultScriptRegistry.GetActionPath("create_issue")
-
-	testScript := `console.log('test');`
-	err := DefaultScriptRegistry.RegisterWithMode("create_issue", testScript, RuntimeModeGitHubScript)
-	require.NoError(t, err)
-
-	// Restore after test
-	defer func() {
-		if origSource != "" {
-			if origActionPath != "" {
-				_ = DefaultScriptRegistry.RegisterWithAction("create_issue", origSource, RuntimeModeGitHubScript, origActionPath)
-			} else {
-				_ = DefaultScriptRegistry.RegisterWithMode("create_issue", origSource, RuntimeModeGitHubScript)
-			}
-		}
-	}()
-
-	// Compile with dev action mode
-	compiler := NewCompilerWithVersion("1.0.0")
-	compiler.SetActionMode(ActionModeDev)
-	compiler.SetNoEmit(false)
-
-	if err := compiler.CompileWorkflow(workflowPath); err != nil {
-		t.Fatalf("Compilation failed: %v", err)
-	}
-
-	// Read the generated lock file
-	lockPath := stringutil.MarkdownToLockFile(workflowPath)
-	lockContent, err := os.ReadFile(lockPath)
-	if err != nil {
-		t.Fatalf("Failed to read lock file: %v", err)
-	}
-
-	lockStr := string(lockContent)
-
-	// Verify it falls back to actions/github-script when action path is not found
-	if !strings.Contains(lockStr, "actions/github-script@") {
-		t.Error("Expected fallback to 'actions/github-script@' when action path not found")
-	}
-}
-
 // TestScriptActionModeCompilation tests workflow compilation with script mode
 func TestScriptActionModeCompilation(t *testing.T) {
 	// Create a temporary directory for the test
@@ -372,7 +210,7 @@ Test workflow with script mode.
 	}
 
 	// Compile with script mode (will be overridden by feature flag)
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 	compiler.SetNoEmit(false)
 
 	if err := compiler.CompileWorkflow(workflowPath); err != nil {
@@ -410,7 +248,7 @@ Test workflow with script mode.
 	}
 
 	// 5. Setup step should have INPUT_DESTINATION environment variable
-	if !strings.Contains(lockStr, "INPUT_DESTINATION: /opt/gh-aw/actions") {
+	if !strings.Contains(lockStr, "INPUT_DESTINATION: ${{ runner.temp }}/gh-aw/actions") {
 		t.Error("Expected INPUT_DESTINATION environment variable in setup step for script mode")
 	}
 
@@ -419,4 +257,234 @@ Test workflow with script mode.
 	if strings.Contains(lockStr, setupActionPattern) {
 		t.Error("Expected script mode to NOT use 'uses: ./actions/setup' but instead run bash script directly")
 	}
+
+	// 7. Checkout should include ref: for the version
+	if !strings.Contains(lockStr, "ref: 1.0.0") {
+		t.Error("Expected 'ref: 1.0.0' in checkout step for script mode when version is set")
+	}
+
+	// 8. Setup step should include INPUT_JOB_NAME for OTLP span job name attribute
+	if !strings.Contains(lockStr, "INPUT_JOB_NAME: ${{ github.job }}") {
+		t.Error("Expected INPUT_JOB_NAME env var in setup step for script mode")
+	}
+
+	// 9. Cleanup step should be generated for script mode (mirrors post.js)
+	if !strings.Contains(lockStr, "bash /tmp/gh-aw/actions-source/actions/setup/clean.sh") {
+		t.Error("Expected 'Clean Scripts' step with clean.sh in script mode")
+	}
+
+	// 10. Cleanup step should run with if: always()
+	if !strings.Contains(lockStr, "if: always()") {
+		t.Error("Expected 'if: always()' guard on cleanup step in script mode")
+	}
+}
+
+// TestVersionToGitRef tests the versionToGitRef helper function used to derive
+// a clean git ref from `git describe` output for use in actions/checkout ref: fields.
+func TestVersionToGitRef(t *testing.T) {
+	tests := []struct {
+		name    string
+		version string
+		want    string
+	}{
+		{
+			name:    "empty version returns empty ref",
+			version: "",
+			want:    "",
+		},
+		{
+			name:    "dev version returns empty ref",
+			version: "dev",
+			want:    "",
+		},
+		{
+			name:    "plain short SHA used as-is",
+			version: "e284d1e",
+			want:    "e284d1e",
+		},
+		{
+			name:    "short SHA with -dirty suffix stripped",
+			version: "e284d1e-dirty",
+			want:    "e284d1e",
+		},
+		{
+			name:    "simple version tag used as-is",
+			version: "v1.2.3",
+			want:    "v1.2.3",
+		},
+		{
+			name:    "version tag with -dirty stripped",
+			version: "v1.2.3-dirty",
+			want:    "v1.2.3",
+		},
+		{
+			name:    "git describe output with N commits extracts SHA",
+			version: "v0.57.2-60-ge284d1e",
+			want:    "e284d1e",
+		},
+		{
+			name:    "git describe output with -dirty extracts SHA",
+			version: "v0.57.2-60-ge284d1e-dirty",
+			want:    "e284d1e",
+		},
+		{
+			name:    "numeric version tag used as-is",
+			version: "1.0.0",
+			want:    "1.0.0",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := versionToGitRef(tt.version); got != tt.want {
+				t.Errorf("versionToGitRef(%q) = %q, want %q", tt.version, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestCheckoutActionsFolderDevModeHasRepository verifies that the Checkout actions folder
+// step in dev mode includes repository: github/gh-aw so that cross-repo callers (e.g.
+// event-driven relays) can find the actions/ directory instead of defaulting to the
+// caller's repo which has no actions/ directory.
+func TestCheckoutActionsFolderDevModeHasRepository(t *testing.T) {
+	compiler := NewCompiler(WithVersion("dev"))
+	compiler.SetActionMode(ActionModeDev)
+
+	lines := compiler.generateCheckoutActionsFolder(nil)
+	combined := strings.Join(lines, "")
+
+	if !strings.Contains(combined, "repository: github/gh-aw") {
+		t.Error("Dev mode Checkout actions folder should include 'repository: github/gh-aw' (fix for #20658)")
+	}
+}
+
+// TestCheckoutActionsFolderDevModeAlwaysEmitsCheckout verifies that dev mode always
+// emits the checkout step regardless of the compiler version, using a runtime macro
+// for the ref instead of a compile-time SHA.
+func TestCheckoutActionsFolderDevModeAlwaysEmitsCheckout(t *testing.T) {
+	versions := []string{"dev", "e284d1e", "v0.57.2-60-ge284d1e", "v1.2.3"}
+	for _, version := range versions {
+		t.Run(version, func(t *testing.T) {
+			compiler := NewCompiler(WithVersion(version))
+			compiler.SetActionMode(ActionModeDev)
+
+			lines := compiler.generateCheckoutActionsFolder(nil)
+			if lines == nil {
+				t.Errorf("Dev mode should always emit checkout step (version=%q)", version)
+			}
+		})
+	}
+}
+
+// TestResolveSetupActionReferenceActionMode tests that action mode resolves to the external gh-aw-actions repo
+func TestResolveSetupActionReferenceActionMode(t *testing.T) {
+	ref := ResolveSetupActionReference(context.Background(), ActionModeAction, "v1.2.3", "", nil)
+	if ref != "github/gh-aw-actions/setup@v1.2.3" {
+		t.Errorf("Action mode should resolve to 'github/gh-aw-actions/setup@v1.2.3', got %q", ref)
+	}
+}
+
+// TestResolveSetupActionReferenceActionModeWithTag tests action mode with an explicit action tag
+func TestResolveSetupActionReferenceActionModeWithTag(t *testing.T) {
+	ref := ResolveSetupActionReference(context.Background(), ActionModeAction, "v1.0.0", "v2.0.0", nil)
+	if ref != "github/gh-aw-actions/setup@v2.0.0" {
+		t.Errorf("Action mode with tag should resolve to 'github/gh-aw-actions/setup@v2.0.0', got %q", ref)
+	}
+}
+
+// TestResolveSetupActionReferenceActionModeDevVersion tests action mode falls back to local path for dev version
+func TestResolveSetupActionReferenceActionModeDevVersion(t *testing.T) {
+	ref := ResolveSetupActionReference(context.Background(), ActionModeAction, "dev", "", nil)
+	if ref != "./actions/setup" {
+		t.Errorf("Action mode with dev version should fall back to './actions/setup', got %q", ref)
+	}
+}
+
+// TestCheckoutActionsFolderActionModeNoCheckout verifies that action mode does not generate a checkout step
+func TestCheckoutActionsFolderActionModeNoCheckout(t *testing.T) {
+	compiler := NewCompiler(WithVersion("v1.2.3"))
+	compiler.SetActionMode(ActionModeAction)
+
+	lines := compiler.generateCheckoutActionsFolder(nil)
+	if len(lines) > 0 {
+		t.Error("Action mode should not generate a checkout step for actions folder")
+	}
+}
+
+// TestActionModeCompilation tests workflow compilation with action mode
+func TestActionModeCompilation(t *testing.T) {
+	tempDir := t.TempDir()
+
+	workflowContent := `---
+name: Test Action Mode
+on: issues
+safe-outputs:
+  create-issue:
+    max: 1
+---
+
+Test workflow with action mode.
+`
+
+	workflowPath := tempDir + "/test-workflow.md"
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
+		t.Fatalf("Failed to write test workflow: %v", err)
+	}
+
+	compiler := NewCompiler(WithVersion("v1.2.3"))
+	compiler.SetActionMode(ActionModeAction)
+	compiler.SetNoEmit(false)
+
+	if err := compiler.CompileWorkflow(workflowPath); err != nil {
+		t.Fatalf("Compilation failed: %v", err)
+	}
+
+	lockPath := stringutil.MarkdownToLockFile(workflowPath)
+	lockContent, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	lockStr := string(lockContent)
+
+	// Verify it uses the external gh-aw-actions/setup action
+	if !strings.Contains(lockStr, "github/gh-aw-actions/setup@v1.2.3") {
+		t.Errorf("Action mode should use 'github/gh-aw-actions/setup@v1.2.3', lock file:\n%s", lockStr)
+	}
+
+	// Verify it does NOT use the internal gh-aw/actions/setup path
+	if strings.Contains(lockStr, "github/gh-aw/actions/setup@") {
+		t.Error("Action mode should NOT use 'github/gh-aw/actions/setup@', use external repo instead")
+	}
+
+	// Verify no local checkout step for actions folder
+	if strings.Contains(lockStr, "Checkout actions folder") {
+		t.Error("Action mode should NOT include a 'Checkout actions folder' step")
+	}
+}
+
+// TestResolveSetupActionReferenceActionModeWithResolver tests that action mode uses SHA resolver when available
+func TestResolveSetupActionReferenceActionModeWithResolver(t *testing.T) {
+	t.Run("action mode with resolver attempts SHA resolution", func(t *testing.T) {
+		// Create mock action resolver and cache
+		cache := NewActionCache("")
+		resolver := NewActionResolver(cache)
+
+		// The resolver will fail to resolve github/gh-aw-actions/setup@v1.0.0
+		// since it's not a real tag, but it should fall back gracefully to tag-based reference
+		ref := ResolveSetupActionReference(context.Background(), ActionModeAction, "v1.0.0", "", resolver)
+
+		// Without a valid pin or successful resolution, should return tag-based reference
+		if ref != "github/gh-aw-actions/setup@v1.0.0" {
+			t.Errorf("expected 'github/gh-aw-actions/setup@v1.0.0', got %q", ref)
+		}
+	})
+
+	t.Run("action mode with nil resolver returns tag-based reference", func(t *testing.T) {
+		ref := ResolveSetupActionReference(context.Background(), ActionModeAction, "v1.0.0", "", nil)
+		if ref != "github/gh-aw-actions/setup@v1.0.0" {
+			t.Errorf("expected 'github/gh-aw-actions/setup@v1.0.0', got %q", ref)
+		}
+	})
 }

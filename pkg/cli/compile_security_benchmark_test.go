@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -26,10 +27,8 @@ on:
     types: [opened, synchronize]
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: read
 engine: copilot
-features:
-  dangerous-permissions-write: true
 strict: false
 tools:
   github:
@@ -55,11 +54,10 @@ PR Number: ${{ github.event.pull_request.number }}
 
 	compiler := workflow.NewCompiler()
 
-	b.ResetTimer()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		// Compile with actionlint enabled (per-file mode for benchmarking)
-		_ = CompileWorkflowWithValidation(compiler, testFile, false, false, false, true, false, false)
+		_ = CompileWorkflowWithValidation(context.Background(), compiler, testFile, CompileValidationOptions{RunActionlintPerFile: true})
 	}
 }
 
@@ -78,10 +76,8 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
+  issues: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 tools:
   github:
@@ -107,11 +103,10 @@ Issue: ${{ needs.activation.outputs.text }}
 
 	compiler := workflow.NewCompiler()
 
-	b.ResetTimer()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		// Compile with zizmor enabled
-		_ = CompileWorkflowWithValidation(compiler, testFile, false, true, false, false, false, false)
+		_ = CompileWorkflowWithValidation(context.Background(), compiler, testFile, CompileValidationOptions{RunZizmorPerFile: true})
 	}
 }
 
@@ -153,11 +148,10 @@ Repository: ${{ github.repository }}
 
 	compiler := workflow.NewCompiler()
 
-	b.ResetTimer()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		// Compile with poutine enabled
-		_ = CompileWorkflowWithValidation(compiler, testFile, false, false, true, false, false, false)
+		_ = CompileWorkflowWithValidation(context.Background(), compiler, testFile, CompileValidationOptions{RunPoutinePerFile: true})
 	}
 }
 
@@ -177,8 +171,8 @@ on:
     types: [opened, synchronize, reopened]
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
+  issues: read
+  pull-requests: read
 engine:
   id: copilot
   max-turns: 5
@@ -224,11 +218,10 @@ PR Details:
 
 	compiler := workflow.NewCompiler()
 
-	b.ResetTimer()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		// Compile with all security tools enabled (zizmor, poutine, actionlint)
-		_ = CompileWorkflowWithValidation(compiler, testFile, false, true, true, true, false, false)
+		_ = CompileWorkflowWithValidation(context.Background(), compiler, testFile, CompileValidationOptions{RunZizmorPerFile: true, RunPoutinePerFile: true, RunActionlintPerFile: true})
 	}
 }
 
@@ -247,10 +240,8 @@ on:
     types: [opened, synchronize]
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: read
 engine: copilot
-features:
-  dangerous-permissions-write: true
 strict: false
 tools:
   github:
@@ -276,11 +267,10 @@ PR Number: ${{ github.event.pull_request.number }}
 
 	compiler := workflow.NewCompiler()
 
-	b.ResetTimer()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		// Compile without any security tools
-		_ = CompileWorkflowWithValidation(compiler, testFile, false, false, false, false, false, false)
+		_ = CompileWorkflowWithValidation(context.Background(), compiler, testFile, CompileValidationOptions{})
 	}
 }
 
@@ -300,10 +290,8 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
+  issues: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 tools:
   github:
@@ -340,11 +328,10 @@ Process issue.
 		lockFiles = append(lockFiles, lockFile)
 	}
 
-	b.ResetTimer()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		// Run batch actionlint on all lock files
-		_ = RunActionlintOnFiles(lockFiles, false, false)
+		_ = RunActionlintOnFiles(context.Background(), lockFiles, false, false)
 	}
 }
 
@@ -372,9 +359,9 @@ on:
           - production
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
-  deployments: write
+  issues: read
+  pull-requests: read
+  deployments: read
 engine:
   id: copilot
   max-turns: 10
@@ -433,10 +420,9 @@ Triggered by: ${{ github.actor }}
 
 	compiler := workflow.NewCompiler()
 
-	b.ResetTimer()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		// Compile with all security tools enabled
-		_ = CompileWorkflowWithValidation(compiler, testFile, false, true, true, true, false, false)
+		_ = CompileWorkflowWithValidation(context.Background(), compiler, testFile, CompileValidationOptions{RunZizmorPerFile: true, RunPoutinePerFile: true, RunActionlintPerFile: true})
 	}
 }

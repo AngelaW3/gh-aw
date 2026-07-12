@@ -181,7 +181,7 @@ func TestCopilotFirewallDefaultIntegration(t *testing.T) {
 		found := false
 		for _, step := range steps {
 			stepStr := strings.Join(step, "\n")
-			if strings.Contains(stepStr, "Install awf binary") || strings.Contains(stepStr, "awf --version") {
+			if strings.Contains(stepStr, "Install AWF binary") || strings.Contains(stepStr, "awf --version") {
 				found = true
 				break
 			}
@@ -192,7 +192,7 @@ func TestCopilotFirewallDefaultIntegration(t *testing.T) {
 		}
 	})
 
-	t.Run("copilot workflow with explicit firewall:false does not include AWF", func(t *testing.T) {
+	t.Run("copilot workflow with sandbox.agent:false does not include AWF", func(t *testing.T) {
 		frontmatter := map[string]any{
 			"on": "workflow_dispatch",
 			"permissions": map[string]any{
@@ -200,8 +200,10 @@ func TestCopilotFirewallDefaultIntegration(t *testing.T) {
 			},
 			"engine": "copilot",
 			"network": map[string]any{
-				"allowed":  []any{"example.com"},
-				"firewall": false,
+				"allowed": []any{"example.com"},
+			},
+			"sandbox": map[string]any{
+				"agent": false,
 			},
 		}
 
@@ -221,28 +223,23 @@ func TestCopilotFirewallDefaultIntegration(t *testing.T) {
 			t.Fatal("Expected network permissions to be extracted")
 		}
 
-		// Verify firewall is explicitly disabled
-		if networkPerms.Firewall == nil {
-			t.Error("Expected firewall config to be present")
+		sandboxConfig := c.extractSandboxConfig(frontmatter)
+		if sandboxConfig == nil || sandboxConfig.Agent == nil {
+			t.Fatal("Expected sandbox.agent configuration to be extracted")
 		}
-
-		if networkPerms.Firewall.Enabled {
-			t.Error("Expected firewall.Enabled to be false")
+		if !sandboxConfig.Agent.Disabled {
+			t.Fatal("Expected sandbox.agent to be explicitly disabled")
 		}
 
 		// Enable firewall by default (should not override explicit config)
-		enableFirewallByDefaultForCopilot(engineConfig.ID, networkPerms, nil)
-
-		// Verify firewall is still disabled
-		if networkPerms.Firewall.Enabled {
-			t.Error("Expected firewall to remain disabled when explicitly set to false")
-		}
+		enableFirewallByDefaultForCopilot(engineConfig.ID, networkPerms, sandboxConfig)
 
 		// Create workflow data
 		workflowData := &WorkflowData{
 			Name:               "test-workflow",
 			EngineConfig:       engineConfig,
 			NetworkPermissions: networkPerms,
+			SandboxConfig:      sandboxConfig,
 		}
 
 		// Get installation steps
@@ -252,7 +249,7 @@ func TestCopilotFirewallDefaultIntegration(t *testing.T) {
 		// Verify AWF installation step is NOT present
 		for _, step := range steps {
 			stepStr := strings.Join(step, "\n")
-			if strings.Contains(stepStr, "Install awf binary") {
+			if strings.Contains(stepStr, "Install AWF binary") {
 				t.Error("Expected AWF installation steps to NOT be included when firewall is explicitly disabled")
 			}
 		}
@@ -354,7 +351,7 @@ func TestStrictModeFirewallValidation(t *testing.T) {
 		compiler.SetStrictMode(true)
 
 		networkPerms := &NetworkPermissions{
-			Allowed:           []string{"example.com"},
+			Allowed:           []string{"python"}, // Use known ecosystem instead of custom domain
 			ExplicitlyDefined: true,
 			// Firewall is NOT enabled
 			Firewall: nil,
@@ -391,7 +388,7 @@ func TestStrictModeFirewallValidation(t *testing.T) {
 		compiler.SetStrictMode(true)
 
 		networkPerms := &NetworkPermissions{
-			Allowed:           []string{"example.com"},
+			Allowed:           []string{"python"}, // Use known ecosystem instead of custom domain
 			ExplicitlyDefined: true,
 			Firewall: &FirewallConfig{
 				Enabled: true,
@@ -409,7 +406,7 @@ func TestStrictModeFirewallValidation(t *testing.T) {
 		compiler.SetStrictMode(true)
 
 		networkPerms := &NetworkPermissions{
-			Allowed:           []string{"example.com"},
+			Allowed:           []string{"python"}, // Use known ecosystem instead of custom domain
 			ExplicitlyDefined: true,
 			Firewall:          nil,
 		}
@@ -440,7 +437,7 @@ func TestStrictModeFirewallValidation(t *testing.T) {
 		if err == nil {
 			t.Error("Expected error when sandbox.agent is false in strict mode for copilot")
 		}
-		expectedMsg := "sandbox: false"
+		expectedMsg := "sandbox.agent: false"
 		if !strings.Contains(err.Error(), expectedMsg) {
 			t.Errorf("Expected error message to contain '%s', got: %v", expectedMsg, err)
 		}
@@ -467,7 +464,7 @@ func TestStrictModeFirewallValidation(t *testing.T) {
 		if err == nil {
 			t.Error("Expected error for non-copilot engine with sandbox.agent: false in strict mode")
 		}
-		expectedMsg := "sandbox: false"
+		expectedMsg := "sandbox.agent: false"
 		if !strings.Contains(err.Error(), expectedMsg) {
 			t.Errorf("Expected error message to contain '%s', got: %v", expectedMsg, err)
 		}
@@ -478,13 +475,13 @@ func TestStrictModeFirewallValidation(t *testing.T) {
 		compiler.SetStrictMode(true)
 
 		networkPerms := &NetworkPermissions{
-			Allowed:           []string{"example.com"},
+			Allowed:           []string{"python"}, // Use known ecosystem instead of custom domain
 			ExplicitlyDefined: true,
 			Firewall:          nil,
 		}
 
 		sandboxConfig := &SandboxConfig{
-			Type: SandboxTypeRuntime,
+			Type: SandboxTypeAWF,
 		}
 
 		err := compiler.validateStrictFirewall("copilot", networkPerms, sandboxConfig)
@@ -537,6 +534,48 @@ func TestStrictModeFirewallValidation(t *testing.T) {
 			if !strings.Contains(err.Error(), expectedMsg) {
 				t.Errorf("Expected error message to contain '%s', got: %v", expectedMsg, err)
 			}
+		}
+	})
+}
+
+func TestIsAWFNetworkIsolationEnabled(t *testing.T) {
+	t.Run("returns false when workflow data is nil", func(t *testing.T) {
+		if isAWFNetworkIsolationEnabled(nil) {
+			t.Error("Expected false for nil workflow data")
+		}
+	})
+
+	t.Run("returns false when agent config is missing", func(t *testing.T) {
+		workflowData := &WorkflowData{}
+		if isAWFNetworkIsolationEnabled(workflowData) {
+			t.Error("Expected false when agent config is missing")
+		}
+	})
+
+	t.Run("returns false when agent is disabled", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			SandboxConfig: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					Disabled:         true,
+					NetworkIsolation: true,
+				},
+			},
+		}
+		if isAWFNetworkIsolationEnabled(workflowData) {
+			t.Error("Expected false when agent is disabled")
+		}
+	})
+
+	t.Run("returns true when network isolation is enabled", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			SandboxConfig: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					NetworkIsolation: true,
+				},
+			},
+		}
+		if !isAWFNetworkIsolationEnabled(workflowData) {
+			t.Error("Expected true when network isolation is enabled")
 		}
 	})
 }

@@ -4,13 +4,14 @@
 const fs = require("fs");
 const { sanitizeLabelContent } = require("./sanitize_label_content.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
+const { matchesSimpleGlob } = require("./glob_pattern_helpers.cjs");
 
 /**
  * Load and parse the safe outputs configuration from config.json
  * @returns {object} The parsed configuration object
  */
 function loadSafeOutputsConfig() {
-  const configPath = "/opt/gh-aw/safeoutputs/config.json";
+  const configPath = `${process.env.RUNNER_TEMP}/gh-aw/safeoutputs/config.json`;
   try {
     if (!fs.existsSync(configPath)) {
       core.warning(`Config file not found at ${configPath}, using defaults`);
@@ -82,11 +83,12 @@ function validateBody(body, fieldName = "body", required = false) {
 /**
  * Validate and sanitize an array of labels
  * @param {any} labels - The labels to validate
- * @param {string[]|undefined} allowedLabels - Optional list of allowed labels
+ * @param {string[]|undefined} allowedLabels - Optional list of allowed label patterns (supports glob patterns like "team-*", "area/*")
  * @param {number} maxCount - Maximum number of labels allowed
+ * @param {string[]|undefined} blockedPatterns - Optional list of blocked label patterns (supports glob patterns like "~*", "*[bot]")
  * @returns {{valid: boolean, value?: string[], error?: string}} Validation result
  */
-function validateLabels(labels, allowedLabels = undefined, maxCount = 3) {
+function validateLabels(labels, allowedLabels = undefined, maxCount = 3, blockedPatterns = undefined) {
   if (!labels || !Array.isArray(labels)) {
     return { valid: false, error: "labels must be an array" };
   }
@@ -98,10 +100,29 @@ function validateLabels(labels, allowedLabels = undefined, maxCount = 3) {
     }
   }
 
-  // Filter labels based on allowed list if provided
+  // Filter out blocked labels first (security boundary)
   let validLabels = labels;
+  if (blockedPatterns && blockedPatterns.length > 0) {
+    const blockedLabels = [];
+    validLabels = labels.filter(label => {
+      const labelStr = String(label).trim();
+      const isBlocked = blockedPatterns.some(pattern => matchesSimpleGlob(labelStr, pattern));
+      if (isBlocked) {
+        blockedLabels.push(labelStr);
+      }
+      return !isBlocked;
+    });
+    if (blockedLabels.length > 0) {
+      core.info(`Filtered out ${blockedLabels.length} blocked labels: ${blockedLabels.join(", ")}`);
+    }
+  }
+
+  // Filter labels based on allowed list if provided
   if (allowedLabels && allowedLabels.length > 0) {
-    validLabels = labels.filter(label => allowedLabels.includes(label));
+    validLabels = validLabels.filter(label => {
+      const labelStr = String(label).trim();
+      return allowedLabels.some(pattern => matchesSimpleGlob(labelStr, pattern));
+    });
   }
 
   // Sanitize and deduplicate labels

@@ -5,8 +5,11 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/fileutil"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/sliceutil"
+	"github.com/github/gh-aw/pkg/stringutil"
 	"github.com/github/gh-aw/pkg/workflow"
 	"github.com/spf13/cobra"
 )
@@ -16,12 +19,10 @@ var completionsLog = logger.New("cli:completions")
 // getWorkflowDescription extracts the description field from a workflow's frontmatter
 // Returns empty string if the description is not found or if there's an error reading the file
 func getWorkflowDescription(filePath string) string {
-	// Sanitize the filepath to prevent path traversal attacks
-	cleanPath := filepath.Clean(filePath)
-
-	// Verify the path is absolute to prevent relative path traversal
-	if !filepath.IsAbs(cleanPath) {
-		completionsLog.Printf("Invalid workflow file path (not absolute): %s", filePath)
+	// Validate the path for security
+	cleanPath, err := fileutil.ValidateAbsolutePath(filePath)
+	if err != nil {
+		completionsLog.Printf("Invalid workflow file path: %v", err)
 		return ""
 	}
 
@@ -44,21 +45,14 @@ func getWorkflowDescription(filePath string) string {
 	// Look for description field
 	if desc, ok := result.Frontmatter["description"]; ok {
 		if descStr, ok := desc.(string); ok {
-			// Truncate to 60 characters for better display
-			if len(descStr) > 60 {
-				return descStr[:57] + "..."
-			}
-			return descStr
+			return stringutil.Truncate(descStr, 60)
 		}
 	}
 
 	// Fallback to name field if description not found
 	if name, ok := result.Frontmatter["name"]; ok {
 		if nameStr, ok := name.(string); ok {
-			if len(nameStr) > 60 {
-				return nameStr[:57] + "..."
-			}
-			return nameStr
+			return stringutil.Truncate(nameStr, 60)
 		}
 	}
 
@@ -110,52 +104,12 @@ func CompleteEngineNames(cmd *cobra.Command, args []string, toComplete string) (
 
 	engines := ValidEngineNames()
 
-	var filtered []string
-	for _, engine := range engines {
-		if toComplete == "" || strings.HasPrefix(engine, toComplete) {
-			filtered = append(filtered, engine)
-		}
-	}
+	filtered := sliceutil.Filter(engines, func(engine string) bool {
+		return toComplete == "" || strings.HasPrefix(engine, toComplete)
+	})
 
 	completionsLog.Printf("Found %d matching engines", len(filtered))
 	return filtered, cobra.ShellCompDirectiveNoFileComp
-}
-
-// CompleteMCPServerNames provides shell completion for MCP server names
-// If a workflow is specified, it returns the MCP servers defined in that workflow
-func CompleteMCPServerNames(workflowFile string) func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		completionsLog.Printf("Completing MCP server names for workflow: %s, prefix: %s", workflowFile, toComplete)
-
-		if workflowFile == "" {
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-
-		// Resolve the workflow path
-		workflowPath, err := ResolveWorkflowPath(workflowFile)
-		if err != nil {
-			completionsLog.Printf("Failed to resolve workflow path: %v", err)
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-
-		// Load MCP configs from the workflow
-		// The second parameter is the server filter - empty string means no filtering
-		_, mcpConfigs, err := loadWorkflowMCPConfigs(workflowPath, "" /* serverFilter */)
-		if err != nil {
-			completionsLog.Printf("Failed to load MCP configs: %v", err)
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-
-		var servers []string
-		for _, config := range mcpConfigs {
-			if toComplete == "" || strings.HasPrefix(config.Name, toComplete) {
-				servers = append(servers, config.Name)
-			}
-		}
-
-		completionsLog.Printf("Found %d matching MCP servers", len(servers))
-		return servers, cobra.ShellCompDirectiveNoFileComp
-	}
 }
 
 // CompleteDirectories provides shell completion for directory paths

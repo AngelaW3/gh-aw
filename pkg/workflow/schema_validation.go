@@ -40,16 +40,16 @@ package workflow
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 
-	"github.com/github/gh-aw/pkg/logger"
 	"github.com/goccy/go-yaml"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
-var schemaValidationLog = logger.New("workflow:schema_validation")
+var schemaValidationLog = newValidationLogger("schema")
 
 // Cached compiled schema to avoid recompiling on every validation
 var (
@@ -102,6 +102,13 @@ func (c *Compiler) validateGitHubActionsSchema(yamlContent string) error {
 		return fmt.Errorf("failed to parse YAML for schema validation: %w", err)
 	}
 
+	return c.validateGitHubActionsSchemaFromParsed(workflowData)
+}
+
+// validateGitHubActionsSchemaFromParsed validates pre-parsed workflow data against the
+// GitHub Actions schema.  Callers that already hold a parsed representation of the
+// compiled YAML should use this variant to avoid an extra yaml.Unmarshal call.
+func (c *Compiler) validateGitHubActionsSchemaFromParsed(workflowData any) error {
 	// Get the cached compiled schema
 	schema, err := getCompiledSchema()
 	if err != nil {
@@ -123,8 +130,8 @@ func (c *Compiler) validateGitHubActionsSchema(yamlContent string) error {
 
 // enhanceSchemaValidationError adds inline examples to schema validation errors
 func enhanceSchemaValidationError(err error) error {
-	ve, ok := err.(*jsonschema.ValidationError)
-	if !ok {
+	var ve *jsonschema.ValidationError
+	if !errors.As(err, &ve) {
 		return err
 	}
 
@@ -141,7 +148,7 @@ func enhanceSchemaValidationError(err error) error {
 	}
 
 	// Return enhanced error with example
-	return fmt.Errorf("%v. %s", err, example)
+	return fmt.Errorf("%w. %s", err, example)
 }
 
 // extractFieldPath converts InstanceLocation to a readable field path
@@ -154,19 +161,34 @@ func extractFieldPath(location []string) string {
 	return location[len(location)-1] // Return the last element as the field name
 }
 
+// extractSchemaErrorField extracts the top-level field name from a schema validation error.
+// It unwraps the error chain to find a *jsonschema.ValidationError and returns the first
+// element of InstanceLocation, which is the top-level frontmatter key (e.g. "timeout-minutes").
+// Returns "" if no field name can be extracted.
+func extractSchemaErrorField(err error) string {
+	var ve *jsonschema.ValidationError
+	if !errors.As(err, &ve) {
+		return ""
+	}
+	if len(ve.InstanceLocation) == 0 {
+		return ""
+	}
+	return ve.InstanceLocation[0] // top-level field name
+}
+
 // getFieldExample returns an example for the given field based on the validation error
 func getFieldExample(fieldPath string, err error) string {
 	// Map of common fields to their examples
 	fieldExamples := map[string]string{
 		"timeout-minutes": "Example: timeout-minutes: 10",
-		"engine":          "Valid engines are: copilot, claude, codex, custom. Example: engine: copilot",
+		"engine":          "Valid engines are: copilot, claude, codex. Example: engine: copilot",
 		"permissions":     "Example: permissions:\\n  contents: read\\n  issues: write",
 		"on":              "Example: on: push or on:\\n  issues:\\n    types: [opened]",
 		"runs-on":         "Example: runs-on: ubuntu-latest",
 		"concurrency":     "Example: concurrency: production or concurrency:\\n  group: ${{ github.workflow }}\\n  cancel-in-progress: true",
 		"env":             "Example: env:\\n  NODE_ENV: production",
 		"tools":           "Example: tools:\\n  github:\\n    allowed: [list_issues]",
-		"steps":           "Example: steps:\\n  - name: Checkout\\n    uses: actions/checkout@v4",
+		"steps":           "Example: steps:\\n  - name: Checkout\\n    uses: actions/checkout@v6",
 		"jobs":            "Example: jobs:\\n  build:\\n    runs-on: ubuntu-latest\\n    steps:\\n      - run: echo 'hello'",
 		"strategy":        "Example: strategy:\\n  matrix:\\n    os: [ubuntu-latest, windows-latest]",
 		"container":       "Example: container: node:20 or container:\\n  image: node:20\\n  options: --user root",

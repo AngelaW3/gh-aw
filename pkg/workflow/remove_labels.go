@@ -10,28 +10,21 @@ var removeLabelsLog = logger.New("workflow:remove_labels")
 type RemoveLabelsConfig struct {
 	BaseSafeOutputConfig   `yaml:",inline"`
 	SafeOutputTargetConfig `yaml:",inline"`
-	Allowed                []string `yaml:"allowed,omitempty"` // Optional list of allowed labels to remove. If omitted, any labels can be removed.
+	SafeOutputFilterConfig `yaml:",inline"`
+	Allowed                []string `yaml:"allowed,omitempty"` // Optional list of allowed label patterns to remove (supports glob patterns like "team-*", "area/*"). If omitted, any labels can be removed.
+	Blocked                []string `yaml:"blocked,omitempty"` // Optional list of blocked label patterns (supports glob patterns like "~*", "*[bot]"). Labels matching these patterns will be rejected.
 }
 
 // parseRemoveLabelsConfig handles remove-labels configuration
 func (c *Compiler) parseRemoveLabelsConfig(outputMap map[string]any) *RemoveLabelsConfig {
-	// Check if the key exists
-	if _, exists := outputMap["remove-labels"]; !exists {
-		return nil
-	}
-
-	removeLabelsLog.Print("Parsing remove-labels configuration")
-
-	// Unmarshal into typed config struct
-	var config RemoveLabelsConfig
-	if err := unmarshalConfig(outputMap, "remove-labels", &config, removeLabelsLog); err != nil {
+	config := parseConfigScaffold(outputMap, "remove-labels", removeLabelsLog, func(err error) *RemoveLabelsConfig {
 		removeLabelsLog.Printf("Failed to unmarshal config: %v", err)
 		// Handle null case: create empty config (allows any labels)
 		removeLabelsLog.Print("Using empty configuration (allows any labels)")
 		return &RemoveLabelsConfig{}
+	})
+	if config != nil {
+		removeLabelsLog.Printf("Parsed configuration: allowed_count=%d, blocked_count=%d, target=%s", len(config.Allowed), len(config.Blocked), config.Target)
 	}
-
-	removeLabelsLog.Printf("Parsed configuration: allowed_count=%d, target=%s", len(config.Allowed), config.Target)
-
-	return &config
+	return config
 }

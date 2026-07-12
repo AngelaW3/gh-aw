@@ -8,76 +8,37 @@ import (
 
 var copilotMCPLog = logger.New("workflow:copilot_mcp")
 
+// copilotMCPToolFilter returns true for MCP tools that should be included in the Copilot MCP config.
+// Cache-memory is excluded because it is handled as a simple file share, not an MCP server.
+func copilotMCPToolFilter(toolName string) bool {
+	return toolName != "cache-memory"
+}
+
 // RenderMCPConfig generates MCP server configuration for Copilot CLI
-func (e *CopilotEngine) RenderMCPConfig(yaml *strings.Builder, tools map[string]any, mcpTools []string, workflowData *WorkflowData) {
+func (e *CopilotEngine) RenderMCPConfig(yaml *strings.Builder, tools map[string]any, mcpTools []string, workflowData *WorkflowData) error {
 	copilotMCPLog.Printf("Rendering MCP config for Copilot engine: mcpTools=%d", len(mcpTools))
 
-	// Create the directory first
-	yaml.WriteString("          mkdir -p /home/runner/.copilot\n")
+	// Create the Copilot CLI config directory under the runtime $HOME. The Copilot CLI
+	// resolves its config dir as ~/.copilot, which is /home/runner/.copilot on standard
+	// GitHub-hosted runners but may differ on self-hosted or containerized runners.
+	// HOME is a standard POSIX environment variable inherited from the runner's parent
+	// process and passed through to shell steps; other generators (mcp_setup_generator.go,
+	// copilot_engine.go session-state) rely on it the same way.
+	yaml.WriteString("          mkdir -p \"$HOME/.copilot\"\n")
 
-	// Create unified renderer with Copilot-specific options
 	// Copilot uses JSON format with type and tools fields, and inline args
-	createRenderer := func(isLast bool) *MCPConfigRendererUnified {
-		return NewMCPConfigRenderer(MCPRendererOptions{
-			IncludeCopilotFields: true, // Copilot uses "type" and "tools" fields
-			InlineArgs:           true, // Copilot uses inline args format
-			Format:               "json",
-			IsLast:               isLast,
-			ActionMode:           GetActionModeFromWorkflowData(workflowData),
-		})
-	}
-
-	// Build gateway configuration for MCP config
-	// Per MCP Gateway Specification v1.0.0 section 4.1.3, the gateway section is required
-	gatewayConfig := buildMCPGatewayConfig(workflowData)
-
-	// Use shared JSON MCP config renderer with unified renderer methods
-	options := JSONMCPConfigOptions{
-		ConfigPath:    "/home/runner/.copilot/mcp-config.json",
-		GatewayConfig: gatewayConfig,
-		Renderers: MCPToolRenderers{
-			RenderGitHub: func(yaml *strings.Builder, githubTool any, isLast bool, workflowData *WorkflowData) {
-				renderer := createRenderer(isLast)
-				renderer.RenderGitHubMCP(yaml, githubTool, workflowData)
-			},
-			RenderPlaywright: func(yaml *strings.Builder, playwrightTool any, isLast bool) {
-				renderer := createRenderer(isLast)
-				renderer.RenderPlaywrightMCP(yaml, playwrightTool)
-			},
-			RenderSerena: func(yaml *strings.Builder, serenaTool any, isLast bool) {
-				renderer := createRenderer(isLast)
-				renderer.RenderSerenaMCP(yaml, serenaTool)
-			},
-			RenderCacheMemory: func(yaml *strings.Builder, isLast bool, workflowData *WorkflowData) {
-				// Cache-memory is not used for Copilot (filtered out)
-			},
-			RenderAgenticWorkflows: func(yaml *strings.Builder, isLast bool) {
-				renderer := createRenderer(isLast)
-				renderer.RenderAgenticWorkflowsMCP(yaml)
-			},
-			RenderSafeOutputs: func(yaml *strings.Builder, isLast bool, workflowData *WorkflowData) {
-				renderer := createRenderer(isLast)
-				renderer.RenderSafeOutputsMCP(yaml, workflowData)
-			},
-			RenderSafeInputs: func(yaml *strings.Builder, safeInputs *SafeInputsConfig, isLast bool) {
-				renderer := createRenderer(isLast)
-				renderer.RenderSafeInputsMCP(yaml, safeInputs, workflowData)
-			},
-			RenderWebFetch: func(yaml *strings.Builder, isLast bool) {
-				renderMCPFetchServerConfig(yaml, "json", "              ", isLast, true)
-			},
-			RenderCustomMCPConfig: func(yaml *strings.Builder, toolName string, toolConfig map[string]any, isLast bool) error {
-				return e.renderCopilotMCPConfigWithContext(yaml, toolName, toolConfig, isLast, workflowData)
-			},
+	return renderStandardJSONMCPConfig(yaml, renderStandardJSONMCPConfigOptions{
+		tools:                tools,
+		mcpTools:             mcpTools,
+		workflowData:         workflowData,
+		configPath:           "$HOME/.copilot/mcp-config.json",
+		includeCopilotFields: true,
+		inlineArgs:           true,
+		renderCustom: func(yaml *strings.Builder, toolName string, toolConfig map[string]any, isLast bool) error {
+			return e.renderCopilotMCPConfigWithContext(yaml, toolName, toolConfig, isLast, workflowData)
 		},
-		FilterTool: func(toolName string) bool {
-			// Filter out cache-memory for Copilot
-			// Cache-memory is handled as a simple file share, not an MCP server
-			return toolName != "cache-memory"
-		},
-	}
-
-	_ = RenderJSONMCPConfig(yaml, tools, mcpTools, workflowData, options)
+		filterTool: copilotMCPToolFilter,
+	})
 }
 
 // renderCopilotMCPConfigWithContext generates custom MCP server configuration for Copilot CLI
@@ -87,9 +48,8 @@ func (e *CopilotEngine) renderCopilotMCPConfigWithContext(yaml *strings.Builder,
 
 	// Determine if localhost URLs should be rewritten to host.docker.internal
 	// This is needed when firewall is enabled (agent is not disabled)
-	rewriteLocalhost := workflowData != nil && (workflowData.SandboxConfig == nil ||
-		workflowData.SandboxConfig.Agent == nil ||
-		!workflowData.SandboxConfig.Agent.Disabled)
+	rewriteLocalhost := shouldRewriteLocalhostToDocker(workflowData)
+	copilotMCPLog.Printf("Localhost URL rewriting for tool %s: enabled=%t", toolName, rewriteLocalhost)
 
 	// Use the shared renderer with copilot-specific requirements
 	renderer := MCPConfigRenderer{
@@ -97,6 +57,7 @@ func (e *CopilotEngine) renderCopilotMCPConfigWithContext(yaml *strings.Builder,
 		IndentLevel:              "                ",
 		RequiresCopilotFields:    true,
 		RewriteLocalhostToDocker: rewriteLocalhost,
+		GuardPolicies:            deriveWriteSinkGuardPolicyFromWorkflow(workflowData),
 	}
 
 	yaml.WriteString("              \"" + toolName + "\": {\n")

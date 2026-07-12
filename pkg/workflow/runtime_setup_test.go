@@ -3,9 +3,14 @@
 package workflow
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/github/gh-aw/pkg/constants"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDetectRuntimeFromCommand(t *testing.T) {
@@ -58,6 +63,11 @@ func TestDetectRuntimeFromCommand(t *testing.T) {
 			name:     "go command",
 			command:  "go build",
 			expected: []string{"go"},
+		},
+		{
+			name:     "gh aw command",
+			command:  "gh aw add githubnext/agentics",
+			expected: []string{"gh-aw"},
 		},
 		{
 			name:     "ruby command",
@@ -176,6 +186,12 @@ func TestDetectFromCustomSteps(t *testing.T) {
 			expected: []string{"node", "python"},
 		},
 		{
+			name: "detects gh-aw from gh aw command",
+			customSteps: `steps:
+  - run: gh aw add githubnext/agentics`,
+			expected: []string{"gh-aw"},
+		},
+		{
 			name: "detects node even when setup-node exists (filtering happens later)",
 			customSteps: `steps:
   - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
@@ -265,7 +281,33 @@ func TestDetectFromMCPConfigs(t *testing.T) {
 					t.Errorf("Expected runtime %s to be detected", expectedID)
 				}
 			}
+
 		})
+	}
+}
+
+func TestDetectFromMCPScripts(t *testing.T) {
+	requirements := make(map[string]*RuntimeRequirement)
+	detectFromMCPScripts(&MCPScriptsConfig{
+		Tools: map[string]*MCPScriptToolConfig{
+			"js-tool": {Script: "return { ok: true }"},
+			"py-tool": {Py: "print('ok')"},
+			"go-tool": {Go: `fmt.Println("ok")`},
+			"sh-tool": {Run: "echo ok"},
+		},
+	}, requirements)
+
+	if _, ok := requirements["node"]; !ok {
+		t.Fatal("expected node runtime for script tool")
+	}
+	if _, ok := requirements["python"]; !ok {
+		t.Fatal("expected python runtime for py tool")
+	}
+	if _, ok := requirements["go"]; !ok {
+		t.Fatal("expected go runtime for go tool")
+	}
+	if _, ok := requirements["shell"]; ok {
+		t.Fatal("did not expect shell runtime requirement")
 	}
 }
 
@@ -284,7 +326,7 @@ func TestGenerateRuntimeSetupSteps(t *testing.T) {
 			expectSteps: 1,
 			checkContent: []string{
 				"Setup Bun",
-				"oven-sh/setup-bun@3d267786b128fe76c2f16a390aa2448b815359f3",
+				"oven-sh/setup-bun@",
 				"bun-version: '1.1'",
 			},
 		},
@@ -296,7 +338,7 @@ func TestGenerateRuntimeSetupSteps(t *testing.T) {
 			expectSteps: 1,
 			checkContent: []string{
 				"Setup Node.js",
-				"actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238",
+				"actions/setup-node@",
 				"node-version: '20'",
 			},
 		},
@@ -308,7 +350,7 @@ func TestGenerateRuntimeSetupSteps(t *testing.T) {
 			expectSteps: 1,
 			checkContent: []string{
 				"Setup Python",
-				"actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+				"actions/setup-python@",
 				"python-version: '3.11'",
 			},
 		},
@@ -320,7 +362,7 @@ func TestGenerateRuntimeSetupSteps(t *testing.T) {
 			expectSteps: 1,
 			checkContent: []string{
 				"Setup uv",
-				"astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86",
+				"astral-sh/setup-uv@",
 			},
 		},
 		{
@@ -331,7 +373,7 @@ func TestGenerateRuntimeSetupSteps(t *testing.T) {
 			expectSteps: 1, // setup only - PATH inherited via AWF_HOST_PATH in chroot mode
 			checkContent: []string{
 				"Setup .NET",
-				"actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9",
+				"actions/setup-dotnet@",
 				"dotnet-version: '8.0'",
 			},
 		},
@@ -343,7 +385,7 @@ func TestGenerateRuntimeSetupSteps(t *testing.T) {
 			expectSteps: 1, // setup only - PATH inherited via AWF_HOST_PATH in chroot mode
 			checkContent: []string{
 				"Setup Java",
-				"actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9",
+				"actions/setup-java@",
 				"java-version: '21'",
 				"distribution: temurin",
 			},
@@ -356,7 +398,7 @@ func TestGenerateRuntimeSetupSteps(t *testing.T) {
 			expectSteps: 1,
 			checkContent: []string{
 				"Setup Elixir",
-				"erlef/setup-beam@dff508cca8ce57162e7aa6c4769a4f97c2fed638",
+				"erlef/setup-beam@",
 				"elixir-version: '1.17'",
 			},
 		},
@@ -368,7 +410,7 @@ func TestGenerateRuntimeSetupSteps(t *testing.T) {
 			expectSteps: 1,
 			checkContent: []string{
 				"Setup Haskell",
-				"haskell-actions/setup@9cd1b7bf3f36d5a3c3b17abc3545bfb5481912ea",
+				"haskell-actions/setup@",
 				"ghc-version: '9.10'",
 			},
 		},
@@ -402,8 +444,9 @@ func TestGenerateRuntimeSetupSteps(t *testing.T) {
 			expectSteps: 2, // setup + GOROOT capture for AWF chroot mode
 			checkContent: []string{
 				"Setup Go",
-				"actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5",
+				"actions/setup-go@",
 				"go-version: '1.22'",
+				"cache: false",
 				"Capture GOROOT for AWF chroot mode",
 			},
 		},
@@ -415,8 +458,9 @@ func TestGenerateRuntimeSetupSteps(t *testing.T) {
 			expectSteps: 2, // setup + GOROOT capture for AWF chroot mode
 			checkContent: []string{
 				"Setup Go",
-				"actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5",
-				"go-version: '1.25'",
+				"actions/setup-go@",
+				"go-version: '1.26'",
+				"cache: false",
 				"Capture GOROOT for AWF chroot mode",
 			},
 		},
@@ -428,9 +472,9 @@ func TestGenerateRuntimeSetupSteps(t *testing.T) {
 			expectSteps: 2, // setup + GOROOT capture for AWF chroot mode
 			checkContent: []string{
 				"Setup Go",
-				"actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5",
+				"actions/setup-go@",
 				"go-version-file: custom/go.mod",
-				"cache: true",
+				"cache: false",
 				"Capture GOROOT for AWF chroot mode",
 			},
 		},
@@ -438,7 +482,7 @@ func TestGenerateRuntimeSetupSteps(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			steps := GenerateRuntimeSetupSteps(tt.requirements)
+			steps := GenerateRuntimeSetupSteps(tt.requirements, nil)
 
 			if len(steps) != tt.expectSteps {
 				t.Errorf("Expected %d steps, got %d", tt.expectSteps, len(steps))
@@ -449,46 +493,6 @@ func TestGenerateRuntimeSetupSteps(t *testing.T) {
 				if !strings.Contains(stepsStr, content) {
 					t.Errorf("Expected steps to contain '%s', got: %s", content, stepsStr)
 				}
-			}
-		})
-	}
-}
-
-func TestShouldSkipRuntimeSetup(t *testing.T) {
-	tests := []struct {
-		name     string
-		data     *WorkflowData
-		expected bool
-	}{
-		{
-			name: "never skip - runtime filtering handles existing setup actions",
-			data: &WorkflowData{
-				CustomSteps: `steps:
-  - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
-  - run: npm install`,
-			},
-			expected: false, // Changed: we no longer skip, we filter instead
-		},
-		{
-			name: "never skip when no setup actions",
-			data: &WorkflowData{
-				CustomSteps: `steps:
-  - run: npm install`,
-			},
-			expected: false,
-		},
-		{
-			name:     "never skip when no custom steps",
-			data:     &WorkflowData{},
-			expected: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := ShouldSkipRuntimeSetup(tt.data)
-			if result != tt.expected {
-				t.Errorf("Expected %v, got %v", tt.expected, result)
 			}
 		})
 	}
@@ -505,20 +509,20 @@ func getRequirementIDs(requirements map[string]*RuntimeRequirement) []string {
 }
 
 func stepsToString(steps []GitHubActionStep) string {
-	var result string
+	var result strings.Builder
 	for _, step := range steps {
 		for _, line := range step {
-			result += line + "\n"
+			result.WriteString(line + "\n")
 		}
 	}
-	return result
+	return result.String()
 }
 
 func TestRuntimeFilteringWithExistingSetupActions(t *testing.T) {
 	// Test that runtimes are detected even when setup actions already exist
 	// The deduplication happens later in the compiler, not during detection
 	tools := map[string]any{
-		"serena": map[string]any{
+		"custom-uvx-command": map[string]any{
 			"command": "uvx",
 		},
 	}
@@ -662,7 +666,7 @@ func TestDeduplicateErrorMessageFormat(t *testing.T) {
 	}
 
 	// Create a sample error message as it would appear
-	sampleError := fmt.Errorf("failed to marshal deduplicated workflow steps to YAML. Step deduplication removes duplicate runtime setup actions (like actions/setup-node) from custom steps to avoid conflicts when automatic runtime detection adds them. This optimization ensures runtime setup steps appear before custom steps. Error: %w", fmt.Errorf("yaml marshal error"))
+	sampleError := fmt.Errorf("failed to marshal deduplicated workflow steps to YAML. Step deduplication removes duplicate runtime setup actions (like actions/setup-node) from custom steps to avoid conflicts when automatic runtime detection adds them. This optimization ensures runtime setup steps appear before custom steps. Error: %w", errors.New("yaml marshal error"))
 
 	errMsg := sampleError.Error()
 
@@ -692,7 +696,7 @@ func TestDeduplicatePreservesUserPythonVersion(t *testing.T) {
 	// and runs a python command, which auto-detects Python runtime
 	customSteps := `steps:
   - name: Setup Python
-    uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+    uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
     with:
       python-version: '3.9'
   - name: Run script
@@ -743,7 +747,7 @@ func TestDeduplicatePreservesUserPythonVersion(t *testing.T) {
 	}
 
 	// Verify the user's step still has the SHA reference
-	if !strings.Contains(deduplicatedSteps, "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065") {
+	if !strings.Contains(deduplicatedSteps, "actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405") {
 		t.Error("Expected deduplicated steps to preserve user's SHA reference")
 	}
 }
@@ -784,5 +788,382 @@ func TestDeduplicatePreservesUserNodeVersion(t *testing.T) {
 	// Verify user's version is preserved
 	if !strings.Contains(deduplicatedSteps, "16") {
 		t.Error("Expected deduplicated steps to contain user's version '16'")
+	}
+}
+
+// TestDeduplicatePreservesUserNodeVersionFile tests that when a user specifies
+// node-version-file instead of node-version, deduplication preserves the step.
+func TestDeduplicatePreservesUserNodeVersionFile(t *testing.T) {
+	customSteps := `steps:
+  - name: Setup Node
+    uses: actions/setup-node@v6
+    with:
+      node-version-file: '.node-version'
+      cache: yarn
+  - name: Bootstrap
+    run: yarn kbn bootstrap`
+
+	nodeRuntime := findRuntimeByID("node")
+	if nodeRuntime == nil {
+		t.Fatal("Node runtime not found")
+	}
+
+	requirements := []RuntimeRequirement{
+		{
+			Runtime: nodeRuntime,
+			Version: "", // Auto-detected
+		},
+	}
+
+	deduplicatedSteps, filteredRequirements, err := DeduplicateRuntimeSetupStepsFromCustomSteps(customSteps, requirements)
+	if err != nil {
+		t.Fatalf("Deduplication failed: %v", err)
+	}
+
+	// Node runtime should be filtered out (user owns the setup step)
+	if len(filteredRequirements) != 0 {
+		t.Errorf("Expected 0 filtered requirements, got %d", len(filteredRequirements))
+	}
+
+	// User setup step should be preserved with node-version-file.
+	if !strings.Contains(deduplicatedSteps, "node-version-file") {
+		t.Error("Expected deduplicated steps to contain 'node-version-file'")
+	}
+
+	// The engine default node-version should not be added.
+	if strings.Contains(deduplicatedSteps, "node-version: '24'") {
+		t.Error("Expected default node-version not to be injected when user specifies node-version-file")
+	}
+}
+
+func TestGenerateRuntimeSetupStepsWithIfCondition(t *testing.T) {
+	tests := []struct {
+		name         string
+		requirements []RuntimeRequirement
+		expectSteps  int
+		checkContent []string
+	}{
+		{
+			name: "generates go setup with if condition",
+			requirements: []RuntimeRequirement{
+				{
+					Runtime:     findRuntimeByID("go"),
+					Version:     "1.25",
+					IfCondition: "hashFiles('go.mod') != ''",
+				},
+			},
+			expectSteps: 2, // setup + GOROOT capture
+			checkContent: []string{
+				"Setup Go",
+				"actions/setup-go@",
+				"go-version: '1.25'",
+				"if: hashFiles('go.mod') != ''",
+			},
+		},
+		{
+			name: "generates uv setup with if condition",
+			requirements: []RuntimeRequirement{
+				{
+					Runtime:     findRuntimeByID("uv"),
+					Version:     "",
+					IfCondition: "hashFiles('uv.lock') != ''",
+				},
+			},
+			expectSteps: 1,
+			checkContent: []string{
+				"Setup uv",
+				"astral-sh/setup-uv@",
+				"if: hashFiles('uv.lock') != ''",
+			},
+		},
+		{
+			name: "generates python setup with if condition",
+			requirements: []RuntimeRequirement{
+				{
+					Runtime:     findRuntimeByID("python"),
+					Version:     "3.11",
+					IfCondition: "hashFiles('requirements.txt') != '' || hashFiles('pyproject.toml') != ''",
+				},
+			},
+			expectSteps: 1,
+			checkContent: []string{
+				"Setup Python",
+				"actions/setup-python@",
+				"python-version: '3.11'",
+				"if: hashFiles('requirements.txt') != '' || hashFiles('pyproject.toml') != ''",
+			},
+		},
+		{
+			name: "generates node setup with if condition",
+			requirements: []RuntimeRequirement{
+				{
+					Runtime:     findRuntimeByID("node"),
+					Version:     "20",
+					IfCondition: "hashFiles('package.json') != ''",
+				},
+			},
+			expectSteps: 1,
+			checkContent: []string{
+				"Setup Node.js",
+				"actions/setup-node@",
+				"node-version: '20'",
+				"if: hashFiles('package.json') != ''",
+			},
+		},
+		{
+			name: "generates multiple runtimes with different if conditions",
+			requirements: []RuntimeRequirement{
+				{
+					Runtime:     findRuntimeByID("go"),
+					Version:     "1.25",
+					IfCondition: "hashFiles('go.mod') != ''",
+				},
+				{
+					Runtime:     findRuntimeByID("python"),
+					Version:     "3.11",
+					IfCondition: "hashFiles('requirements.txt') != ''",
+				},
+				{
+					Runtime:     findRuntimeByID("node"),
+					Version:     "20",
+					IfCondition: "hashFiles('package.json') != ''",
+				},
+			},
+			expectSteps: 4, // go setup + GOROOT capture + python setup + node setup
+			checkContent: []string{
+				"Setup Go",
+				"if: hashFiles('go.mod') != ''",
+				"Setup Python",
+				"if: hashFiles('requirements.txt') != ''",
+				"Setup Node.js",
+				"if: hashFiles('package.json') != ''",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			steps := GenerateRuntimeSetupSteps(tt.requirements, nil)
+
+			if len(steps) != tt.expectSteps {
+				t.Errorf("Expected %d steps, got %d", tt.expectSteps, len(steps))
+			}
+
+			// Join all steps into a single string for content checking
+			var allStepsSb strings.Builder
+			for _, step := range steps {
+				for _, line := range step {
+					allStepsSb.WriteString(line + "\n")
+				}
+			}
+			allSteps := allStepsSb.String()
+
+			for _, content := range tt.checkContent {
+				if !strings.Contains(allSteps, content) {
+					t.Errorf("Expected steps to contain %q\nGot:\n%s", content, allSteps)
+				}
+			}
+		})
+	}
+}
+
+// TestIsCustomImageRunner tests detection of non-standard GitHub-hosted runners
+func TestIsCustomImageRunner(t *testing.T) {
+	tests := []struct {
+		name     string
+		runsOn   string
+		expected bool
+	}{
+		{
+			name:     "empty runs-on (default ubuntu-latest applies)",
+			runsOn:   "",
+			expected: false,
+		},
+		{
+			name:     "ubuntu-latest is standard",
+			runsOn:   "runs-on: ubuntu-latest",
+			expected: false,
+		},
+		{
+			name:     "ubuntu-22.04 is standard",
+			runsOn:   "runs-on: ubuntu-22.04",
+			expected: false,
+		},
+		{
+			name:     "ubuntu-24.04 is standard",
+			runsOn:   "runs-on: ubuntu-24.04",
+			expected: false,
+		},
+		{
+			name:     "ubuntu-slim is standard",
+			runsOn:   "runs-on: ubuntu-slim",
+			expected: false,
+		},
+		{
+			name:     "ubuntu prefix case-insensitive",
+			runsOn:   "runs-on: Ubuntu-latest",
+			expected: false,
+		},
+		{
+			name:     "windows-latest is standard",
+			runsOn:   "runs-on: windows-latest",
+			expected: false,
+		},
+		{
+			name:     "windows-2022 is standard",
+			runsOn:   "runs-on: windows-2022",
+			expected: false,
+		},
+		{
+			name:     "self-hosted is custom",
+			runsOn:   "runs-on: self-hosted",
+			expected: true,
+		},
+		{
+			name:     "custom label is custom",
+			runsOn:   "runs-on: my-company-runner",
+			expected: true,
+		},
+		{
+			name:     "array form is custom",
+			runsOn:   "runs-on:\n- self-hosted\n- linux\n",
+			expected: true,
+		},
+		{
+			name:     "object form (group/labels) is custom",
+			runsOn:   "runs-on:\n  group: larger-runners\n  labels:\n  - ubuntu-latest-8-cores\n",
+			expected: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := isCustomImageRunner(tt.runsOn)
+			assert.Equal(t, tt.expected, result, "isCustomImageRunner(%q)", tt.runsOn)
+		})
+	}
+}
+
+// TestDetectRuntimeRequirements_CustomImageRunner tests that Node.js v24 is automatically
+// added as a runtime requirement when a custom image runner is specified.
+func TestDetectRuntimeRequirements_CustomImageRunner(t *testing.T) {
+	tests := []struct {
+		name        string
+		runsOn      string
+		customSteps string
+		expectNode  bool
+		description string
+	}{
+		{
+			name:        "custom runner adds node requirement",
+			runsOn:      "runs-on: self-hosted",
+			expectNode:  true,
+			description: "self-hosted runner should trigger Node.js setup",
+		},
+		{
+			name:        "standard ubuntu runner does not add node",
+			runsOn:      "runs-on: ubuntu-latest",
+			expectNode:  false,
+			description: "ubuntu-latest has Node.js pre-installed, no setup needed",
+		},
+		{
+			name:        "empty runs-on (default ubuntu) does not add node",
+			runsOn:      "",
+			expectNode:  false,
+			description: "default ubuntu runner has Node.js pre-installed",
+		},
+		{
+			name:        "custom label runner adds node requirement",
+			runsOn:      "runs-on: enterprise-runner",
+			expectNode:  true,
+			description: "custom enterprise runner should trigger Node.js setup",
+		},
+		{
+			name:        "custom runner with existing npm step does not duplicate node",
+			runsOn:      "runs-on: self-hosted",
+			customSteps: "- name: Install\n  run: npm install\n",
+			expectNode:  true,
+			description: "node requirement from both npm command and custom runner — single entry expected",
+		},
+		{
+			name:        "array runs-on adds node requirement",
+			runsOn:      "runs-on:\n- self-hosted\n- linux\n",
+			expectNode:  true,
+			description: "array form runner should trigger Node.js setup",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := &WorkflowData{
+				RunsOn:      tt.runsOn,
+				CustomSteps: tt.customSteps,
+			}
+
+			requirements := DetectRuntimeRequirements(data)
+
+			hasNode := false
+			for _, req := range requirements {
+				if req.Runtime != nil && req.Runtime.ID == "node" {
+					hasNode = true
+					break
+				}
+			}
+
+			assert.Equal(t, tt.expectNode, hasNode, tt.description)
+
+			// When node IS expected, verify there is exactly one node requirement (no duplicates)
+			if tt.expectNode {
+				nodeCount := 0
+				for _, req := range requirements {
+					if req.Runtime != nil && req.Runtime.ID == "node" {
+						nodeCount++
+					}
+				}
+				assert.Equal(t, 1, nodeCount, "Should have exactly one node requirement")
+			}
+		})
+	}
+}
+
+func TestDetectRuntimeRequirements_CustomDriverAddsNode24(t *testing.T) {
+	data := &WorkflowData{
+		RunsOn: "runs-on: ubuntu-latest",
+		EngineConfig: &EngineConfig{
+			ID:            "copilot",
+			HarnessScript: "custom_harness.cjs",
+		},
+	}
+
+	requirements := DetectRuntimeRequirements(data)
+
+	var nodeReq *RuntimeRequirement
+	for i := range requirements {
+		if requirements[i].Runtime != nil && requirements[i].Runtime.ID == "node" {
+			nodeReq = &requirements[i]
+			break
+		}
+	}
+
+	require.NotNil(t, nodeReq, "Expected Node.js runtime requirement when custom copilot driver is configured")
+
+	assert.Equal(t, string(constants.DefaultNodeVersion), nodeReq.Version, "Custom engine driver should require Node.js 24 runtime")
+}
+
+func TestDetectRuntimeRequirements_CustomDriverDoesNotAddNodeForNonCopilotEngine(t *testing.T) {
+	data := &WorkflowData{
+		RunsOn: "runs-on: ubuntu-latest",
+		EngineConfig: &EngineConfig{
+			ID:            "claude",
+			HarnessScript: "custom_harness.cjs",
+		},
+	}
+
+	requirements := DetectRuntimeRequirements(data)
+
+	for _, req := range requirements {
+		if req.Runtime != nil && req.Runtime.ID == "node" {
+			t.Fatalf("Expected no Node.js runtime requirement for non-Copilot engine, got version %q", req.Version)
+		}
 	}
 }

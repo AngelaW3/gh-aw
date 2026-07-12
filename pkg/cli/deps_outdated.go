@@ -1,13 +1,13 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,7 +40,7 @@ type ProxyInfo struct {
 }
 
 // CheckOutdatedDependencies analyzes go.mod for outdated dependencies
-func CheckOutdatedDependencies(verbose bool) ([]OutdatedDependency, error) {
+func CheckOutdatedDependencies(ctx context.Context, verbose bool) ([]OutdatedDependency, error) {
 	depsOutdatedLog.Print("Starting outdated dependency check")
 
 	// Find go.mod file
@@ -50,7 +50,7 @@ func CheckOutdatedDependencies(verbose bool) ([]OutdatedDependency, error) {
 	}
 
 	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatVerboseMessage(fmt.Sprintf("Reading go.mod from: %s", goModPath)))
+		fmt.Fprintln(os.Stderr, console.FormatVerboseMessage("Reading go.mod from: "+goModPath))
 	}
 
 	// Parse go.mod to get dependencies
@@ -64,7 +64,7 @@ func CheckOutdatedDependencies(verbose bool) ([]OutdatedDependency, error) {
 	// Check each dependency for updates
 	var outdated []OutdatedDependency
 	for _, dep := range deps {
-		latest, age, err := getLatestVersion(dep.Path, dep.Version, verbose)
+		latest, age, err := getLatestVersion(ctx, dep.Path, dep.Version, verbose)
 		if err != nil {
 			if verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Warning: could not check %s: %v", dep.Path, err)))
@@ -101,8 +101,15 @@ func DisplayOutdatedDependencies(outdated []OutdatedDependency, totalDeps int) {
 	fmt.Fprintln(os.Stderr, "")
 
 	// Sort by module name
-	sort.Slice(outdated, func(i, j int) bool {
-		return outdated[i].Module < outdated[j].Module
+	slices.SortFunc(outdated, func(a, b OutdatedDependency) int {
+		switch {
+		case a.Module < b.Module:
+			return -1
+		case a.Module > b.Module:
+			return 1
+		default:
+			return 0
+		}
 	})
 
 	// Display table
@@ -135,89 +142,43 @@ func DisplayOutdatedDependencies(outdated []OutdatedDependency, totalDeps int) {
 	fmt.Fprintln(os.Stderr, console.FormatInfoMessage(summary))
 }
 
-// findGoMod locates the go.mod file in the repository
-func findGoMod() (string, error) {
-	// Try current directory first
-	if _, err := os.Stat("go.mod"); err == nil {
-		return filepath.Abs("go.mod")
-	}
-
-	// Try git root
-	root, err := findGitRoot()
-	if err != nil {
-		return "", fmt.Errorf("not in a Go module (no go.mod found)")
-	}
-
-	goModPath := filepath.Join(root, "go.mod")
-	if _, err := os.Stat(goModPath); err != nil {
-		return "", fmt.Errorf("not in a Go module (no go.mod found)")
-	}
-
-	return goModPath, nil
-}
-
-// parseGoMod extracts dependency information from go.mod
+// parseGoMod extracts direct dependency information from go.mod.
+// Indirect dependencies are filtered out; use parseGoModFile for all dependencies.
 func parseGoMod(path string) ([]DependencyInfo, error) {
-	content, err := os.ReadFile(path)
+	all, err := parseGoModFile(path)
 	if err != nil {
 		return nil, err
 	}
 
 	var deps []DependencyInfo
-	lines := strings.Split(string(content), "\n")
-	inRequire := false
-
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-
-		// Track require block
-		if strings.HasPrefix(line, "require (") {
-			inRequire = true
-			continue
-		}
-		if inRequire && line == ")" {
-			inRequire = false
-			continue
-		}
-
-		// Parse dependency line
-		if inRequire || strings.HasPrefix(line, "require ") {
-			// Remove "require " prefix if present
-			line = strings.TrimPrefix(line, "require ")
-
-			// Skip lines with // indirect comment (indirect dependencies)
-			if strings.Contains(line, "// indirect") {
-				continue
-			}
-
-			parts := strings.Fields(line)
-			if len(parts) >= 2 {
-				deps = append(deps, DependencyInfo{
-					Path:    parts[0],
-					Version: parts[1],
-				})
-			}
+	for _, d := range all {
+		if !d.Indirect {
+			deps = append(deps, d.DependencyInfo)
 		}
 	}
-
 	return deps, nil
 }
 
 // getLatestVersion queries the Go proxy for the latest version
-func getLatestVersion(modulePath, currentVersion string, verbose bool) (string, time.Duration, error) {
+func getLatestVersion(ctx context.Context, modulePath, currentVersion string, verbose bool) (string, time.Duration, error) {
 	depsOutdatedLog.Printf("Checking latest version for %s (current: %s)", modulePath, currentVersion)
 
 	// Query Go proxy API
 	url := fmt.Sprintf("https://proxy.golang.org/%s/@latest", modulePath)
 
 	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get(url)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", 0, err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", 0, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, resp.Body)
 		return "", 0, fmt.Errorf("proxy returned status %d", resp.StatusCode)
 	}
 

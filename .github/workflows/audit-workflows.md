@@ -1,8 +1,12 @@
 ---
+private: true
+emoji: "🔍"
 description: Daily audit of all agentic workflow runs from the last 24 hours to identify issues, missing tools, errors, and improvement opportunities
 on:
   schedule: daily
   workflow_dispatch:
+max-ai-credits: 1500
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   actions: read
@@ -11,25 +15,30 @@ permissions:
 tracker-id: audit-workflows-daily
 engine: claude
 tools:
+  cli-proxy: true
   agentic-workflows:
-  repo-memory:
-    branch-name: memory/audit-workflows
-    description: "Historical audit data and patterns"
-    file-glob: ["memory/audit-workflows/*.json", "memory/audit-workflows/*.jsonl", "memory/audit-workflows/*.csv", "memory/audit-workflows/*.md"]
-    max-file-size: 102400  # 100KB
   timeout: 300
 safe-outputs:
   upload-asset:
-  create-discussion:
-    category: "audits"
-    max: 1
-    close-older-discussions: true
+    max: 3
+    allowed-exts: [.png, .jpg, .jpeg, .svg]
 timeout-minutes: 30
 imports:
-  - shared/mood.md
-  - shared/jqschema.md
-  - shared/reporting.md
-  - shared/trending-charts-simple.md
+  - uses: shared/daily-audit-charts.md
+    with:
+      title-prefix: "[audit-workflows] "
+      expires: 1d
+  - uses: shared/repo-memory-standard.md
+    with:
+      branch-name: "memory/audit-workflows"
+      description: "Historical audit data and patterns"
+      max-patch-size: 51200
+  - ../skills/jqschema/SKILL.md
+
+
+  - shared/otlp.md
+features:
+  gh-aw-detection: true
 ---
 
 # Agentic Workflow Audit Agent
@@ -49,10 +58,10 @@ Daily audit all agentic workflow runs from the last 24 hours to identify issues,
 Generate 2 charts from past 30 days workflow data:
 
 1. **Workflow Health**: Success/failure counts and success rate (green/red lines, secondary y-axis for %)
-2. **Token & Cost**: Daily tokens (bar/area) + cost line + 7-day moving average
+2. **Token Usage**: Daily tokens (bar/area) + 7-day moving average
 
-Save to: `/tmp/gh-aw/python/charts/{workflow_health,token_cost}_trends.png`
-Upload charts, embed in discussion with 2-3 sentence analysis each.
+Save to: `/tmp/gh-aw/python/charts/{workflow_health,token}_trends.png`
+Upload charts and embed them in the discussion with 2-3 sentence analysis each. Call the `upload_asset` safe-output tool for each chart using the absolute chart path. Record the returned asset URLs and include them in the discussion body.
 
 ---
 
@@ -67,108 +76,39 @@ Use the agentic-workflows MCP tool `logs` with parameters:
 Output is saved to: /tmp/gh-aw/aw-mcp/logs
 ```
 
+**Engine Classification**: Use `summary.engine_counts` from the `logs` tool output to report engine usage. Each run also has an `agent` field (e.g., `"copilot"`, `"claude"`, `"codex"`). Both are derived from the `engine_id` field in `aw_info.json`, which is the authoritative source for engine type.
+
+**IMPORTANT**: Do NOT infer engine type by scanning `.lock.yml` files. Lock files contain the word `copilot` in allowed-domains lists and workflow source paths regardless of which engine the workflow uses, causing false positives.
+
 **Analyze**: Review logs for:
 - Missing tools (patterns, frequency, legitimacy)
 - Errors (tool execution, MCP failures, auth, timeouts, resources)
-- Performance (token usage, costs, timeouts, efficiency)
+- Performance (token usage, timeouts, efficiency)
 - Patterns (recurring issues, frequent failures)
 
-**Cache Memory**: Store findings in `/tmp/gh-aw/repo-memory/default/`:
-- `audits/<date>.json` + `audits/index.json`
-- `patterns/{errors,missing-tools,mcp-failures}.json`
-- Compare with historical data
+**Repo Memory**: Store findings in `/tmp/gh-aw/repo-memory/default/`:
+- `audit-history.jsonl` — append one structured summary entry per audit cycle
+- `workflow-trends.json` — rolling per-workflow cost, duration, success, and reliability trends
+- `known-issues.json` — recurring problems with first-seen, last-seen, recurrence count, affected workflows, and status
+- `recommendations.json` — accumulated recommendations linked back to audits, workflows, and known issues
+- `anomalies.json` — unusual runs or cost spikes with a multi-day persistence score and current escalation state
+- `metrics-summary.json` — aggregate daily metrics used for charts and rollups
 
-### Report Formatting Guidelines
-
-**Header Levels**: Use h3 (###) or lower for all headers in your audit report. The discussion title serves as h1, so content headers should start at h3.
-
-**Progressive Disclosure**: The template already uses appropriate `<details>` tags - maintain this pattern for any additional long sections.
-
-**Create Discussion**: Always create report with audit findings including summary, statistics, missing tools, errors, affected workflows, recommendations, and historical context.
-```markdown
-# 🔍 Agentic Workflow Audit Report - [DATE]
-
-### Audit Summary
-
-- **Period**: Last 24 hours
-- **Runs Analyzed**: [NUMBER]
-- **Workflows Active**: [NUMBER]
-- **Success Rate**: [PERCENTAGE]
-- **Issues Found**: [NUMBER]
-
-### Missing Tools
-
-[If any missing tools were detected, list them with frequency and affected workflows]
-
-| Tool Name | Request Count | Workflows Affected | Reason |
-|-----------|---------------|-------------------|---------|
-| [tool]    | [count]       | [workflows]       | [reason]|
-
-### Error Analysis
-
-[Detailed breakdown of errors found]
-
-#### Critical Errors
-- [Error description with affected workflows]
-
-#### Warnings
-- [Warning description with affected workflows]
-
-### MCP Server Failures
-
-[If any MCP server failures detected]
-
-| Server Name | Failure Count | Workflows Affected |
-|-------------|---------------|-------------------|
-| [server]    | [count]       | [workflows]       |
-
-### Firewall Analysis
-
-[If firewall logs were collected and analyzed]
-
-- **Total Requests**: [NUMBER]
-- **Allowed Requests**: [NUMBER]
-- **Denied Requests**: [NUMBER]
-
-#### Allowed Domains
-[List of allowed domains with request counts]
-
-#### Denied Domains
-[List of denied domains with request counts - these may indicate blocked network access attempts]
-
-### Performance Metrics
-
-- **Average Token Usage**: [NUMBER]
-- **Total Cost (24h)**: $[AMOUNT]
-- **Highest Cost Workflow**: [NAME] ($[AMOUNT])
-- **Average Turns**: [NUMBER]
-
-### Affected Workflows
-
-[List of workflows with issues]
-
-### Recommendations
-
-1. [Specific actionable recommendation]
-2. [Specific actionable recommendation]
-3. [...]
-
-### Historical Context
-
-[Compare with previous audits if available from cache memory]
-
-### Next Steps
-
-- [ ] [Action item 1]
-- [ ] [Action item 2]
-```
+When updating repo memory:
+- merge with existing data instead of overwriting useful history
+- keep stable IDs so issues, recommendations, and anomalies can be cross-referenced across days
+- increment recurrence and persistence counters when the same problem reappears
+- compare the current audit with prior entries before deciding whether something is new or ongoing
 
 ## Guidelines
 
 **Security**: Never execute untrusted code, validate data, sanitize paths
 **Quality**: Be thorough, specific, actionable, accurate  
 **Efficiency**: Use repo memory, batch operations, respect timeouts
+**Report Formatting**: Use h3 (###) or lower for all headers in your report to maintain proper document hierarchy. Wrap long sections in `<details><summary>Section Name</summary>` tags to improve readability and reduce scrolling.
 
-Memory structure: `/tmp/gh-aw/repo-memory/default/{audits,patterns,metrics}/*.json`
+Memory structure: `/tmp/gh-aw/repo-memory/default/{audit-history.jsonl,workflow-trends.json,known-issues.json,recommendations.json,anomalies.json,metrics-summary.json}`
 
 Always create discussion with findings and update repo memory.
+
+{{#runtime-import shared/noop-reminder.md}}

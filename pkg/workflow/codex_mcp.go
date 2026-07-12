@@ -2,15 +2,23 @@ package workflow
 
 import (
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 )
 
 var codexMCPLog = logger.New("workflow:codex_mcp")
 
+const (
+	codexOpenAIProxyProviderID   = "openai-proxy"
+	codexOpenAIProxyProviderName = "OpenAI AWF proxy"
+)
+
 // RenderMCPConfig generates MCP server configuration for Codex
-func (e *CodexEngine) RenderMCPConfig(yaml *strings.Builder, tools map[string]any, mcpTools []string, workflowData *WorkflowData) {
+func (e *CodexEngine) RenderMCPConfig(yaml *strings.Builder, tools map[string]any, mcpTools []string, workflowData *WorkflowData) error {
 	if codexMCPLog.Enabled() {
 		codexMCPLog.Printf("Rendering MCP config for Codex: mcp_tools=%v, tool_count=%d", mcpTools, len(tools))
 	}
@@ -19,23 +27,26 @@ func (e *CodexEngine) RenderMCPConfig(yaml *strings.Builder, tools map[string]an
 	// Codex uses TOML format without Copilot-specific fields and multi-line args
 	createRenderer := func(isLast bool) *MCPConfigRendererUnified {
 		return NewMCPConfigRenderer(MCPRendererOptions{
-			IncludeCopilotFields: false, // Codex doesn't use "type" and "tools" fields
-			InlineArgs:           false, // Codex uses multi-line args format
-			Format:               "toml",
-			IsLast:               isLast,
-			ActionMode:           GetActionModeFromWorkflowData(workflowData),
+			IncludeCopilotFields:   false, // Codex doesn't use "type" and "tools" fields
+			InlineArgs:             false, // Codex uses multi-line args format
+			Format:                 "toml",
+			IsLast:                 isLast,
+			ActionMode:             GetActionModeFromWorkflowData(workflowData),
+			WriteSinkGuardPolicies: deriveWriteSinkGuardPolicyFromWorkflow(workflowData),
 		})
 	}
 
-	yaml.WriteString("          cat > /tmp/gh-aw/mcp-config/config.toml << EOF\n")
+	// Build the heredoc content into a temporary buffer so we can derive the
+	// delimiter from a SHA-256 hash of the content before writing it to the YAML output.
+	var mcpConfigContent strings.Builder
 
 	// Add history configuration to disable persistence
-	yaml.WriteString("          [history]\n")
-	yaml.WriteString("          persistence = \"none\"\n")
+	mcpConfigContent.WriteString("          [history]\n")
+	mcpConfigContent.WriteString("          persistence = \"none\"\n")
 
 	// Add shell environment policy to control which environment variables are passed through
 	// This is a security feature to prevent accidental exposure of secrets
-	e.renderShellEnvironmentPolicy(yaml, tools, mcpTools, workflowData)
+	e.renderShellEnvironmentPolicy(&mcpConfigContent, tools, mcpTools)
 
 	// Expand neutral tools (like playwright: null) to include the copilot agent tools
 	expandedTools := e.expandNeutralToolsToCodexToolsFromMap(tools)
@@ -45,33 +56,28 @@ func (e *CodexEngine) RenderMCPConfig(yaml *strings.Builder, tools map[string]an
 		renderer := createRenderer(false) // isLast is always false in TOML format
 		switch toolName {
 		case "github":
-			githubTool := expandedTools["github"]
-			renderer.RenderGitHubMCP(yaml, githubTool, workflowData)
+			githubTool, _ := expandedTools["github"].(map[string]any)
+			renderer.RenderGitHubMCP(&mcpConfigContent, githubTool, workflowData)
 		case "playwright":
 			playwrightTool := expandedTools["playwright"]
-			renderer.RenderPlaywrightMCP(yaml, playwrightTool)
-		case "serena":
-			serenaTool := expandedTools["serena"]
-			renderer.RenderSerenaMCP(yaml, serenaTool)
+			renderer.RenderPlaywrightMCP(&mcpConfigContent, playwrightTool)
 		case "agentic-workflows":
-			renderer.RenderAgenticWorkflowsMCP(yaml)
+			renderer.RenderAgenticWorkflowsMCP(&mcpConfigContent)
 		case "safe-outputs":
 			// Add safe-outputs MCP server if safe-outputs are configured
 			hasSafeOutputs := workflowData != nil && workflowData.SafeOutputs != nil && HasSafeOutputsEnabled(workflowData.SafeOutputs)
 			if hasSafeOutputs {
-				renderer.RenderSafeOutputsMCP(yaml, workflowData)
+				renderer.RenderSafeOutputsMCP(&mcpConfigContent, workflowData)
 			}
-		case "safe-inputs":
-			// Add safe-inputs MCP server if safe-inputs are configured and feature flag is enabled
-			hasSafeInputs := workflowData != nil && IsSafeInputsEnabled(workflowData.SafeInputs, workflowData)
-			if hasSafeInputs {
-				renderer.RenderSafeInputsMCP(yaml, workflowData.SafeInputs, workflowData)
+		case "mcp-scripts":
+			// Add mcp-scripts MCP server if mcp-scripts are configured and feature flag is enabled
+			hasMCPScripts := workflowData != nil && IsMCPScriptsEnabled(workflowData.MCPScripts)
+			if hasMCPScripts {
+				renderer.RenderMCPScriptsMCP(&mcpConfigContent, workflowData.MCPScripts, workflowData)
 			}
-		case "web-fetch":
-			renderMCPFetchServerConfig(yaml, "toml", "          ", false, false)
 		default:
 			// Handle custom MCP tools using shared helper (with adapter for isLast parameter)
-			HandleCustomMCPToolInSwitch(yaml, toolName, expandedTools, false, func(yaml *strings.Builder, toolName string, toolConfig map[string]any, isLast bool) error {
+			HandleCustomMCPToolInSwitch(&mcpConfigContent, toolName, expandedTools, false, func(yaml *strings.Builder, toolName string, toolConfig map[string]any, isLast bool) error {
 				return e.renderCodexMCPConfigWithContext(yaml, toolName, toolConfig, workflowData)
 			})
 		}
@@ -79,20 +85,26 @@ func (e *CodexEngine) RenderMCPConfig(yaml *strings.Builder, tools map[string]an
 
 	// Append custom config if provided
 	if workflowData.EngineConfig != nil && workflowData.EngineConfig.Config != "" {
-		yaml.WriteString("          \n")
-		yaml.WriteString("          # Custom configuration\n")
+		mcpConfigContent.WriteString("          \n")
+		mcpConfigContent.WriteString("          # Custom configuration\n")
 		// Write the custom config line by line with proper indentation
-		configLines := strings.Split(workflowData.EngineConfig.Config, "\n")
-		for _, line := range configLines {
+		configLines := strings.SplitSeq(workflowData.EngineConfig.Config, "\n")
+		for line := range configLines {
 			if strings.TrimSpace(line) != "" {
-				yaml.WriteString("          " + line + "\n")
+				mcpConfigContent.WriteString("          " + line + "\n")
 			} else {
-				yaml.WriteString("          \n")
+				mcpConfigContent.WriteString("          \n")
 			}
 		}
 	}
 
-	yaml.WriteString("          EOF\n")
+	// Derive the delimiter from the content so it is stable across builds.
+	delimiter := GenerateHeredocDelimiterFromContent("MCP_CONFIG", mcpConfigContent.String())
+	yaml.WriteString("          cat > \"${RUNNER_TEMP}/gh-aw/mcp-config/config.toml\" << " + delimiter + "\n")
+	yaml.WriteString(mcpConfigContent.String())
+
+	// End the heredoc for config.toml
+	yaml.WriteString("          " + delimiter + "\n")
 
 	// Also generate JSON config for MCP gateway
 	// Per MCP Gateway Specification v1.0.0 section 4.1, the gateway requires JSON input
@@ -100,86 +112,111 @@ func (e *CodexEngine) RenderMCPConfig(yaml *strings.Builder, tools map[string]an
 	yaml.WriteString("          \n")
 	yaml.WriteString("          # Generate JSON config for MCP gateway\n")
 
-	// Build gateway configuration
-	gatewayConfig := buildMCPGatewayConfig(workflowData)
-
-	// Use shared JSON renderer for gateway input
-	createJSONRenderer := func(isLast bool) *MCPConfigRendererUnified {
-		actionMode := ActionModeDev // Default to dev mode
-		if workflowData != nil {
-			actionMode = workflowData.ActionMode
-		}
-		return NewMCPConfigRenderer(MCPRendererOptions{
-			IncludeCopilotFields: false, // Gateway doesn't need Copilot fields
-			InlineArgs:           false, // Use standard multi-line format
-			Format:               "json",
-			IsLast:               isLast,
-			ActionMode:           actionMode,
-		})
+	// Gateway uses JSON format without Copilot-specific fields and multi-line args
+	if err := renderStandardJSONMCPConfig(yaml, renderStandardJSONMCPConfigOptions{
+		tools:        tools,
+		mcpTools:     mcpTools,
+		workflowData: workflowData,
+		configPath:   constants.ShellMcpServersJsonPath,
+		renderCustom: func(yaml *strings.Builder, toolName string, toolConfig map[string]any, isLast bool) error {
+			return e.renderCodexJSONMCPConfigWithContext(yaml, toolName, toolConfig, isLast, workflowData)
+		},
+	}); err != nil {
+		return err
 	}
 
-	_ = RenderJSONMCPConfig(yaml, tools, mcpTools, workflowData, JSONMCPConfigOptions{
-		ConfigPath:    "/tmp/gh-aw/mcp-config/mcp-servers.json",
-		GatewayConfig: gatewayConfig,
-		Renderers: MCPToolRenderers{
-			RenderGitHub: func(yaml *strings.Builder, githubTool any, isLast bool, workflowData *WorkflowData) {
-				renderer := createJSONRenderer(isLast)
-				renderer.RenderGitHubMCP(yaml, githubTool, workflowData)
-			},
-			RenderPlaywright: func(yaml *strings.Builder, playwrightTool any, isLast bool) {
-				renderer := createJSONRenderer(isLast)
-				renderer.RenderPlaywrightMCP(yaml, playwrightTool)
-			},
-			RenderSerena: func(yaml *strings.Builder, serenaTool any, isLast bool) {
-				renderer := createJSONRenderer(isLast)
-				renderer.RenderSerenaMCP(yaml, serenaTool)
-			},
-			RenderCacheMemory: func(yaml *strings.Builder, isLast bool, workflowData *WorkflowData) {
-				// Cache-memory is not used as MCP server
-			},
-			RenderAgenticWorkflows: func(yaml *strings.Builder, isLast bool) {
-				renderer := createJSONRenderer(isLast)
-				renderer.RenderAgenticWorkflowsMCP(yaml)
-			},
-			RenderSafeOutputs: func(yaml *strings.Builder, isLast bool, workflowData *WorkflowData) {
-				renderer := createJSONRenderer(isLast)
-				renderer.RenderSafeOutputsMCP(yaml, workflowData)
-			},
-			RenderSafeInputs: func(yaml *strings.Builder, safeInputs *SafeInputsConfig, isLast bool) {
-				renderer := createJSONRenderer(isLast)
-				renderer.RenderSafeInputsMCP(yaml, safeInputs, workflowData)
-			},
-			RenderWebFetch: func(yaml *strings.Builder, isLast bool) {
-				renderMCPFetchServerConfig(yaml, "json", "              ", isLast, false)
-			},
-			RenderCustomMCPConfig: func(yaml *strings.Builder, toolName string, toolConfig map[string]any, isLast bool) error {
-				return e.renderCodexJSONMCPConfigWithContext(yaml, toolName, toolConfig, isLast, workflowData)
-			},
-		},
-	})
+	// start_mcp_gateway.cjs converts the gateway output and writes Codex config to
+	// ${RUNNER_TEMP}/gh-aw/mcp-config/config.toml. Codex reads config from
+	// $CODEX_HOME/config.toml, so copy the converted config into writable CODEX_HOME
+	// and prepend shell policy (converter output does not include this section).
+	yaml.WriteString("          \n")
+	yaml.WriteString("          # Sync converter output to writable CODEX_HOME for Codex\n")
+	yaml.WriteString("          mkdir -p /tmp/gh-aw/mcp-config\n")
+
+	// Build the shell-policy heredoc content into a temp buffer so the delimiter
+	// can be derived from a SHA-256 hash of the content for build stability.
+	var shellPolicyContent strings.Builder
+	if isFirewallEnabled(workflowData) {
+		e.renderOpenAIProxyProviderToml(&shellPolicyContent, "          ")
+	}
+	e.renderShellEnvironmentPolicyToml(&shellPolicyContent, tools, mcpTools, "          ")
+	shellPolicyDelimiter := GenerateHeredocDelimiterFromContent("CODEX_SHELL_POLICY", shellPolicyContent.String())
+	yaml.WriteString("          cat > \"/tmp/gh-aw/mcp-config/config.toml\" << " + shellPolicyDelimiter + "\n")
+	yaml.WriteString(shellPolicyContent.String())
+	yaml.WriteString("          " + shellPolicyDelimiter + "\n")
+	if isFirewallEnabled(workflowData) {
+		e.renderAppendConvertedConfigWithoutOpenAIProxy(yaml)
+	} else {
+		yaml.WriteString("          cat \"${RUNNER_TEMP}/gh-aw/mcp-config/config.toml\" >> \"/tmp/gh-aw/mcp-config/config.toml\"\n")
+	}
+	if workflowData.EngineConfig != nil && strings.TrimSpace(workflowData.EngineConfig.Config) != "" {
+		customConfigDelimiter := GenerateHeredocDelimiterFromContent("CODEX_CUSTOM_CONFIG", workflowData.EngineConfig.Config)
+		yaml.WriteString("          \n")
+		yaml.WriteString("          # Append engine-level custom Codex config\n")
+		yaml.WriteString("          cat >> \"/tmp/gh-aw/mcp-config/config.toml\" << " + customConfigDelimiter + "\n")
+		yaml.WriteString(workflowData.EngineConfig.Config)
+		if !strings.HasSuffix(workflowData.EngineConfig.Config, "\n") {
+			yaml.WriteString("\n")
+		}
+		yaml.WriteString("          " + customConfigDelimiter + "\n")
+	}
+	yaml.WriteString("          chmod 600 \"/tmp/gh-aw/mcp-config/config.toml\"\n")
+	yaml.WriteString("          mkdir -p \"${CODEX_HOME}\"\n")
+	yaml.WriteString("          if [ \"/tmp/gh-aw/mcp-config/config.toml\" != \"${CODEX_HOME}/config.toml\" ]; then cp \"/tmp/gh-aw/mcp-config/config.toml\" \"${CODEX_HOME}/config.toml\"; fi\n")
+	yaml.WriteString("          chmod 600 \"${CODEX_HOME}/config.toml\"\n")
+
+	return nil
+}
+
+func (e *CodexEngine) renderOpenAIProxyProviderToml(yaml *strings.Builder, indent string) {
+	yaml.WriteString("\n")
+	yaml.WriteString(indent + "model_provider = \"" + codexOpenAIProxyProviderID + "\"\n")
+	yaml.WriteString("\n")
+	yaml.WriteString(indent + "[model_providers." + codexOpenAIProxyProviderID + "]\n")
+	yaml.WriteString(indent + "name = \"" + codexOpenAIProxyProviderName + "\"\n")
+	yaml.WriteString(indent + "base_url = \"" + e.getOpenAIProxyProviderBaseURL() + "\"\n")
+	yaml.WriteString(indent + "env_key = \"OPENAI_API_KEY\"\n")
+	yaml.WriteString(indent + "supports_websockets = false\n")
+}
+
+func (e *CodexEngine) getOpenAIProxyProviderBaseURL() string {
+	// AWF exposes the OpenAI-compatible provider on the shared OpenAI/Responses
+	// gateway port (10000).
+	return "http://" + net.JoinHostPort(constants.AWFAPIProxyContainerIP, strconv.Itoa(constants.ClaudeLLMGatewayPort))
+}
+
+func (e *CodexEngine) renderAppendConvertedConfigWithoutOpenAIProxy(yaml *strings.Builder) {
+	yaml.WriteString("          awk '\n")
+	yaml.WriteString("            BEGIN { skip_openai_proxy = 0 }\n")
+	yaml.WriteString("            /^[[:space:]]*model_provider[[:space:]]*=/ { next }\n")
+	yaml.WriteString("            /^\\[model_providers\\.openai-proxy\\][[:space:]]*$/ { skip_openai_proxy = 1; next }\n")
+	yaml.WriteString("            /^\\[/ { skip_openai_proxy = 0 }\n")
+	yaml.WriteString("            !skip_openai_proxy { print }\n")
+	yaml.WriteString("          ' \"${RUNNER_TEMP}/gh-aw/mcp-config/config.toml\" >> \"/tmp/gh-aw/mcp-config/config.toml\"\n")
 }
 
 // renderCodexMCPConfigWithContext generates custom MCP server configuration for a single tool in codex workflow config.toml
 // This version includes workflowData to determine if localhost URLs should be rewritten
 func (e *CodexEngine) renderCodexMCPConfigWithContext(yaml *strings.Builder, toolName string, toolConfig map[string]any, workflowData *WorkflowData) error {
-	yaml.WriteString("          \n")
-	fmt.Fprintf(yaml, "          [mcp_servers.%s]\n", toolName)
-
 	// Determine if localhost URLs should be rewritten to host.docker.internal
 	// This is needed when firewall is enabled (agent is not disabled)
-	rewriteLocalhost := workflowData != nil && (workflowData.SandboxConfig == nil ||
-		workflowData.SandboxConfig.Agent == nil ||
-		!workflowData.SandboxConfig.Agent.Disabled)
+	rewriteLocalhost := shouldRewriteLocalhostToDocker(workflowData)
+	codexMCPLog.Printf("Rendering TOML MCP config for custom tool: %s (rewrite_localhost=%v)", toolName, rewriteLocalhost)
+
+	yaml.WriteString("          \n")
+	fmt.Fprintf(yaml, "          [mcp_servers.%s]\n", toolName)
 
 	// Use the shared MCP config renderer with TOML format
 	renderer := MCPConfigRenderer{
 		IndentLevel:              "          ",
 		Format:                   "toml",
 		RewriteLocalhostToDocker: rewriteLocalhost,
+		GuardPolicies:            deriveWriteSinkGuardPolicyFromWorkflow(workflowData),
 	}
 
 	err := renderSharedMCPConfig(yaml, toolName, toolConfig, renderer)
 	if err != nil {
+		codexMCPLog.Printf("Failed to render TOML MCP config for tool %s: %v", toolName, err)
 		return err
 	}
 
@@ -190,21 +227,22 @@ func (e *CodexEngine) renderCodexMCPConfigWithContext(yaml *strings.Builder, too
 // This is used to generate the JSON config file that the MCP gateway reads
 func (e *CodexEngine) renderCodexJSONMCPConfigWithContext(yaml *strings.Builder, toolName string, toolConfig map[string]any, isLast bool, workflowData *WorkflowData) error {
 	// Determine if localhost URLs should be rewritten to host.docker.internal
-	rewriteLocalhost := workflowData != nil && (workflowData.SandboxConfig == nil ||
-		workflowData.SandboxConfig.Agent == nil ||
-		!workflowData.SandboxConfig.Agent.Disabled)
+	rewriteLocalhost := shouldRewriteLocalhostToDocker(workflowData)
+	codexMCPLog.Printf("Rendering JSON MCP config for gateway tool: %s (isLast=%v, rewrite_localhost=%v)", toolName, isLast, rewriteLocalhost)
 
 	// Use the shared renderer with JSON format for gateway
 	renderer := MCPConfigRenderer{
 		Format:                   "json",
 		IndentLevel:              "              ",
 		RewriteLocalhostToDocker: rewriteLocalhost,
+		GuardPolicies:            deriveWriteSinkGuardPolicyFromWorkflow(workflowData),
 	}
 
 	yaml.WriteString("              \"" + toolName + "\": {\n")
 
 	err := renderSharedMCPConfig(yaml, toolName, toolConfig, renderer)
 	if err != nil {
+		codexMCPLog.Printf("Failed to render JSON MCP config for tool %s: %v", toolName, err)
 		return err
 	}
 

@@ -5,36 +5,43 @@ import (
 	"os"
 	"strings"
 
-	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/workflow"
 )
 
-// checkExistingSecrets fetches which secrets already exist in the repository
+// checkExistingSecrets fetches which secrets already exist in the repository or its organization
 func (c *AddInteractiveConfig) checkExistingSecrets() error {
 	addInteractiveLog.Print("Checking existing repository secrets")
 
-	c.existingSecrets = make(map[string]bool)
+	c.existingSecrets = make(map[string]struct{})
 
 	// Use gh api to list repository secrets
 	output, err := workflow.RunGH("Checking repository secrets...", "api", fmt.Sprintf("/repos/%s/actions/secrets", c.RepoOverride), "--jq", ".secrets[].name")
 	if err != nil {
 		addInteractiveLog.Printf("Could not fetch existing secrets: %v", err)
 		// Continue without error - we'll just assume no secrets exist
-		return nil
+	} else {
+		for _, name := range parseSecretNames(output) {
+			c.existingSecrets[name] = struct{}{}
+			addInteractiveLog.Printf("Found existing repository secret: %s", name)
+		}
 	}
 
-	// Parse the output - each secret name is on its own line
-	secretNames := strings.Split(strings.TrimSpace(string(output)), "\n")
-	for _, name := range secretNames {
-		name = strings.TrimSpace(name)
-		if name != "" {
-			c.existingSecrets[name] = true
-			addInteractiveLog.Printf("Found existing secret: %s", name)
+	// Also check org-level secrets if the repo belongs to an organization
+	if org, _, found := strings.Cut(c.RepoOverride, "/"); found && org != "" {
+		orgOutput, orgErr := workflow.RunGH("Checking organization secrets...", "api", fmt.Sprintf("/orgs/%s/actions/secrets", org), "--jq", ".secrets[].name")
+		if orgErr != nil {
+			addInteractiveLog.Printf("Could not fetch org secrets (this is expected for personal repos or if org access is restricted): %v", orgErr)
+		} else {
+			for _, name := range parseSecretNames(orgOutput) {
+				c.existingSecrets[name] = struct{}{}
+				addInteractiveLog.Printf("Found existing org secret: %s", name)
+			}
 		}
 	}
 
 	if c.Verbose && len(c.existingSecrets) > 0 {
-		fmt.Fprintf(os.Stderr, "Found %d existing repository secret(s)\n", len(c.existingSecrets))
+		fmt.Fprintf(os.Stderr, "Found %d existing secret(s) (repository + organization)\n", len(c.existingSecrets))
 	}
 
 	return nil
@@ -49,34 +56,39 @@ func (c *AddInteractiveConfig) addRepositorySecret(name, value string) error {
 	return nil
 }
 
-// getSecretInfo returns the secret name and value based on the selected engine
+// parseSecretNames parses newline-delimited GitHub API output and returns the
+// non-empty, trimmed secret names.
+func parseSecretNames(output []byte) []string {
+	trimmed := strings.TrimSpace(string(output))
+	if trimmed == "" {
+		return nil
+	}
+	lines := strings.Split(trimmed, "\n")
+	return sliceutil.Filter(
+		sliceutil.Map(lines, strings.TrimSpace),
+		func(name string) bool { return name != "" },
+	)
+}
+
+// resolveEngineApiKeyCredential returns the secret name and value based on the selected engine
 // Returns empty value if the secret already exists in the repository
-func (c *AddInteractiveConfig) getSecretInfo() (name string, value string, err error) {
+func (c *AddInteractiveConfig) resolveEngineApiKeyCredential() (name string, value string, err error) {
 	addInteractiveLog.Printf("Getting secret info for engine: %s", c.EngineOverride)
 
-	opt := constants.GetEngineOption(c.EngineOverride)
-	if opt == nil {
-		return "", "", fmt.Errorf("unknown engine: %s", c.EngineOverride)
+	secretName, secretValue, existsInRepo, err := GetEngineSecretNameAndValue(c.EngineOverride, c.existingSecrets)
+	if err != nil {
+		return "", "", err
 	}
 
-	name = opt.SecretName
-
-	// If secret already exists in repo, we don't need a value
-	if c.existingSecrets[name] {
-		addInteractiveLog.Printf("Secret %s already exists in repository", name)
-		return name, "", nil
+	// If secret exists in repo, return early
+	if existsInRepo {
+		return secretName, "", nil
 	}
 
-	// Get value from environment variable (use EnvVarName if specified, otherwise SecretName)
-	envVar := opt.SecretName
-	if opt.EnvVarName != "" {
-		envVar = opt.EnvVarName
-	}
-	value = os.Getenv(envVar)
-
-	if value == "" {
+	// If value not found in environment, return error
+	if secretValue == "" {
 		return "", "", fmt.Errorf("API key not found for engine %s", c.EngineOverride)
 	}
 
-	return name, value, nil
+	return secretName, secretValue, nil
 }

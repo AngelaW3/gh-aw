@@ -22,8 +22,7 @@ timeout-minutes: 10
 This is a test workflow.
 `
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = ExtractFrontmatterFromContent(content)
 	}
 }
@@ -102,8 +101,7 @@ imports:
 This is a complex workflow with many features.
 `
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = ExtractFrontmatterFromContent(content)
 	}
 }
@@ -119,8 +117,7 @@ on: push
 Simple workflow with minimal configuration.
 `
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = ExtractFrontmatterFromContent(content)
 	}
 }
@@ -167,102 +164,11 @@ imports:
 Workflow demonstrating array handling in frontmatter.
 `
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = ExtractFrontmatterFromContent(content)
 	}
 }
 
 // BenchmarkValidateSchema benchmarks schema validation
-func BenchmarkValidateSchema(b *testing.B) {
-	frontmatter := map[string]any{
-		"on": "push",
-		"permissions": map[string]any{
-			"contents":      "read",
-			"issues":        "write",
-			"pull-requests": "read",
-		},
-		"engine": "claude",
-		"tools": map[string]any{
-			"github": map[string]any{
-				"allowed": []any{"issue_read", "add_issue_comment"},
-			},
-			"bash": []any{"echo", "ls"},
-		},
-		"timeout-minutes": 10,
-	}
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = ValidateMainWorkflowFrontmatterWithSchema(frontmatter)
-	}
-}
 
 // BenchmarkValidateSchema_Complex benchmarks schema validation with complex data
-func BenchmarkValidateSchema_Complex(b *testing.B) {
-	frontmatter := map[string]any{
-		"on": map[string]any{
-			"pull_request": map[string]any{
-				"types": []any{"opened", "synchronize", "reopened"},
-				"forks": []any{"org/*", "user/repo"},
-			},
-		},
-		"permissions": map[string]any{
-			"contents":      "read",
-			"issues":        "write",
-			"pull-requests": "write",
-			"actions":       "read",
-		},
-		"engine": map[string]any{
-			"id":              "copilot",
-			"max-turns":       5,
-			"max-concurrency": 3,
-			"model":           "gpt-5",
-		},
-		"mcp-servers": map[string]any{
-			"github": map[string]any{
-				"mode":      "remote",
-				"toolsets":  []any{"default", "actions", "discussions"},
-				"read-only": false,
-			},
-			"playwright": map[string]any{
-				"container":       "mcr.microsoft.com/playwright:v1.41.0",
-				"allowed-domains": []any{"github.com", "*.github.io"},
-			},
-		},
-		"network": map[string]any{
-			"allowed": []any{"defaults", "python", "node"},
-			"firewall": map[string]any{
-				"version":   "v1.0.0",
-				"log-level": "debug",
-			},
-		},
-		"tools": map[string]any{
-			"edit":       true,
-			"web-fetch":  true,
-			"web-search": true,
-			"bash":       []any{"git status", "git diff", "npm test"},
-		},
-		"safe-outputs": map[string]any{
-			"create-pull-requests": map[string]any{
-				"title-prefix": "[ai] ",
-				"labels":       []any{"automation", "ai-generated"},
-				"draft":        true,
-			},
-			"add-comments": map[string]any{
-				"max":    3,
-				"target": "*",
-			},
-		},
-		"timeout-minutes": 30,
-		"concurrency": map[string]any{
-			"group":              "workflow-123",
-			"cancel-in-progress": true,
-		},
-	}
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = ValidateMainWorkflowFrontmatterWithSchema(frontmatter)
-	}
-}

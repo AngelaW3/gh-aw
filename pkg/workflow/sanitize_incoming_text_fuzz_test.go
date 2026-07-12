@@ -1,4 +1,4 @@
-//go:build !integration
+//go:build integration
 
 package workflow
 
@@ -134,7 +134,7 @@ func FuzzSanitizeIncomingText(f *testing.F) {
 			if strings.Contains(text, "@") && !strings.Contains(text, "`@") {
 				// Check that result doesn't have bare mentions
 				// Pattern: @ followed by alphanumeric (not preceded by backtick)
-				for i := 0; i < len(result.Sanitized)-1; i++ {
+				for i := range len(result.Sanitized) - 1 {
 					if result.Sanitized[i] == '@' {
 						// Check if preceded by backtick
 						if i > 0 && result.Sanitized[i-1] == '`' {
@@ -178,6 +178,13 @@ func FuzzSanitizeIncomingText(f *testing.F) {
 // Helper function
 func isWordChar(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func isExpectedError(err error) bool {
+	if err == nil {
+		return true
+	}
+	return strings.Contains(err.Error(), "exit status")
 }
 
 // sanitizeIncomingTextTestInput represents the JSON input for the fuzz test harness

@@ -3,9 +3,12 @@
 package console
 
 import (
+	"io"
 	"os"
 	"testing"
 	"time"
+
+	tea "charm.land/bubbletea/v2"
 )
 
 func TestNewSpinner(t *testing.T) {
@@ -38,12 +41,6 @@ func TestSpinnerAccessibilityMode(t *testing.T) {
 
 	// Spinner should be disabled when ACCESSIBLE is set
 	// Note: This may still be true if running in non-TTY environment
-	if spinner.IsEnabled() {
-		// Only check if we're actually in a TTY
-		// In CI/test environments, spinner will be disabled regardless
-		t.Log("Spinner enabled despite ACCESSIBLE=1 (may be expected in non-TTY)")
-	}
-
 	// Ensure no panic when starting/stopping disabled spinner
 	spinner.Start()
 	spinner.Stop()
@@ -67,17 +64,6 @@ func TestSpinnerUpdateMessage(t *testing.T) {
 	spinner.Stop()
 }
 
-func TestSpinnerIsEnabled(t *testing.T) {
-	spinner := NewSpinner("Test message")
-
-	// IsEnabled should return a boolean without panicking
-	enabled := spinner.IsEnabled()
-
-	// The value depends on whether we're running in a TTY or not
-	// but the method should not panic
-	_ = enabled
-}
-
 func TestSpinnerStopWithMessage(t *testing.T) {
 	spinner := NewSpinner("Processing...")
 
@@ -94,7 +80,7 @@ func TestSpinnerMultipleStartStop(t *testing.T) {
 	spinner := NewSpinner("Test message")
 
 	// Test multiple start/stop cycles
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		spinner.Start()
 		time.Sleep(10 * time.Millisecond)
 		spinner.Stop()
@@ -126,7 +112,7 @@ func TestSpinnerConcurrentAccess(t *testing.T) {
 	}()
 
 	// Wait for all goroutines
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		<-done
 	}
 }
@@ -155,11 +141,21 @@ func TestSpinnerBubbleTeaModel(t *testing.T) {
 		t.Error("Update should return spinnerModel")
 	}
 
-	// Note: View() returns empty string with WithoutRenderer() mode
+	// With tea.WithInput(nil) configured in NewSpinner, key messages are not expected
+	// in normal execution and should not trigger quit behavior in this model.
+	newModel, cmd = model.Update(tea.KeyPressMsg{})
+	if cmd != nil {
+		t.Error("Update should not return a command for keypress messages")
+	}
+	if _, ok := newModel.(spinnerModel); !ok {
+		t.Error("Update should return spinnerModel for keypress messages")
+	}
+
+	// Note: View() returns an empty View with WithoutRenderer() mode
 	// because rendering is done manually in Update() via render()
 	view := model.View()
-	if view != "" {
-		t.Errorf("View should return empty string with WithoutRenderer mode, got '%s'", view)
+	if view.Content != "" {
+		t.Errorf("View should return empty content with WithoutRenderer mode, got '%s'", view.Content)
 	}
 }
 
@@ -185,16 +181,14 @@ func TestSpinnerDisabledOperations(t *testing.T) {
 	spinner.StopWithMessage("Final message")
 
 	// Check that spinner is disabled
-	if spinner.IsEnabled() && os.Getenv("ACCESSIBLE") != "" {
-		t.Error("Spinner should be disabled when ACCESSIBLE is set")
-	}
+	_ = spinner
 }
 
 func TestSpinnerRapidStartStop(t *testing.T) {
 	spinner := NewSpinner("Test message")
 
 	// Test rapid start/stop cycles
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		spinner.Start()
 		spinner.Stop()
 	}
@@ -219,6 +213,58 @@ func TestSpinnerStopWithoutStart(t *testing.T) {
 	spinner.StopWithMessage("Message")
 }
 
+type panicInitModel struct{}
+
+func (panicInitModel) Init() tea.Cmd {
+	panic("spinner test panic")
+}
+
+func (m panicInitModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	return m, nil
+}
+
+func (panicInitModel) View() tea.View { return tea.View{} }
+
+func TestSpinnerStartRecoversFromProgramPanic(t *testing.T) {
+	newPanicProgram := func() *tea.Program {
+		return tea.NewProgram(
+			panicInitModel{},
+			tea.WithOutput(io.Discard),
+			tea.WithoutRenderer(),
+			tea.WithInput(nil),
+		)
+	}
+
+	spinner := &SpinnerWrapper{
+		enabled: true,
+		program: newPanicProgram(),
+	}
+
+	spinner.Start()
+	waitForSpinnerStopped(t, spinner)
+
+	spinner.program = newPanicProgram()
+	spinner.Start()
+	waitForSpinnerStopped(t, spinner)
+}
+
+func waitForSpinnerStopped(t *testing.T, spinner *SpinnerWrapper) {
+	t.Helper()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		spinner.mu.Lock()
+		if !spinner.running {
+			spinner.mu.Unlock()
+			return
+		}
+		spinner.mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	t.Fatal("spinner did not reset running state after panic")
+}
+
 // TestSpinnerStopBeforeStartRaceCondition tests that calling Stop immediately
 // after Start (before the goroutine initializes) does not cause a deadlock.
 // This reproduces the issue from https://github.com/github/gh-aw/issues/XXX
@@ -229,13 +275,13 @@ func TestSpinnerStopBeforeStartRaceCondition(t *testing.T) {
 
 	// Even if spinner is disabled in test environment, test the logic
 	// by verifying that multiple Start/Stop cycles don't panic
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		spinner.Start()
 		spinner.Stop()
 	}
 
 	// Also test StopWithMessage immediately after Start
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		spinner.Start()
 		spinner.StopWithMessage("Done")
 	}

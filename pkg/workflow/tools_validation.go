@@ -1,12 +1,10 @@
 package workflow
 
 import (
-	"fmt"
-
-	"github.com/github/gh-aw/pkg/logger"
+	"errors"
 )
 
-var toolsValidationLog = logger.New("workflow:tools_validation")
+var toolsValidationLog = newValidationLogger("tools")
 
 // validateBashToolConfig validates that bash tool configuration is explicit (not nil/anonymous)
 func validateBashToolConfig(tools *Tools, workflowName string) error {
@@ -19,7 +17,7 @@ func validateBashToolConfig(tools *Tools, workflowName string) error {
 	if rawMap := tools.ToMap(); rawMap != nil {
 		if _, hasBash := rawMap["bash"]; hasBash && tools.Bash == nil {
 			toolsValidationLog.Printf("Invalid bash tool configuration in workflow: %s", workflowName)
-			return fmt.Errorf("invalid bash tool configuration: anonymous syntax 'bash:' is not supported. Use 'bash: true' (enable all commands), 'bash: false' (disable), or 'bash: [\"cmd1\", \"cmd2\"]' (specific commands). Run 'gh aw fix' to automatically migrate")
+			return errors.New("invalid bash tool configuration: anonymous syntax 'bash:' is not supported. Use 'bash: true' (enable all commands), 'bash: false' (disable), or 'bash: [\"cmd1\", \"cmd2\"]' (specific commands). Run 'gh aw fix' to automatically migrate")
 		}
 	}
 

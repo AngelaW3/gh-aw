@@ -1,7 +1,9 @@
 package workflow
 
 import (
+	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 
@@ -10,6 +12,28 @@ import (
 )
 
 var jobLog = logger.New("workflow:jobs")
+
+const runtimeFeaturesEnvVarName = "GH_AW_RUNTIME_FEATURES"
+const runtimeFeaturesEnvVarExpression = "${{ vars.GH_AW_RUNTIME_FEATURES }}"
+
+const pushExperimentsStateJobName = "push_experiments_state"
+const pushRepoMemoryJobName = "push_repo_memory"
+const updateCacheMemoryJobName = "update_cache_memory"
+
+var runtimeFeaturesBuiltInJobNames = map[string]struct{}{
+	string(constants.AgentJobName):              {},
+	string(constants.ActivationJobName):         {},
+	string(constants.PreActivationJobName):      {},
+	string(constants.DetectionJobName):          {},
+	string(constants.SafeOutputsJobName):        {},
+	string(constants.UploadAssetsJobName):       {},
+	string(constants.UploadCodeScanningJobName): {},
+	string(constants.ConclusionJobName):         {},
+	string(constants.UnlockJobName):             {},
+	pushExperimentsStateJobName:                 {},
+	pushRepoMemoryJobName:                       {},
+	updateCacheMemoryJobName:                    {},
+}
 
 // Job represents a GitHub Actions job with all its properties
 type Job struct {
@@ -20,19 +44,23 @@ type Job struct {
 	HasWorkflowRunSafetyChecks bool // If true, the job's if condition includes workflow_run safety checks
 	Permissions                string
 	TimeoutMinutes             int
+	TimeoutMinutesExpression   string
 	Concurrency                string            // Job-level concurrency configuration
 	Environment                string            // Job environment configuration
+	Strategy                   string            // Job strategy configuration (matrix strategy)
 	Container                  string            // Job container configuration
 	Services                   string            // Job services configuration
 	Env                        map[string]string // Job-level environment variables
+	ContinueOnError            *bool             // continue-on-error flag for the job (nil means unset)
 	Steps                      []string
 	Needs                      []string // Job dependencies (needs clause)
 	Outputs                    map[string]string
 
 	// Reusable workflow call properties
-	Uses    string            // Path to reusable workflow (e.g., ./.github/workflows/reusable.yml)
-	With    map[string]any    // Input parameters for reusable workflow
-	Secrets map[string]string // Secrets for reusable workflow
+	Uses           string            // Path to reusable workflow (e.g., ./.github/workflows/reusable.yml)
+	With           map[string]any    // Input parameters for reusable workflow
+	Secrets        map[string]string // Secrets for reusable workflow (explicit mappings)
+	SecretsInherit bool              // When true, emits "secrets: inherit" (passes all caller secrets)
 }
 
 // JobManager manages a collection of jobs and handles dependency validation
@@ -50,8 +78,12 @@ func NewJobManager() *JobManager {
 
 // AddJob adds a job to the manager
 func (jm *JobManager) AddJob(job *Job) error {
+	if err := validateJobDefinition(job); err != nil {
+		return err
+	}
+
 	if job.Name == "" {
-		return fmt.Errorf("job name cannot be empty")
+		return errors.New("job name cannot be empty")
 	}
 
 	if _, exists := jm.jobs[job.Name]; exists {
@@ -76,61 +108,8 @@ func (jm *JobManager) GetJob(name string) (*Job, bool) {
 func (jm *JobManager) GetAllJobs() map[string]*Job {
 	// Return a copy to prevent external modification
 	result := make(map[string]*Job)
-	for name, job := range jm.jobs {
-		result[name] = job
-	}
+	maps.Copy(result, jm.jobs)
 	return result
-}
-
-// ValidateDependencies checks that all job dependencies exist and there are no cycles
-func (jm *JobManager) ValidateDependencies() error {
-	jobLog.Printf("Validating dependencies for %d jobs", len(jm.jobs))
-	// First check that all dependencies reference existing jobs
-	for jobName, job := range jm.jobs {
-		for _, dep := range job.Needs {
-			if _, exists := jm.jobs[dep]; !exists {
-				jobLog.Printf("Validation failed: job %s depends on non-existent job %s", jobName, dep)
-				return fmt.Errorf("job '%s' depends on non-existent job '%s'", jobName, dep)
-			}
-		}
-	}
-
-	// Check for cycles using DFS
-	return jm.detectCycles()
-}
-
-// ValidateDuplicateSteps checks that no job has duplicate steps
-// This detects compiler bugs where the same step is added multiple times
-func (jm *JobManager) ValidateDuplicateSteps() error {
-	jobLog.Printf("Validating for duplicate steps in %d jobs", len(jm.jobs))
-
-	for jobName, job := range jm.jobs {
-		if len(job.Steps) == 0 {
-			continue
-		}
-
-		// Track seen steps to detect duplicates
-		seen := make(map[string]int)
-
-		for i, step := range job.Steps {
-			// Extract step name from YAML for comparison
-			stepName := extractStepName(step)
-			if stepName == "" {
-				// Steps without names can't be checked for duplicates
-				continue
-			}
-
-			if firstIndex, exists := seen[stepName]; exists {
-				jobLog.Printf("Duplicate step detected in job '%s': step '%s' at positions %d and %d", jobName, stepName, firstIndex, i)
-				return fmt.Errorf("compiler bug: duplicate step '%s' found in job '%s' (positions %d and %d)", stepName, jobName, firstIndex, i)
-			}
-
-			seen[stepName] = i
-		}
-	}
-
-	jobLog.Print("No duplicate steps detected in any job")
-	return nil
 }
 
 // extractStepName extracts the step name from a YAML step string
@@ -138,16 +117,16 @@ func (jm *JobManager) ValidateDuplicateSteps() error {
 func extractStepName(stepYAML string) string {
 	// Look for "name: " in the step YAML
 	// Format is typically "      - name: Step Name" with various indentation
-	lines := strings.Split(stepYAML, "\n")
-	for _, line := range lines {
+	lines := strings.SplitSeq(stepYAML, "\n")
+	for line := range lines {
 		trimmed := strings.TrimSpace(line)
 		// Remove leading dash if present
 		trimmed = strings.TrimPrefix(trimmed, "-")
 		trimmed = strings.TrimSpace(trimmed)
 
-		if strings.HasPrefix(trimmed, "name:") {
+		if after, ok := strings.CutPrefix(trimmed, "name:"); ok {
 			// Extract the name value after "name:"
-			name := strings.TrimSpace(strings.TrimPrefix(trimmed, "name:"))
+			name := strings.TrimSpace(after)
 			// Remove quotes if present
 			name = strings.Trim(name, "\"'")
 			return name
@@ -202,48 +181,48 @@ func (jm *JobManager) dfsVisit(jobName string, visitState map[string]int) error 
 	return nil
 }
 
-// RenderToYAML generates the jobs section of a GitHub Actions workflow
-func (jm *JobManager) RenderToYAML() string {
+// WriteJobsYAML writes the jobs section of a GitHub Actions workflow directly
+// to b, avoiding an intermediate string copy.  Callers that already hold a
+// *strings.Builder (e.g. generateWorkflowBody) should prefer this method over
+// RenderToYAML to reduce allocations.
+func (jm *JobManager) WriteJobsYAML(b *strings.Builder) {
 	jobLog.Printf("Rendering %d jobs to YAML", len(jm.jobs))
 	if len(jm.jobs) == 0 {
-		return "jobs:\n"
+		b.WriteString("jobs:\n")
+		return
 	}
 
-	var yaml strings.Builder
-	yaml.WriteString("jobs:\n")
+	b.WriteString("jobs:\n")
 
 	// jobOrder is kept sorted alphabetically by AddJob
 	for _, jobName := range jm.jobOrder {
-		job := jm.jobs[jobName]
-		yaml.WriteString(jm.renderJob(job))
+		jm.renderJobTo(b, jm.jobs[jobName])
 	}
-
-	return yaml.String()
 }
 
-// renderJob renders a single job to YAML
-func (jm *JobManager) renderJob(job *Job) string {
-	var yaml strings.Builder
+// renderJobTo writes a single job to b directly, with no intermediate string allocation.
+func (jm *JobManager) renderJobTo(b *strings.Builder, job *Job) {
+	jobLog.Printf("Rendering job: %s (steps=%d, needs=%d, reusable=%t)", job.Name, len(job.Steps), len(job.Needs), job.Uses != "")
 
-	fmt.Fprintf(&yaml, "  %s:\n", job.Name)
+	fmt.Fprintf(b, "  %s:\n", job.Name)
 
 	// Add display name if present
 	if job.DisplayName != "" {
-		fmt.Fprintf(&yaml, "    name: %s\n", job.DisplayName)
+		fmt.Fprintf(b, "    name: %s\n", job.DisplayName)
 	}
 
 	// Add needs clause if there are dependencies
 	if len(job.Needs) > 0 {
 		if len(job.Needs) == 1 {
-			fmt.Fprintf(&yaml, "    needs: %s\n", job.Needs[0])
+			fmt.Fprintf(b, "    needs: %s\n", job.Needs[0])
 		} else {
-			yaml.WriteString("    needs:\n")
+			b.WriteString("    needs:\n")
 			// Sort needs for consistent output
 			sortedNeeds := make([]string, len(job.Needs))
 			copy(sortedNeeds, job.Needs)
 			sort.Strings(sortedNeeds)
 			for _, dep := range sortedNeeds {
-				fmt.Fprintf(&yaml, "      - %s\n", dep)
+				fmt.Fprintf(b, "      - %s\n", dep)
 			}
 		}
 	}
@@ -252,88 +231,108 @@ func (jm *JobManager) renderJob(job *Job) string {
 	if job.If != "" {
 		// Add zizmor ignore comment if this job has workflow_run safety checks
 		if job.HasWorkflowRunSafetyChecks {
-			yaml.WriteString("    # zizmor: ignore[dangerous-triggers] - workflow_run trigger is secured with role and fork validation\n")
+			b.WriteString("    # zizmor: ignore[dangerous-triggers] - workflow_run trigger is secured with role and fork validation\n")
 		}
 
 		// Check if expression is multiline or longer than MaxExpressionLineLength characters
-		if strings.Contains(job.If, "\n") || len(job.If) > int(constants.MaxExpressionLineLength) {
+		if hasNewlineInStringLiteral(job.If) {
+			// The condition contains a literal newline inside a GitHub Actions expression string literal
+			// (e.g. startsWith(body, '/command\n') for matching bot comments with attribution metadata).
+			// Use a YAML double-quoted scalar so the \n escape is preserved as a real newline after
+			// YAML parsing, which GitHub Actions then evaluates correctly.
+			fmt.Fprintf(b, "    if: \"%s\"\n", escapeForYAMLDoubleQuoted(job.If))
+		} else if strings.Contains(job.If, "\n") || len(job.If) > int(constants.MaxExpressionLineLength) {
 			// Use YAML folded style for multiline expressions or long expressions
-			yaml.WriteString("    if: >\n")
+			b.WriteString("    if: >\n")
 
 			if strings.Contains(job.If, "\n") {
 				// Already has newlines, use existing logic
-				lines := strings.Split(job.If, "\n")
-				for _, line := range lines {
+				lines := strings.SplitSeq(job.If, "\n")
+				for line := range lines {
 					if strings.TrimSpace(line) != "" {
-						fmt.Fprintf(&yaml, "      %s\n", strings.TrimSpace(line))
+						fmt.Fprintf(b, "      %s\n", strings.TrimSpace(line))
 					}
 				}
 			} else {
 				// Long single-line expression, break it into logical lines
 				lines := BreakLongExpression(job.If)
 				for _, line := range lines {
-					fmt.Fprintf(&yaml, "      %s\n", strings.TrimSpace(line))
+					fmt.Fprintf(b, "      %s\n", strings.TrimSpace(line))
 				}
 			}
 		} else {
 			// Single line expression that's not too long
-			fmt.Fprintf(&yaml, "    if: %s\n", job.If)
+			fmt.Fprintf(b, "    if: %s\n", job.If)
 		}
 	}
 
 	// Add runs-on
 	if job.RunsOn != "" {
-		fmt.Fprintf(&yaml, "    %s\n", job.RunsOn)
+		fmt.Fprintf(b, "    %s\n", job.RunsOn)
+	}
+
+	// Add strategy section
+	if job.Strategy != "" {
+		fmt.Fprintf(b, "    %s\n", strings.TrimRight(job.Strategy, "\n"))
 	}
 
 	// Add environment section
 	if job.Environment != "" {
-		fmt.Fprintf(&yaml, "    %s\n", job.Environment)
+		fmt.Fprintf(b, "    %s\n", job.Environment)
 	}
 
 	// Add container section
 	if job.Container != "" {
-		fmt.Fprintf(&yaml, "    %s\n", job.Container)
+		fmt.Fprintf(b, "    %s\n", job.Container)
 	}
 
 	// Add services section
 	if job.Services != "" {
-		fmt.Fprintf(&yaml, "    %s\n", job.Services)
+		fmt.Fprintf(b, "    %s\n", job.Services)
 	}
 
 	// Add permissions section
 	if job.Permissions != "" {
-		fmt.Fprintf(&yaml, "    %s\n", job.Permissions)
+		fmt.Fprintf(b, "    %s\n", job.Permissions)
 	}
 
 	// Add concurrency section
 	if job.Concurrency != "" {
-		fmt.Fprintf(&yaml, "    %s\n", job.Concurrency)
+		fmt.Fprintf(b, "    %s\n", job.Concurrency)
 	}
 
 	// Add timeout-minutes if specified
-	if job.TimeoutMinutes > 0 {
-		fmt.Fprintf(&yaml, "    timeout-minutes: %d\n", job.TimeoutMinutes)
+	if job.TimeoutMinutesExpression != "" {
+		// TimeoutMinutesExpression is validated when parsed from frontmatter in compiler_jobs.go.
+		fmt.Fprintf(b, "    timeout-minutes: %s\n", job.TimeoutMinutesExpression)
+	} else if job.TimeoutMinutes > 0 {
+		fmt.Fprintf(b, "    timeout-minutes: %d\n", job.TimeoutMinutes)
+	}
+
+	// Add continue-on-error only when explicitly set
+	if job.ContinueOnError != nil {
+		fmt.Fprintf(b, "    continue-on-error: %t\n", *job.ContinueOnError)
 	}
 
 	// Add environment variables section
-	if len(job.Env) > 0 {
-		yaml.WriteString("    env:\n")
+	env := buildRenderedJobEnv(job)
+	if len(env) > 0 {
+		b.WriteString("    env:\n")
 		// Sort environment variable keys for consistent output
-		envKeys := make([]string, 0, len(job.Env))
-		for key := range job.Env {
+		envKeys := make([]string, 0, len(env))
+		for key := range env {
 			envKeys = append(envKeys, key)
 		}
 		sort.Strings(envKeys)
 
 		for _, key := range envKeys {
-			fmt.Fprintf(&yaml, "      %s: %s\n", key, job.Env[key])
+			fmt.Fprintf(b, "      %s: %s\n", key, env[key])
 		}
 	}
 
 	// Add outputs section
 	if len(job.Outputs) > 0 {
-		yaml.WriteString("    outputs:\n")
+		b.WriteString("    outputs:\n")
 		// Sort output keys for consistent output
 		outputKeys := make([]string, 0, len(job.Outputs))
 		for key := range job.Outputs {
@@ -342,18 +341,19 @@ func (jm *JobManager) renderJob(job *Job) string {
 		sort.Strings(outputKeys)
 
 		for _, key := range outputKeys {
-			fmt.Fprintf(&yaml, "      %s: %s\n", key, job.Outputs[key])
+			fmt.Fprintf(b, "      %s: %s\n", key, job.Outputs[key])
 		}
 	}
 
 	// Check if this is a reusable workflow call
 	if job.Uses != "" {
+		jobLog.Printf("Rendering reusable workflow call: %s uses=%s with=%d secrets=%d", job.Name, job.Uses, len(job.With), len(job.Secrets))
 		// Add uses directive for reusable workflow
-		fmt.Fprintf(&yaml, "    uses: %s\n", job.Uses)
+		fmt.Fprintf(b, "    uses: %s\n", job.Uses)
 
 		// Add with parameters if present
 		if len(job.With) > 0 {
-			yaml.WriteString("    with:\n")
+			b.WriteString("    with:\n")
 			// Sort keys for consistent output
 			withKeys := make([]string, 0, len(job.With))
 			for key := range job.With {
@@ -366,20 +366,22 @@ func (jm *JobManager) renderJob(job *Job) string {
 				// Format the value based on its type
 				switch v := value.(type) {
 				case string:
-					fmt.Fprintf(&yaml, "      %s: %s\n", key, v)
+					fmt.Fprintf(b, "      %s: %s\n", key, v)
 				case int, int64, float64:
-					fmt.Fprintf(&yaml, "      %s: %v\n", key, v)
+					fmt.Fprintf(b, "      %s: %v\n", key, v)
 				case bool:
-					fmt.Fprintf(&yaml, "      %s: %t\n", key, v)
+					fmt.Fprintf(b, "      %s: %t\n", key, v)
 				default:
-					fmt.Fprintf(&yaml, "      %s: %v\n", key, v)
+					fmt.Fprintf(b, "      %s: %v\n", key, v)
 				}
 			}
 		}
 
 		// Add secrets if present
-		if len(job.Secrets) > 0 {
-			yaml.WriteString("    secrets:\n")
+		if job.SecretsInherit {
+			b.WriteString("    secrets: inherit\n")
+		} else if len(job.Secrets) > 0 {
+			b.WriteString("    secrets:\n")
 			// Sort secret keys for consistent output
 			secretKeys := make([]string, 0, len(job.Secrets))
 			for key := range job.Secrets {
@@ -388,77 +390,44 @@ func (jm *JobManager) renderJob(job *Job) string {
 			sort.Strings(secretKeys)
 
 			for _, key := range secretKeys {
-				fmt.Fprintf(&yaml, "      %s: %s\n", key, job.Secrets[key])
+				fmt.Fprintf(b, "      %s: %s\n", key, job.Secrets[key])
 			}
 		}
 	} else {
 		// Add steps section (only for non-reusable workflow jobs)
 		if len(job.Steps) > 0 {
-			yaml.WriteString("    steps:\n")
+			b.WriteString("    steps:\n")
 			for _, step := range job.Steps {
 				// Each step is already formatted with proper indentation
-				yaml.WriteString(step)
+				b.WriteString(step)
 			}
 		}
 	}
 
 	// Add newline after each job for proper formatting
-	yaml.WriteString("\n")
-
-	return yaml.String()
+	b.WriteString("\n")
 }
 
-// GetTopologicalOrder returns jobs in topological order (dependencies before dependents)
-func (jm *JobManager) GetTopologicalOrder() ([]string, error) {
-	jobLog.Printf("Computing topological order for %d jobs", len(jm.jobs))
-	// First validate dependencies to ensure no cycles
-	if err := jm.ValidateDependencies(); err != nil {
-		return nil, err
+func buildRenderedJobEnv(job *Job) map[string]string {
+	if job == nil {
+		return nil
 	}
-
-	// Track in-degree (number of incoming dependencies) for each job
-	inDegree := make(map[string]int)
-	for jobName := range jm.jobs {
-		inDegree[jobName] = 0
-	}
-
-	// Calculate in-degrees: count how many dependencies each job has
-	for _, job := range jm.jobs {
-		inDegree[job.Name] = len(job.Needs)
-	}
-
-	// Start with jobs that have no dependencies (in-degree = 0)
-	var queue []string
-	for jobName, degree := range inDegree {
-		if degree == 0 {
-			queue = append(queue, jobName)
+	env := maps.Clone(job.Env)
+	if shouldInjectRuntimeFeaturesEnv(job) {
+		if env == nil {
+			env = make(map[string]string)
+		}
+		if _, exists := env[runtimeFeaturesEnvVarName]; !exists {
+			env[runtimeFeaturesEnvVarName] = runtimeFeaturesEnvVarExpression
 		}
 	}
+	return env
+}
 
-	result := make([]string, 0, len(jm.jobs))
-
-	// Process jobs in topological order
-	for len(queue) > 0 {
-		// Sort queue for consistent output
-		sort.Strings(queue)
-
-		// Take the first job from queue
-		currentJob := queue[0]
-		queue = queue[1:]
-		result = append(result, currentJob)
-
-		// For each job that depends on the current job, reduce its in-degree
-		for jobName, job := range jm.jobs {
-			for _, dep := range job.Needs {
-				if dep == currentJob {
-					inDegree[jobName]--
-					if inDegree[jobName] == 0 {
-						queue = append(queue, jobName)
-					}
-				}
-			}
-		}
+func shouldInjectRuntimeFeaturesEnv(job *Job) bool {
+	if job == nil || job.Uses != "" {
+		return false
 	}
-
-	return result, nil
+	_, ok := runtimeFeaturesBuiltInJobNames[job.Name]
+	return ok
 }

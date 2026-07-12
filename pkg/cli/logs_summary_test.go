@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -39,9 +40,26 @@ func TestSaveAndLoadRunSummary(t *testing.T) {
 			Conclusion:   "success",
 		},
 		Metrics: workflow.LogMetrics{
-			TokenUsage:    1000,
-			EstimatedCost: 0.05,
-			Turns:         5,
+			TokenUsage: 1000,
+			Turns:      5,
+		},
+		TaskDomain: &TaskDomainInfo{
+			Name:  "research",
+			Label: "Research",
+		},
+		BehaviorFingerprint: &BehaviorFingerprint{
+			ExecutionStyle:  "adaptive",
+			ToolBreadth:     "moderate",
+			ActuationStyle:  "selective_write",
+			ResourceProfile: "moderate",
+			DispatchMode:    "delegated",
+		},
+		AgenticAssessments: []AgenticAssessment{
+			{
+				Kind:     "delegated_context_present",
+				Severity: "info",
+				Summary:  "The run preserved upstream dispatch context.",
+			},
 		},
 		MissingTools: []MissingToolReport{
 			{
@@ -84,6 +102,15 @@ func TestSaveAndLoadRunSummary(t *testing.T) {
 	}
 	if loadedSummary.Metrics.TokenUsage != testSummary.Metrics.TokenUsage {
 		t.Errorf("Metrics.TokenUsage mismatch: got %d, want %d", loadedSummary.Metrics.TokenUsage, testSummary.Metrics.TokenUsage)
+	}
+	if loadedSummary.TaskDomain == nil || loadedSummary.TaskDomain.Name != testSummary.TaskDomain.Name {
+		t.Fatalf("TaskDomain mismatch: got %+v, want %+v", loadedSummary.TaskDomain, testSummary.TaskDomain)
+	}
+	if loadedSummary.BehaviorFingerprint == nil || loadedSummary.BehaviorFingerprint.DispatchMode != testSummary.BehaviorFingerprint.DispatchMode {
+		t.Fatalf("BehaviorFingerprint mismatch: got %+v, want %+v", loadedSummary.BehaviorFingerprint, testSummary.BehaviorFingerprint)
+	}
+	if len(loadedSummary.AgenticAssessments) != len(testSummary.AgenticAssessments) {
+		t.Fatalf("AgenticAssessments length mismatch: got %d, want %d", len(loadedSummary.AgenticAssessments), len(testSummary.AgenticAssessments))
 	}
 	if len(loadedSummary.MissingTools) != len(testSummary.MissingTools) {
 		t.Errorf("MissingTools length mismatch: got %d, want %d", len(loadedSummary.MissingTools), len(testSummary.MissingTools))
@@ -206,13 +233,7 @@ func TestListArtifacts(t *testing.T) {
 
 	// Verify all test files are in the list
 	for _, expectedFile := range testFiles {
-		found := false
-		for _, artifact := range artifacts {
-			if artifact == expectedFile {
-				found = true
-				break
-			}
-		}
+		found := slices.Contains(artifacts, expectedFile)
 		if !found {
 			t.Errorf("Expected artifact %s not found in list: %v", expectedFile, artifacts)
 		}
@@ -237,31 +258,29 @@ func TestRunSummaryJSONStructure(t *testing.T) {
 		RunID:       12345,
 		ProcessedAt: time.Now(),
 		Run: WorkflowRun{
-			DatabaseID:    12345,
-			Number:        42,
-			URL:           "https://github.com/test/repo/actions/runs/12345",
-			Status:        "completed",
-			Conclusion:    "success",
-			WorkflowName:  "Test Workflow",
-			CreatedAt:     time.Now().Add(-1 * time.Hour),
-			StartedAt:     time.Now().Add(-50 * time.Minute),
-			UpdatedAt:     time.Now().Add(-10 * time.Minute),
-			Event:         "push",
-			HeadBranch:    "main",
-			HeadSha:       "abc123",
-			DisplayTitle:  "Test Run",
-			Duration:      40 * time.Minute,
-			TokenUsage:    1000,
-			EstimatedCost: 0.05,
-			Turns:         5,
-			ErrorCount:    0,
-			WarningCount:  1,
-			LogsPath:      "/tmp/run-12345",
+			DatabaseID:   12345,
+			Number:       42,
+			URL:          "https://github.com/test/repo/actions/runs/12345",
+			Status:       "completed",
+			Conclusion:   "success",
+			WorkflowName: "Test Workflow",
+			CreatedAt:    time.Now().Add(-1 * time.Hour),
+			StartedAt:    time.Now().Add(-50 * time.Minute),
+			UpdatedAt:    time.Now().Add(-10 * time.Minute),
+			Event:        "push",
+			HeadBranch:   "main",
+			HeadSha:      "abc123",
+			DisplayTitle: "Test Run",
+			Duration:     40 * time.Minute,
+			TokenUsage:   1000,
+			Turns:        5,
+			ErrorCount:   0,
+			WarningCount: 1,
+			LogsPath:     "/tmp/run-12345",
 		},
 		Metrics: workflow.LogMetrics{
-			TokenUsage:    1000,
-			EstimatedCost: 0.05,
-			Turns:         5,
+			TokenUsage: 1000,
+			Turns:      5,
 		},
 		AccessAnalysis: &DomainAnalysis{
 			DomainBuckets: DomainBuckets{
@@ -277,14 +296,18 @@ func TestRunSummaryJSONStructure(t *testing.T) {
 				Tool:         "test_tool",
 				Reason:       "Tool not available",
 				Alternatives: "alternative_tool",
-				Timestamp:    time.Now().Format(time.RFC3339),
+				ReportProvenance: ReportProvenance{
+					Timestamp: time.Now().Format(time.RFC3339),
+				},
 			},
 		},
 		MCPFailures: []MCPFailureReport{
 			{
 				ServerName: "test-server",
 				Status:     "failed",
-				Timestamp:  time.Now().Format(time.RFC3339),
+				ReportProvenance: ReportProvenance{
+					Timestamp: time.Now().Format(time.RFC3339),
+				},
 			},
 		},
 		ArtifactsList: []string{
@@ -325,5 +348,48 @@ func TestRunSummaryJSONStructure(t *testing.T) {
 	}
 	if len(testUnmarshal.ArtifactsList) != len(testSummary.ArtifactsList) {
 		t.Errorf("ArtifactsList length mismatch after round-trip: got %d, want %d", len(testUnmarshal.ArtifactsList), len(testSummary.ArtifactsList))
+	}
+}
+
+// TestSaveAndLoadRunSummary_SafeItemsCount verifies that SafeItemsCount is correctly
+// persisted to and loaded from the RunSummary cache. This is a regression test for
+// the bug where filtering logs by workflow_name returned safe_items_count=0 because
+// the RunSummary was saved with Run: run (which had SafeItemsCount=0) instead of
+// Run: result.Run (which had SafeItemsCount set after extractCreatedItemsFromManifest).
+func TestSaveAndLoadRunSummary_SafeItemsCount(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-safe-items-*")
+	runDir := filepath.Join(tmpDir, "run-99999")
+	if err := os.MkdirAll(runDir, 0755); err != nil {
+		t.Fatalf("Failed to create test directory: %v", err)
+	}
+
+	originalVersion := GetVersion()
+	SetVersionInfo("1.0.0-test")
+	defer SetVersionInfo(originalVersion)
+
+	testSummary := &RunSummary{
+		CLIVersion:  GetVersion(),
+		RunID:       99999,
+		ProcessedAt: time.Now(),
+		Run: WorkflowRun{
+			DatabaseID:     99999,
+			WorkflowName:   "Plan Command",
+			Status:         "completed",
+			Conclusion:     "success",
+			SafeItemsCount: 4,
+		},
+	}
+
+	if err := saveRunSummary(runDir, testSummary, false); err != nil {
+		t.Fatalf("Failed to save run summary: %v", err)
+	}
+
+	loaded, ok := loadRunSummary(runDir, false)
+	if !ok {
+		t.Fatal("Failed to load run summary")
+	}
+
+	if loaded.Run.SafeItemsCount != 4 {
+		t.Errorf("SafeItemsCount not persisted: got %d, want 4", loaded.Run.SafeItemsCount)
 	}
 }

@@ -3,56 +3,93 @@ package parser
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/setutil"
+	"github.com/github/gh-aw/pkg/sliceutil"
+	"github.com/github/gh-aw/pkg/stringutil"
 )
 
 var schemaSuggestionsLog = logger.New("parser:schema_suggestions")
 
 // Constants for suggestion limits and field generation
 const (
-	maxClosestMatches = 3  // Maximum number of closest matches to find
-	maxSuggestions    = 5  // Maximum number of suggestions to show
-	maxAcceptedFields = 10 // Maximum number of accepted fields to display
-	maxExampleFields  = 3  // Maximum number of fields to include in example JSON
+	maxClosestMatches       = 3  // Maximum number of closest matches to find
+	maxSuggestions          = 5  // Maximum number of suggestions to show
+	maxAcceptedFields       = 10 // Maximum number of accepted fields to display
+	maxExampleFields        = 3  // Maximum number of fields to include in example JSON
+	maxPathSearchDistance   = 2  // Maximum Levenshtein distance for high-confidence path suggestions
+	maxPathSuggestions      = 3  // Maximum number of path locations to suggest
+	schemaTraversalMaxDepth = 15 // Maximum recursion depth when traversing schema
 )
 
-// generateSchemaBasedSuggestions generates helpful suggestions based on the schema and error type
-func generateSchemaBasedSuggestions(schemaJSON, errorMessage, jsonPath string) string {
+// schemaFieldLocation represents a location in the schema where a field is valid as a property.
+type schemaFieldLocation struct {
+	FieldName  string // the actual field name in the schema (may differ from query if fuzzy match)
+	SchemaPath string // the parent schema path where this field is valid (e.g., "/on", "/safe-outputs")
+	Distance   int    // Levenshtein distance from the query field name (0 = exact match)
+}
+
+// generateSchemaBasedSuggestions generates helpful suggestions based on the schema and error type.
+// frontmatterContent is the raw YAML frontmatter text, used to extract the user's typed value for enum suggestions.
+func generateSchemaBasedSuggestions(schemaJSON, errorMessage, jsonPath, frontmatterContent string) string {
 	schemaSuggestionsLog.Printf("Generating schema suggestions: path=%s, schema_size=%d bytes", jsonPath, len(schemaJSON))
-	// Parse the schema to extract information for suggestions
-	var schemaDoc any
-	if err := json.Unmarshal([]byte(schemaJSON), &schemaDoc); err != nil {
+	schemaDoc, err := getParsedSchemaDoc(schemaJSON)
+	if err != nil {
 		schemaSuggestionsLog.Printf("Failed to parse schema JSON: %v", err)
-		return "" // Can't parse schema, no suggestions
+		return ""
 	}
 
-	// Check if this is an additional properties error
-	if strings.Contains(strings.ToLower(errorMessage), "additional propert") && strings.Contains(strings.ToLower(errorMessage), "not allowed") {
-		schemaSuggestionsLog.Print("Detected additional properties error")
-		invalidProps := extractAdditionalPropertyNames(errorMessage)
-		acceptedFields := extractAcceptedFieldsFromSchema(schemaDoc, jsonPath)
-
-		if len(acceptedFields) > 0 {
-			schemaSuggestionsLog.Printf("Found %d accepted fields for invalid properties %v", len(acceptedFields), invalidProps)
-			return generateFieldSuggestions(invalidProps, acceptedFields)
-		}
+	if suggestion, handled := enumSuggestion(errorMessage, jsonPath, frontmatterContent); handled {
+		return suggestion
 	}
 
-	// Check if this is a type error
-	if strings.Contains(strings.ToLower(errorMessage), "got ") && strings.Contains(strings.ToLower(errorMessage), "want ") {
-		schemaSuggestionsLog.Print("Detected type mismatch error")
-		example := generateExampleJSONForPath(schemaDoc, jsonPath)
-		if example != "" {
-			schemaSuggestionsLog.Printf("Generated example JSON: length=%d bytes", len(example))
-			return fmt.Sprintf("Expected format: %s", example)
-		}
+	if suggestion := additionalPropertiesSuggestion(schemaDoc, errorMessage, jsonPath); suggestion != "" {
+		return suggestion
+	}
+
+	if suggestion := rangeConstraintSuggestion(schemaDoc, errorMessage, jsonPath); suggestion != "" {
+		return suggestion
+	}
+
+	if suggestion := typeMismatchSuggestion(schemaDoc, errorMessage, jsonPath); suggestion != "" {
+		return suggestion
 	}
 
 	schemaSuggestionsLog.Print("No suggestions generated for error")
 	return ""
+}
+
+// extractSchemaExamples navigates the schema to the given JSON path using
+// navigateToSchemaPath and returns any "examples" array entries as formatted strings.
+// Returns nil if the path does not exist in the schema or the field has no examples.
+// The schema must have a top-level "properties" map for path navigation to succeed.
+func extractSchemaExamples(schemaDoc any, jsonPath string) []string {
+	schemaMap, ok := schemaDoc.(map[string]any)
+	if !ok {
+		return nil
+	}
+	target := navigateToSchemaPath(schemaMap, jsonPath)
+	if target == nil {
+		return nil
+	}
+	raw, ok := target["examples"]
+	if !ok {
+		return nil
+	}
+	items, ok := raw.([]any)
+	if !ok || len(items) == 0 {
+		return nil
+	}
+	examples := make([]string, 0, len(items))
+	for _, item := range items {
+		examples = append(examples, fmt.Sprintf("%v", item))
+	}
+	return examples
 }
 
 // extractAcceptedFieldsFromSchema extracts the list of accepted fields from a schema at a given JSON path
@@ -160,7 +197,7 @@ func generateFieldSuggestions(invalidProps, acceptedFields []string) string {
 	}
 
 	// Remove duplicates
-	uniqueSuggestions := removeDuplicates(suggestions)
+	uniqueSuggestions := sliceutil.Deduplicate(suggestions)
 
 	// Generate appropriate message based on suggestions found
 	if len(uniqueSuggestions) > 0 {
@@ -198,47 +235,8 @@ func generateFieldSuggestions(invalidProps, acceptedFields []string) string {
 // Results are sorted by distance (closest first), then alphabetically for ties.
 func FindClosestMatches(target string, candidates []string, maxResults int) []string {
 	schemaSuggestionsLog.Printf("Finding closest matches for '%s' from %d candidates", target, len(candidates))
-	type match struct {
-		value    string
-		distance int
-	}
-
-	const maxDistance = 3 // Maximum acceptable Levenshtein distance
-
-	var matches []match
-	targetLower := strings.ToLower(target)
-
-	for _, candidate := range candidates {
-		candidateLower := strings.ToLower(candidate)
-
-		// Skip exact matches
-		if targetLower == candidateLower {
-			continue
-		}
-
-		distance := LevenshteinDistance(targetLower, candidateLower)
-
-		// Only include if distance is within acceptable range
-		if distance <= maxDistance {
-			matches = append(matches, match{value: candidate, distance: distance})
-		}
-	}
-
-	// Sort by distance (lower is better), then alphabetically for ties
-	sort.Slice(matches, func(i, j int) bool {
-		if matches[i].distance != matches[j].distance {
-			return matches[i].distance < matches[j].distance
-		}
-		return matches[i].value < matches[j].value
-	})
-
-	// Return top matches
-	var results []string
-	for i := 0; i < len(matches) && i < maxResults; i++ {
-		results = append(results, matches[i].value)
-	}
-
-	schemaSuggestionsLog.Printf("Found %d closest matches (from %d total matches within max distance)", len(results), len(matches))
+	results := stringutil.FindClosestMatches(target, candidates, maxResults)
+	schemaSuggestionsLog.Printf("Found %d closest matches", len(results))
 	return results
 }
 
@@ -246,54 +244,7 @@ func FindClosestMatches(target string, candidates []string, maxResults int) []st
 // This is the minimum number of single-character edits (insertions, deletions, or substitutions)
 // required to change one string into the other.
 func LevenshteinDistance(a, b string) int {
-	aLen := len(a)
-	bLen := len(b)
-
-	// Early exit for empty strings
-	if aLen == 0 {
-		return bLen
-	}
-	if bLen == 0 {
-		return aLen
-	}
-
-	// Create a 2D matrix for dynamic programming
-	// We only need the previous row, so we can optimize space
-	previousRow := make([]int, bLen+1)
-	currentRow := make([]int, bLen+1)
-
-	// Initialize the first row (distance from empty string)
-	for i := 0; i <= bLen; i++ {
-		previousRow[i] = i
-	}
-
-	// Calculate distances for each character in string a
-	for i := 1; i <= aLen; i++ {
-		currentRow[0] = i // Distance from empty string
-
-		for j := 1; j <= bLen; j++ {
-			// Cost of substitution (0 if characters match, 1 otherwise)
-			cost := 1
-			if a[i-1] == b[j-1] {
-				cost = 0
-			}
-
-			// Minimum of:
-			// - Deletion: previousRow[j] + 1
-			// - Insertion: currentRow[j-1] + 1
-			// - Substitution: previousRow[j-1] + cost
-			deletion := previousRow[j] + 1
-			insertion := currentRow[j-1] + 1
-			substitution := previousRow[j-1] + cost
-
-			currentRow[j] = min(deletion, min(insertion, substitution))
-		}
-
-		// Swap rows for next iteration
-		previousRow, currentRow = currentRow, previousRow
-	}
-
-	return previousRow[bLen]
+	return stringutil.LevenshteinDistance(a, b)
 }
 
 // generateExampleJSONForPath generates an example JSON object for a specific schema path
@@ -328,74 +279,522 @@ func generateExampleJSONForPath(schemaDoc any, jsonPath string) string {
 func generateExampleFromSchema(schema map[string]any) any {
 	schemaType, ok := schema["type"].(string)
 	if !ok {
-		// Try to infer from other properties
-		if _, hasProperties := schema["properties"]; hasProperties {
-			schemaType = "object"
-		} else if _, hasItems := schema["items"]; hasItems {
-			schemaType = "array"
-		} else {
+		schemaType = inferSchemaType(schema)
+		if schemaType == "" {
 			return nil
 		}
 	}
 
 	switch schemaType {
 	case "string":
-		if enum, ok := schema["enum"].([]any); ok && len(enum) > 0 {
-			if str, ok := enum[0].(string); ok {
-				return str
-			}
-		}
-		return "string"
+		return generateStringExample(schema)
 	case "number", "integer":
-		return 42
+		return generateNumberExample(schema)
 	case "boolean":
 		return true
 	case "array":
-		if items, ok := schema["items"].(map[string]any); ok {
-			itemExample := generateExampleFromSchema(items)
-			if itemExample != nil {
-				return []any{itemExample}
-			}
-		}
-		return []any{}
+		return generateArrayExample(schema)
 	case "object":
-		result := make(map[string]any)
-		if properties, ok := schema["properties"].(map[string]any); ok {
-			// Add required properties first
-			requiredFields := make(map[string]bool)
-			if required, ok := schema["required"].([]any); ok {
-				for _, field := range required {
-					if fieldName, ok := field.(string); ok {
-						requiredFields[fieldName] = true
-					}
-				}
-			}
-
-			// Add a few example properties (prioritize required ones)
-			count := 0
-
-			// First, add required fields
-			for propName, propSchema := range properties {
-				if requiredFields[propName] && count < maxExampleFields {
-					if propSchemaMap, ok := propSchema.(map[string]any); ok {
-						result[propName] = generateExampleFromSchema(propSchemaMap)
-						count++
-					}
-				}
-			}
-
-			// Then add some optional fields if we have room
-			for propName, propSchema := range properties {
-				if !requiredFields[propName] && count < maxExampleFields {
-					if propSchemaMap, ok := propSchema.(map[string]any); ok {
-						result[propName] = generateExampleFromSchema(propSchemaMap)
-						count++
-					}
-				}
-			}
-		}
-		return result
+		return generateObjectExample(schema)
 	}
 
 	return nil
+}
+
+func enumSuggestion(errorMessage, jsonPath, frontmatterContent string) (string, bool) {
+	if !strings.Contains(strings.ToLower(errorMessage), "value must be one of") {
+		return "", false
+	}
+
+	schemaSuggestionsLog.Print("Detected enum constraint violation")
+	enumValues := extractEnumValuesFromError(errorMessage)
+	actualPath := extractEnumConstraintPath(errorMessage, jsonPath)
+	userValue := extractYAMLValueAtPath(frontmatterContent, actualPath)
+	if userValue == "" || len(enumValues) == 0 {
+		return "", true
+	}
+
+	closest := sliceutil.Deduplicate(FindClosestMatches(userValue, enumValues, maxClosestMatches))
+	if len(closest) == 1 {
+		return fmt.Sprintf("Did you mean '%s'?", closest[0]), true
+	}
+	if len(closest) > 1 {
+		return fmt.Sprintf("Did you mean: %s?", strings.Join(closest, ", ")), true
+	}
+	return "", true
+}
+
+func additionalPropertiesSuggestion(schemaDoc any, errorMessage, jsonPath string) string {
+	lowerError := strings.ToLower(errorMessage)
+	if !strings.Contains(lowerError, "additional propert") || !strings.Contains(lowerError, "not allowed") {
+		return ""
+	}
+
+	schemaSuggestionsLog.Print("Detected additional properties error")
+	invalidProps := extractAdditionalPropertyNames(errorMessage)
+	acceptedFields := extractAcceptedFieldsFromSchema(schemaDoc, jsonPath)
+	var suggestions []string
+	if len(acceptedFields) > 0 {
+		schemaSuggestionsLog.Printf("Found %d accepted fields for invalid properties %v", len(acceptedFields), invalidProps)
+		if s := generateFieldSuggestions(invalidProps, acceptedFields); s != "" {
+			suggestions = append(suggestions, s)
+		}
+	}
+	if s := generatePathLocationSuggestion(invalidProps, schemaDoc, jsonPath); s != "" {
+		schemaSuggestionsLog.Printf("Found path location suggestion: %s", s)
+		suggestions = append(suggestions, s)
+	}
+	return strings.Join(suggestions, ". ")
+}
+
+func rangeConstraintSuggestion(schemaDoc any, errorMessage, jsonPath string) string {
+	lowerMsg := strings.ToLower(errorMessage)
+	isRangeError := (strings.Contains(lowerMsg, "minimum:") || strings.Contains(lowerMsg, "maximum:")) &&
+		strings.Contains(lowerMsg, "got ") && strings.Contains(lowerMsg, "want ")
+	if !isRangeError {
+		return ""
+	}
+
+	schemaSuggestionsLog.Print("Detected range constraint violation, looking for schema examples")
+	if examples := extractSchemaExamples(schemaDoc, jsonPath); len(examples) > 0 {
+		schemaSuggestionsLog.Printf("Found %d schema examples for %s", len(examples), jsonPath)
+		return "Example values: " + strings.Join(examples, ", ")
+	}
+	return ""
+}
+
+func typeMismatchSuggestion(schemaDoc any, errorMessage, jsonPath string) string {
+	lowerMsg := strings.ToLower(errorMessage)
+	if !strings.Contains(lowerMsg, "got ") || !strings.Contains(lowerMsg, "want ") {
+		return ""
+	}
+
+	schemaSuggestionsLog.Print("Detected type mismatch error")
+	example := generateExampleJSONForPath(schemaDoc, jsonPath)
+	if example == "" {
+		return ""
+	}
+
+	schemaSuggestionsLog.Printf("Generated example JSON: length=%d bytes", len(example))
+	return "Expected format: " + example
+}
+
+func inferSchemaType(schema map[string]any) string {
+	if _, hasProperties := schema["properties"]; hasProperties {
+		return "object"
+	}
+	if _, hasItems := schema["items"]; hasItems {
+		return "array"
+	}
+	return ""
+}
+
+func generateStringExample(schema map[string]any) any {
+	if enum, ok := schema["enum"].([]any); ok && len(enum) > 0 {
+		if str, ok := enum[0].(string); ok {
+			return str
+		}
+	}
+	return "string"
+}
+
+func generateNumberExample(schema map[string]any) any {
+	if examples, ok := schema["examples"].([]any); ok && len(examples) > 0 {
+		return examples[0]
+	}
+	if defaultVal, ok := schema["default"]; ok {
+		return defaultVal
+	}
+	return 42
+}
+
+func generateArrayExample(schema map[string]any) any {
+	items, ok := schema["items"].(map[string]any)
+	if !ok {
+		return []any{}
+	}
+	itemExample := generateExampleFromSchema(items)
+	if itemExample == nil {
+		return []any{}
+	}
+	return []any{itemExample}
+}
+
+func generateObjectExample(schema map[string]any) any {
+	result := make(map[string]any)
+	properties, ok := schema["properties"].(map[string]any)
+	if !ok {
+		return result
+	}
+
+	requiredFields := collectRequiredFields(schema)
+	count := 0
+	count = addObjectExamples(result, properties, requiredFields, true, count)
+	addObjectExamples(result, properties, requiredFields, false, count)
+	return result
+}
+
+func collectRequiredFields(schema map[string]any) map[string]struct {
+} {
+	requiredFields := make(map[string]struct {
+	})
+	required, ok := schema["required"].([]any)
+	if !ok {
+		return requiredFields
+	}
+	for _, field := range required {
+		if fieldName, ok := field.(string); ok {
+			requiredFields[fieldName] = struct {
+			}{}
+		}
+	}
+	return requiredFields
+}
+
+func addObjectExamples(result map[string]any, properties map[string]any, requiredFields map[string]struct {
+}, includeRequired bool, count int) int {
+	for propName, propSchema := range properties {
+		if setutil.Contains(requiredFields, propName) != includeRequired || count >= maxExampleFields {
+			continue
+		}
+		propSchemaMap, ok := propSchema.(map[string]any)
+		if !ok {
+			continue
+		}
+		result[propName] = generateExampleFromSchema(propSchemaMap)
+		count++
+	}
+	return count
+}
+
+// enumValuePattern matches single-quoted values in enum error messages like "value must be one of 'a', 'b', 'c'"
+var enumValuePattern = regexp.MustCompile(`'([^']+)'`)
+
+// extractEnumValuesFromError extracts the list of valid enum values from an error message
+// like "value must be one of 'claude', 'codex', 'copilot', 'gemini'".
+func extractEnumValuesFromError(errorMessage string) []string {
+	matches := enumValuePattern.FindAllStringSubmatch(errorMessage, -1)
+	var values []string
+	for _, match := range matches {
+		if len(match) >= 2 {
+			values = append(values, match[1])
+		}
+	}
+	return values
+}
+
+// extractYAMLValueAtPath extracts the scalar value at a JSON path from raw YAML frontmatter.
+// Supports top-level paths ("/field") and two-level nested paths ("/parent/child").
+// Deeper paths return an empty string.
+func extractYAMLValueAtPath(yamlContent, jsonPath string) string {
+	if yamlContent == "" || jsonPath == "" {
+		return ""
+	}
+	segments := strings.SplitN(strings.TrimPrefix(jsonPath, "/"), "/", 3)
+	switch len(segments) {
+	case 1:
+		return extractTopLevelYAMLValue(yamlContent, segments[0])
+	case 2:
+		return extractNestedYAMLValue(yamlContent, segments[0], segments[1])
+	default:
+		return ""
+	}
+}
+
+// extractTopLevelYAMLValue extracts the scalar value of a top-level key from raw YAML.
+// Uses horizontal-only whitespace between the colon and value to avoid matching multi-line blocks.
+// Only keys at column 0 (no indentation) are matched, preventing false matches against
+// nested keys with the same name.
+func extractTopLevelYAMLValue(yamlContent, fieldName string) string {
+	escapedField := regexp.QuoteMeta(fieldName)
+
+	// Try single-quoted value: field: 'value'  (anchored to column 0, no leading whitespace)
+	reSingle := regexp.MustCompile(`(?m)^` + escapedField + `[ \t]*:[ \t]*'([^'\n]+)'`)
+	if match := reSingle.FindStringSubmatch(yamlContent); len(match) >= 2 {
+		return strings.TrimSpace(match[1])
+	}
+	// Try double-quoted value: field: "value"
+	reDouble := regexp.MustCompile(`(?m)^` + escapedField + `[ \t]*:[ \t]*"([^"\n]+)"`)
+	if match := reDouble.FindStringSubmatch(yamlContent); len(match) >= 2 {
+		return strings.TrimSpace(match[1])
+	}
+	// Try unquoted value: field: value
+	reUnquoted := regexp.MustCompile(`(?m)^` + escapedField + `[ \t]*:[ \t]*([^'"\n#][^\n#]*?)(?:[ \t]*#.*)?$`)
+	if match := reUnquoted.FindStringSubmatch(yamlContent); len(match) >= 2 {
+		return strings.TrimSpace(match[1])
+	}
+	return ""
+}
+
+// extractNestedYAMLValue extracts the scalar value of a direct child key under a parent key in raw YAML.
+// It finds the parent key's block (by indentation), determines the direct-child indent level from
+// the first non-blank line inside the block, and only matches keys at that exact indent level.
+// This prevents false matches against grandchildren that share the same key name.
+func extractNestedYAMLValue(yamlContent, parentKey, childKey string) string {
+	lines := strings.Split(yamlContent, "\n")
+
+	escapedParent := regexp.QuoteMeta(parentKey)
+	parentPattern := regexp.MustCompile(`^(\s*)` + escapedParent + `[ \t]*:`)
+	escapedChild := regexp.QuoteMeta(childKey)
+
+	parentIndent := -1
+	childIndent := -1 // indent of direct children (set on first non-blank line inside the block)
+	inParentBlock := false
+
+	for _, line := range lines {
+		if !inParentBlock {
+			if match := parentPattern.FindStringSubmatch(line); match != nil {
+				parentIndent = len(match[1])
+				inParentBlock = true
+			}
+			continue
+		}
+
+		// Inside parent block: skip blank lines
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		lineIndent := len(line) - len(strings.TrimLeft(line, " \t"))
+
+		// Left parent block if indentation returned to parent level or less
+		if lineIndent <= parentIndent {
+			break
+		}
+
+		// Establish the direct-child indentation from the first non-blank child line
+		if childIndent == -1 {
+			childIndent = lineIndent
+		}
+
+		// Only match keys at the direct-child indent level (not grandchildren deeper)
+		if lineIndent != childIndent {
+			continue
+		}
+
+		// Try to match child key with its value (single-quoted, double-quoted, unquoted).
+		childPrefix := `^\s+` + escapedChild + `[ \t]*:[ \t]*`
+		reSingle := regexp.MustCompile(childPrefix + `'([^'\n]+)'`)
+		if match := reSingle.FindStringSubmatch(line); len(match) >= 2 {
+			return strings.TrimSpace(match[1])
+		}
+		reDouble := regexp.MustCompile(childPrefix + `"([^"\n]+)"`)
+		if match := reDouble.FindStringSubmatch(line); len(match) >= 2 {
+			return strings.TrimSpace(match[1])
+		}
+		reUnquoted := regexp.MustCompile(childPrefix + `([^'"\n#][^\n#]*?)(?:[ \t]*#.*)?$`)
+		if match := reUnquoted.FindStringSubmatch(line); len(match) >= 2 {
+			return strings.TrimSpace(match[1])
+		}
+	}
+
+	return ""
+}
+
+// extractEnumConstraintPath finds the JSON path of an enum constraint violation in an error message.
+// For simple errors like "value must be one of 'a', 'b'", it returns the provided fallbackPath.
+// For oneOf errors that contain a nested sub-path such as:
+//
+//	"- at '/permissions/contents': value must be one of 'read', 'write', 'none'"
+//
+// it extracts "/permissions/contents" as the actual constraint path.
+var enumConstraintPathPattern = regexp.MustCompile(`at '(/[^']+)':\s*value must be one of`)
+
+func extractEnumConstraintPath(errorMessage, fallbackPath string) string {
+	if match := enumConstraintPathPattern.FindStringSubmatch(errorMessage); len(match) >= 2 {
+		return match[1]
+	}
+	return fallbackPath
+}
+
+// collectSchemaPropertyPaths recursively collects all (fieldName, parentPath) pairs from a JSON schema document.
+// It traverses properties, oneOf/anyOf/allOf, and items to build a complete picture of valid fields across the schema.
+func collectSchemaPropertyPaths(schemaDoc any, currentPath string, depth int) []schemaFieldLocation {
+	if depth > schemaTraversalMaxDepth {
+		return nil
+	}
+
+	schemaMap, ok := schemaDoc.(map[string]any)
+	if !ok {
+		return nil
+	}
+
+	var results []schemaFieldLocation
+
+	// Collect fields from properties and recurse into each property's schema
+	if properties, ok := schemaMap["properties"].(map[string]any); ok {
+		for fieldName, fieldSchema := range properties {
+			results = append(results, schemaFieldLocation{FieldName: fieldName, SchemaPath: currentPath})
+			sub := collectSchemaPropertyPaths(fieldSchema, currentPath+"/"+fieldName, depth+1)
+			results = append(results, sub...)
+		}
+	}
+
+	// Recurse into oneOf/anyOf/allOf variants (schema composition keywords)
+	for _, keyword := range []string{"oneOf", "anyOf", "allOf"} {
+		if variants, ok := schemaMap[keyword].([]any); ok {
+			for _, variant := range variants {
+				sub := collectSchemaPropertyPaths(variant, currentPath, depth+1)
+				results = append(results, sub...)
+			}
+		}
+	}
+
+	// Recurse into items for array schemas
+	if items, ok := schemaMap["items"].(map[string]any); ok {
+		sub := collectSchemaPropertyPaths(items, currentPath, depth+1)
+		results = append(results, sub...)
+	}
+
+	return results
+}
+
+// findFieldLocationsInSchema searches the entire schema for where the given field name is valid as a property.
+// It first attempts an exact match, then falls back to fuzzy matching with a high-confidence distance threshold.
+// The currentPath is excluded so we never suggest the same location that triggered the error.
+func findFieldLocationsInSchema(schemaDoc any, targetField, currentPath string) []schemaFieldLocation {
+	allLocations := collectSchemaPropertyPaths(schemaDoc, "", 0)
+	targetLower := strings.ToLower(targetField)
+
+	seen := make(map[string]struct {
+	})
+
+	// Collect exact matches first
+	var exactMatches []schemaFieldLocation
+	for _, loc := range allLocations {
+		if loc.SchemaPath == currentPath {
+			continue
+		}
+		key := loc.FieldName + "|" + loc.SchemaPath
+		if setutil.Contains(seen, key) {
+			continue
+		}
+		seen[key] = struct {
+		}{}
+
+		if strings.EqualFold(loc.FieldName, targetField) {
+			loc.Distance = 0
+			exactMatches = append(exactMatches, loc)
+		}
+	}
+
+	if len(exactMatches) > 0 {
+		schemaSuggestionsLog.Printf("Found %d exact schema locations for field '%s'", len(exactMatches), targetField)
+		return exactMatches
+	}
+
+	// Fall back to fuzzy matching with a stricter distance threshold for high confidence
+	seenFuzzy := make(map[string]struct {
+	})
+	var fuzzyMatches []schemaFieldLocation
+	for _, loc := range allLocations {
+		if loc.SchemaPath == currentPath {
+			continue
+		}
+		key := loc.FieldName + "|" + loc.SchemaPath
+		if setutil.Contains(seenFuzzy, key) {
+			continue
+		}
+		seenFuzzy[key] = struct {
+		}{}
+
+		dist := LevenshteinDistance(targetLower, strings.ToLower(loc.FieldName))
+		if dist > 0 && dist <= maxPathSearchDistance {
+			loc.Distance = dist
+			fuzzyMatches = append(fuzzyMatches, loc)
+		}
+	}
+
+	// Sort fuzzy matches by distance (ascending), then path for stable output
+	slices.SortFunc(fuzzyMatches, func(a, b schemaFieldLocation) int {
+		if a.Distance != b.Distance {
+			if a.Distance < b.Distance {
+				return -1
+			}
+			return 1
+		}
+		switch {
+		case a.SchemaPath < b.SchemaPath:
+			return -1
+		case a.SchemaPath > b.SchemaPath:
+			return 1
+		default:
+			return 0
+		}
+	})
+
+	schemaSuggestionsLog.Printf("Found %d fuzzy schema locations for field '%s'", len(fuzzyMatches), targetField)
+	return fuzzyMatches
+}
+
+// formatSchemaPathForDisplay converts a JSON schema path to a human-readable string.
+// e.g., "/on" → "on", "" → the root level
+func formatSchemaPathForDisplay(schemaPath string) string {
+	if schemaPath == "" {
+		return "the root level"
+	}
+	return strings.TrimPrefix(schemaPath, "/")
+}
+
+// generatePathLocationSuggestion generates a suggestion message indicating where invalid fields
+// belong in the schema. It searches the entire schema for each field and suggests the correct path.
+func generatePathLocationSuggestion(invalidProps []string, schemaDoc any, currentPath string) string {
+	if len(invalidProps) == 0 {
+		return ""
+	}
+
+	var parts []string
+	for _, prop := range invalidProps {
+		locations := findFieldLocationsInSchema(schemaDoc, prop, currentPath)
+		if len(locations) == 0 {
+			continue
+		}
+
+		// Limit to the top N locations
+		if len(locations) > maxPathSuggestions {
+			locations = locations[:maxPathSuggestions]
+		}
+
+		// Collect unique path display names; track the actual field name for fuzzy matches
+		actualFieldName := locations[0].FieldName
+		var pathNames []string
+		seenPaths := make(map[string]struct {
+		})
+		for _, loc := range locations {
+			display := "'" + formatSchemaPathForDisplay(loc.SchemaPath) + "'"
+			if !setutil.Contains(seenPaths, display) {
+				seenPaths[display] = struct {
+				}{}
+				pathNames = append(pathNames, display)
+			}
+		}
+		if len(pathNames) == 0 {
+			continue
+		}
+
+		var msg strings.Builder
+		if !strings.EqualFold(actualFieldName, prop) {
+			// Fuzzy match — tell the user the actual field name and where it belongs
+			msg.WriteString("Did you mean '")
+			msg.WriteString(actualFieldName)
+			msg.WriteString("'? It belongs under ")
+		} else {
+			// Exact match — the field exists in the schema but in a different location
+			msg.WriteString("'")
+			msg.WriteString(prop)
+			msg.WriteString("' belongs under ")
+		}
+
+		if len(pathNames) == 1 {
+			msg.WriteString(pathNames[0])
+		} else {
+			last := pathNames[len(pathNames)-1]
+			msg.WriteString(strings.Join(pathNames[:len(pathNames)-1], ", "))
+			msg.WriteString(" or ")
+			msg.WriteString(last)
+		}
+
+		parts = append(parts, msg.String())
+	}
+
+	return strings.Join(parts, ". ")
 }

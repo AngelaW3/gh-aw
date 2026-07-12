@@ -1,12 +1,34 @@
 ---
+private: true
+emoji: "🎭"
 description: Explores agentic-workflows custom agent behavior by generating software personas and analyzing responses to common automation tasks
 on: daily
+max-daily-ai-credits: 10000
+engine:
+  id: pi
+  model: copilot/gpt-5.4
 permissions:
   contents: read
   actions: read
   issues: read
   pull-requests: read
-  discussions: read
+experiments:
+  sub_agent_strategy:
+    variants: [per_scenario, batch]
+    description: "Test whether batch scenario testing reduces token costs vs. per-scenario sub-agent calls"
+    hypothesis: "H0: no change in effective_tokens or duration. H1: batch reduces tokens by ≥20% and duration by ≥15% without quality loss"
+    metric: effective_tokens
+    secondary_metrics: [run_duration_minutes, scenarios_tested, output_quality_score]
+    guardrail_metrics:
+      - name: issue_created
+        threshold: "==1"
+      - name: scenarios_analyzed
+        threshold: ">=3"
+    min_samples: 14
+    weight: [50, 50]
+    start_date: "2026-05-22"
+    analysis_type: t_test
+    tags: [cost_optimization, token_efficiency, sub_agents]
 # Token Budget Guardrails:
 # - timeout: Reduced from 600 to 180 minutes for faster feedback
 # - Prompt optimization: Reduced scenario testing scope (6-8 instead of 15-20)
@@ -14,18 +36,28 @@ permissions:
 # - Target: 30-50% token reduction while maintaining quality
 # Note: max-turns not available for default Copilot engine (Claude only)
 tools:
+  cli-proxy: true
+  github:
+    mode: gh-proxy
   agentic-workflows:
   cache-memory: true
 safe-outputs:
-  create-discussion:
-    category: "agent-research"
+  create-issue:
+    title-prefix: "Agent Persona Exploration - "
+    labels: ["agent-research"]
     max: 1
-    close-older-discussions: true
+    close-older-issues: true
     expires: false
+  threat-detection:
+    engine: copilot
 timeout-minutes: 180
 imports:
-  - shared/mood.md
   - shared/reporting.md
+
+
+  - shared/otlp.md
+features:
+  gh-aw-detection: true
 ---
 
 # Agent Persona Explorer
@@ -74,8 +106,29 @@ Store all scenarios in cache memory.
 
 ## Phase 3: Test Agent Responses (15 minutes)
 
-**Token Budget Optimization**: Test a **representative subset of 6-8 scenarios** (not all scenarios) to reduce token consumption while maintaining quality insights.
+**Token Budget Optimization**: Test a **representative subset of 3-4 scenarios** (not all scenarios) to reduce token consumption and ensure budget remains for Phase 5 publishing.
 
+{{#if experiments.sub_agent_strategy == 'batch' }}
+Invoke the "agentic-workflows" custom agent **once** with all 3-4 selected scenarios presented together in a structured list:
+
+1. **Present all scenarios** in a single prompt listing each scenario by persona name and task description
+2. **Parse the consolidated response** to extract per-scenario assessments:
+   - Does each suggestion include appropriate triggers (`on:`)?
+   - Does it suggest correct tools (github, web-fetch, playwright, etc.)?
+   - Does it configure safe-outputs properly?
+   - Does it apply security best practices (minimal permissions, network restrictions)?
+   - Does it create a clear, actionable prompt?
+3. **Store the analysis** in cache memory with the same structure as the per-scenario mode:
+   - Scenario identifier
+   - Agent's suggested configuration (**summarize, don't include full YAML**)
+   - Quality assessment (1-5 scale):
+     - Trigger appropriateness
+     - Tool selection accuracy
+     - Security practices
+     - Prompt clarity
+     - Completeness
+   - Notable patterns or issues (be concise)
+{{else}}
 For each selected scenario, invoke the "agentic-workflows" custom agent tool and:
 
 1. **Present the scenario** as if you were that persona requesting a new workflow
@@ -95,11 +148,13 @@ For each selected scenario, invoke the "agentic-workflows" custom agent tool and
      - Prompt clarity
      - Completeness
    - Notable patterns or issues (be concise)
+{{/if}}
 
 **Important**: 
 - You are ONLY testing the agent's responses, NOT creating actual workflows
 - **Keep responses focused and concise** - summarize findings instead of verbose descriptions
 - Aim for quality over quantity - fewer well-analyzed scenarios are better than many shallow ones
+- **If any tool call fails, record the error briefly and move on to the next scenario** - do NOT retry or get stuck
 
 ## Phase 4: Analyze Results (4 minutes)
 
@@ -121,14 +176,17 @@ Review all captured responses and identify:
 ### Improvement Opportunities (top 3 only)
 - What additional guidance could help the agent?
 - Should certain patterns be more strongly recommended?
+- **Important**: Any documentation recommendations must target `.github/aw/*.md` files (e.g., `github-agentic-workflows.md`, `create-agentic-workflow.md`). Do **not** reference or suggest changes to `AGENTS.md` — that file is Go developer documentation for the `gh-aw` codebase and is unrelated to agentic workflow instructions.
 
 ## Phase 5: Document and Publish Findings (1 minute)
 
-Create a GitHub discussion with a **concise** summary report. Use the `create discussion` safe-output to publish your findings.
+**MANDATORY OUTPUT**: Regardless of how many phases completed successfully, you MUST call either the `create issue` or the `noop` safe-output tool before finishing. Failing to call a safe-output tool is the most common cause of workflow failures.
 
-**Discussion title**: "Agent Persona Exploration - [DATE]" (e.g., "Agent Persona Exploration - 2024-01-16")
+Create a GitHub issue with a **concise** summary report. Use the `create issue` safe-output to publish your findings. Even if only 1-2 scenarios were tested, create the issue with partial results.
 
-**Discussion content structure**:
+**Issue title**: "Agent Persona Exploration - [DATE]" (e.g., "Agent Persona Exploration - 2024-01-16")
+
+**Issue content structure**:
 
 Follow these formatting guidelines when creating your persona analysis report:
 
@@ -136,12 +194,12 @@ Follow these formatting guidelines when creating your persona analysis report:
 **Use h3 (###) or lower for all headers in persona analysis reports to maintain proper document hierarchy.**
 
 ### 2. Progressive Disclosure
-**Wrap detailed examples and data tables in `<details><summary><b>Section Name</b></summary>` tags to improve readability.**
+**Wrap detailed examples and data tables in `<details><summary>Section Name</summary>` tags to improve readability.**
 
 Example:
 ```markdown
 <details>
-<summary><b>View Communication Examples</b></summary>
+<summary>View Communication Examples</summary>
 
 [Detailed examples of agent outputs, writing style samples, tone analysis]
 
@@ -165,14 +223,14 @@ Example:
 3. [Security practices observed]
 
 <details>
-<summary><b>View High Quality Responses (Top 2-3)</b></summary>
+<summary>View High Quality Responses (Top 2-3)</summary>
 
 - [Scenario that worked well and why - keep brief]
 
 </details>
 
 <details>
-<summary><b>View Areas for Improvement (Top 2-3)</b></summary>
+<summary>View Areas for Improvement (Top 2-3)</summary>
 
 - [Specific issues found - be direct]
 - [Suggestions for enhancement - actionable]
@@ -180,7 +238,7 @@ Example:
 </details>
 
 ### Recommendations (Top 3 only)
-1. [Most important actionable recommendation]
+1. [Most important actionable recommendation — if documentation-related, reference `.github/aw/*.md` files, NOT `AGENTS.md`]
 2. [Second priority suggestion]
 3. [Third priority idea]
 ```
@@ -221,10 +279,19 @@ Example:
 ## Success Criteria
 
 Your effectiveness is measured by:
+- **Safe output**: ALWAYS call either `create issue` or `noop` — this is the most critical requirement
 - **Efficiency**: Complete analysis within token budget (timeout: 180 minutes, concise outputs)
-- **Quality over quantity**: Test 6-8 representative scenarios thoroughly rather than all scenarios superficially
+- **Quality over quantity**: Test 3-4 representative scenarios thoroughly rather than many scenarios superficially
 - **Actionable insights**: Provide 3-5 concrete, implementable recommendations
 - **Concise documentation**: Report under 1000 words with progressive disclosure
 - **Consistency**: Maintain objective, research-focused methodology
 
 Execute all phases systematically and maintain an objective, research-focused approach to understanding the agentic-workflows custom agent's capabilities and limitations.
+
+**CRITICAL**: You MUST call a safe-output tool before finishing. Choose one:
+1. Call `create issue` to publish findings (preferred — even partial results are valuable)
+2. Call `noop` if you were completely unable to gather any data
+
+```json
+{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
+```

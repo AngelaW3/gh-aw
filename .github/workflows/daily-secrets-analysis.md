@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🔒"
 description: Daily analysis of secret usage patterns across all compiled lock.yml workflow files
 on:
   schedule: daily
@@ -8,26 +10,24 @@ permissions:
   issues: read
   pull-requests: read
   discussions: read
-engine: copilot
+  copilot-requests: write
+engine:
+  id: copilot
+  copilot-sdk: true
 strict: true
 tracker-id: daily-secrets-analysis
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets: [default, discussions]
   bash: true
-safe-outputs:
-  create-discussion:
-    expires: 3d
-    category: "audits"
-    title-prefix: "[daily secrets] "
-    max: 1
-    close-older-discussions: true
-  close-discussion:
-    max: 10
 timeout-minutes: 20
 imports:
-  - shared/mood.md
-  - shared/reporting.md
+  - uses: shared/daily-audit-base.md
+    with:
+      title-prefix: "[daily secrets] "
+  - shared/otlp.md
 ---
 
 {{#runtime-import? .github/shared-instructions.md}}
@@ -81,9 +81,9 @@ echo "Total github.token references: $TOKEN_REFS"
 # Extract unique secret names
 grep -roh 'secrets\.[A-Z_]*' .github/workflows/*.lock.yml 2>/dev/null | \
   awk -F'.' '{print $2}' | \
-  sort -u > /tmp/gh-aw/secret-names.txt
+  sort -u > /tmp/gh-aw/agent/secret-names.txt
 
-SECRET_TYPES=$(wc -l < /tmp/gh-aw/secret-names.txt)
+SECRET_TYPES=$(wc -l < /tmp/gh-aw/agent/secret-names.txt)
 echo "Unique secret types: $SECRET_TYPES"
 ```
 
@@ -93,14 +93,14 @@ Count usage of each secret type:
 
 ```bash
 # Create usage report
-cat /tmp/gh-aw/secret-names.txt | while read secret_name; do
+cat /tmp/gh-aw/agent/secret-names.txt | while read secret_name; do
   count=$(grep -rh "secrets\.${secret_name}" .github/workflows/*.lock.yml 2>/dev/null | wc -l)
   echo "${count}|${secret_name}"
-done | sort -rn > /tmp/gh-aw/secret-usage.txt
+done | sort -rn > /tmp/gh-aw/agent/secret-usage.txt
 
 # Show top 10 secrets
 echo "=== Top 10 Secrets by Usage ==="
-head -10 /tmp/gh-aw/secret-usage.txt | while IFS='|' read count name; do
+head -10 /tmp/gh-aw/agent/secret-usage.txt | while IFS='|' read count name; do
   echo "  $name: $count occurrences"
 done
 ```
@@ -178,7 +178,7 @@ If available, compare with historical data (this will work after first run):
 
 ```bash
 # Save current stats for next run
-cat > /tmp/gh-aw/secrets-stats.json << EOF
+cat > /tmp/gh-aw/agent/secrets-stats.json << EOF
 {
   "date": "$(date -I)",
   "total_workflows": $TOTAL_WORKFLOWS,
@@ -195,54 +195,6 @@ echo "Stats saved for tomorrow's comparison"
 
 ## Generate Discussion Report
 
-## 📝 Report Formatting Guidelines
-
-**CRITICAL**: Follow these formatting guidelines to create well-structured, readable reports:
-
-### 1. Header Levels
-**Use h3 (###) or lower for all headers in your report to maintain proper document hierarchy.**
-
-The issue or discussion title serves as h1, so all content headers should start at h3:
-- Use `###` for main sections (e.g., "### Executive Summary", "### Key Metrics")
-- Use `####` for subsections (e.g., "#### Detailed Analysis", "#### Recommendations")
-- Never use `##` (h2) or `#` (h1) in the report body
-
-### 2. Progressive Disclosure
-**Wrap long sections in `<details><summary><b>Section Name</b></summary>` tags to improve readability and reduce scrolling.**
-
-Use collapsible sections for:
-- Detailed analysis and verbose data
-- Per-item breakdowns when there are many items
-- Complete logs, traces, or raw data
-- Secondary information and extra context
-
-Example:
-```markdown
-<details>
-<summary><b>View Detailed Analysis</b></summary>
-
-[Long detailed content here...]
-
-</details>
-```
-
-### 3. Report Structure Pattern
-
-Your report should follow this structure for optimal readability:
-
-1. **Brief Summary** (always visible): 1-2 paragraph overview of key findings
-2. **Key Metrics/Highlights** (always visible): Critical information and important statistics
-3. **Detailed Analysis** (in `<details>` tags): In-depth breakdowns, verbose data, complete lists
-4. **Recommendations** (always visible): Actionable next steps and suggestions
-
-### Design Principles
-
-Create reports that:
-- **Build trust through clarity**: Most important info immediately visible
-- **Exceed expectations**: Add helpful context, trends, comparisons
-- **Create delight**: Use progressive disclosure to reduce overwhelm
-- **Maintain consistency**: Follow the same patterns as other reporting workflows
-
 Create a comprehensive markdown report with your findings:
 
 ### Report Structure
@@ -250,13 +202,13 @@ Create a comprehensive markdown report with your findings:
 Use the following template for the discussion post:
 
 ```markdown
-# 🔐 Daily Secrets Analysis Report
+### 🔐 Daily Secrets Analysis Report
 
 **Date**: [Today's Date]  
 **Workflow Files Analyzed**: [TOTAL_WORKFLOWS]  
 **Run**: [Link to workflow run]
 
-## 📊 Executive Summary
+#### 📊 Executive Summary
 
 - **Total Secret References**: [SECRET_REFS] (`secrets.*`)
 - **GitHub Token References**: [TOKEN_REFS] (`github.token`)
@@ -264,35 +216,15 @@ Use the following template for the discussion post:
 - **Job-Level Usage**: [JOB_LEVEL] ([percentage]%)
 - **Step-Level Usage**: [STEP_LEVEL] ([percentage]%)
 
-## 🔑 Top 10 Secrets by Usage
-
-| Rank | Secret Name | Occurrences | Type |
-|------|-------------|-------------|------|
-| 1 | GITHUB_TOKEN | [count] | GitHub Token |
-| 2 | GH_AW_GITHUB_TOKEN | [count] | GitHub Token |
-| ... | ... | ... | ... |
-
-## 🛡️ Security Posture
-
-### Protection Mechanisms
+#### 🛡️ Security Posture
 
 ✅ **Redaction System**: [REDACTION_COUNT]/[TOTAL_WORKFLOWS] workflows have redaction steps  
 ✅ **Token Cascades**: [CASCADE_COUNT] instances of fallback chains  
 ✅ **Permission Blocks**: [PERMISSION_BLOCKS] explicit permission definitions  
 
-### Security Checks
-
 [Include results from Step 6 - template injection checks, secrets in outputs, etc.]
 
-## 📈 Trends
-
-[If historical data available, show changes from previous day]
-
-- Secret references: [change]
-- New secret types: [list any new secrets]
-- Removed secrets: [list any removed secrets]
-
-## 🎯 Key Findings
+#### 🎯 Key Findings
 
 [Summarize important findings, patterns, or anomalies]
 
@@ -300,18 +232,43 @@ Use the following template for the discussion post:
 2. **Finding 2**: Description
 3. **Finding 3**: Description
 
-## 💡 Recommendations
+#### 💡 Recommendations
 
 [Provide actionable recommendations based on analysis]
 
 1. **Recommendation 1**: Action to take
 2. **Recommendation 2**: Action to take
 
-## 📖 Reference Documentation
+<details>
+<summary>🔑 Top 10 Secrets by Usage</summary>
+
+| Rank | Secret Name | Occurrences | Type |
+|------|-------------|-------------|------|
+| 1 | GITHUB_TOKEN | [count] | GitHub Token |
+| 2 | GH_AW_GITHUB_TOKEN | [count] | GitHub Token |
+| ... | ... | ... | ... |
+
+</details>
+
+<details>
+<summary>📈 Trends</summary>
+
+[If historical data available, show changes from previous day]
+
+- Secret references: [change]
+- New secret types: [list any new secrets]
+- Removed secrets: [list any removed secrets]
+
+</details>
+
+<details>
+<summary>📖 Reference Documentation</summary>
 
 For detailed information about secret usage patterns, see:
 - Specification: [`scratchpad/secrets-yml.md`](https://github.com/github/gh-aw/blob/main/scratchpad/secrets-yml.md)
 - Redaction System: `actions/setup/js/redact_secrets.cjs`
+
+</details>
 
 ---
 
@@ -340,8 +297,11 @@ For detailed information about secret usage patterns, see:
 
 ## Notes
 
+- **Report Formatting**: Use h3 (`###`) or lower for all headers in your report. Never use h1 (`#`) or h2 (`##`) — these are reserved for the issue title. Wrap long sections in `<details><summary><b>Section Name</b></summary>` tags to improve readability.
 - Focus on **trends and changes** rather than static inventory
 - Highlight **security concerns** prominently
 - Keep the report **concise but comprehensive**
 - Use **tables and formatting** for readability
 - Include **actionable recommendations**
+
+{{#runtime-import shared/noop-reminder.md}}

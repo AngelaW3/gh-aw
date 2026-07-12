@@ -3,342 +3,358 @@
 package sliceutil
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 )
 
-func TestContains(t *testing.T) {
+// Additional edge case tests for better coverage
+
+func TestFilter(t *testing.T) {
+	tests := []struct {
+		name      string
+		slice     []string
+		predicate func(string) bool
+		expected  []string
+	}{
+		{
+			name:      "nil slice returns empty slice",
+			slice:     nil,
+			predicate: func(s string) bool { return len(s) > 3 },
+			expected:  []string{},
+		},
+		{
+			name:      "empty slice returns empty slice",
+			slice:     []string{},
+			predicate: func(s string) bool { return len(s) > 3 },
+			expected:  []string{},
+		},
+		{
+			name:      "no elements match predicate",
+			slice:     []string{"a", "b", "c"},
+			predicate: func(s string) bool { return len(s) > 3 },
+			expected:  []string{},
+		},
+		{
+			name:      "some elements match predicate",
+			slice:     []string{"apple", "fig", "banana", "kiwi"},
+			predicate: func(s string) bool { return len(s) > 3 },
+			expected:  []string{"apple", "banana", "kiwi"},
+		},
+		{
+			name:      "all elements match predicate",
+			slice:     []string{"apple", "banana", "cherry"},
+			predicate: func(s string) bool { return len(s) > 3 },
+			expected:  []string{"apple", "banana", "cherry"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := Filter(tt.slice, tt.predicate)
+			assert.Equal(t, tt.expected, result,
+				"Filter should return correct elements for slice %v", tt.slice)
+		})
+	}
+}
+
+func TestMap(t *testing.T) {
+	tests := []struct {
+		name      string
+		slice     []string
+		transform func(string) int
+		expected  []int
+	}{
+		{
+			name:      "nil slice returns empty slice",
+			slice:     nil,
+			transform: func(s string) int { return len(s) },
+			expected:  []int{},
+		},
+		{
+			name:      "empty slice returns empty slice",
+			slice:     []string{},
+			transform: func(s string) int { return len(s) },
+			expected:  []int{},
+		},
+		{
+			name:      "transforms each element",
+			slice:     []string{"apple", "fig", "banana"},
+			transform: func(s string) int { return len(s) },
+			expected:  []int{5, 3, 6},
+		},
+		{
+			name:      "single element",
+			slice:     []string{"hello"},
+			transform: func(s string) int { return len(s) },
+			expected:  []int{5},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := Map(tt.slice, tt.transform)
+			assert.Equal(t, tt.expected, result,
+				"Map should transform all elements in slice %v", tt.slice)
+		})
+	}
+}
+
+func TestDeduplicate(t *testing.T) {
 	tests := []struct {
 		name     string
 		slice    []string
-		item     string
-		expected bool
+		expected []string
 	}{
 		{
-			name:     "item exists in slice",
-			slice:    []string{"apple", "banana", "cherry"},
-			item:     "banana",
-			expected: true,
-		},
-		{
-			name:     "item does not exist in slice",
-			slice:    []string{"apple", "banana", "cherry"},
-			item:     "grape",
-			expected: false,
-		},
-		{
-			name:     "empty slice",
-			slice:    []string{},
-			item:     "apple",
-			expected: false,
-		},
-		{
-			name:     "nil slice",
+			name:     "nil slice returns empty slice",
 			slice:    nil,
-			item:     "apple",
-			expected: false,
+			expected: []string{},
 		},
 		{
-			name:     "empty string item exists",
-			slice:    []string{"", "apple", "banana"},
-			item:     "",
-			expected: true,
+			name:     "empty slice returns empty slice",
+			slice:    []string{},
+			expected: []string{},
 		},
 		{
-			name:     "empty string item does not exist",
-			slice:    []string{"apple", "banana"},
-			item:     "",
-			expected: false,
+			name:     "no duplicates returns same elements in order",
+			slice:    []string{"apple", "banana", "cherry"},
+			expected: []string{"apple", "banana", "cherry"},
+		},
+		{
+			name:     "partial duplicates removed preserving first occurrence order",
+			slice:    []string{"apple", "banana", "apple", "cherry", "banana"},
+			expected: []string{"apple", "banana", "cherry"},
+		},
+		{
+			name:     "all duplicates returns single element",
+			slice:    []string{"apple", "apple", "apple"},
+			expected: []string{"apple"},
+		},
+		{
+			name:     "single element",
+			slice:    []string{"apple"},
+			expected: []string{"apple"},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := Contains(tt.slice, tt.item)
+			result := Deduplicate(tt.slice)
 			assert.Equal(t, tt.expected, result,
-				"Contains should return correct value for slice %v and item %q", tt.slice, tt.item)
+				"Deduplicate should remove duplicates from slice %v", tt.slice)
 		})
 	}
 }
 
-func TestContainsAny(t *testing.T) {
+func TestMapKeys(t *testing.T) {
+	t.Run("nil map returns empty slice", func(t *testing.T) {
+		result := MapKeys[string, int](nil)
+		assert.Empty(t, result, "MapKeys should return empty slice for nil map")
+	})
+
+	t.Run("empty map returns empty slice", func(t *testing.T) {
+		result := MapKeys(map[string]int{})
+		assert.Empty(t, result, "MapKeys should return empty slice for empty map")
+	})
+
+	t.Run("returns all keys in any order", func(t *testing.T) {
+		m := map[string]int{"apple": 1, "banana": 2, "cherry": 3}
+		result := MapKeys(m)
+		assert.ElementsMatch(t, []string{"apple", "banana", "cherry"}, result,
+			"MapKeys should return all keys from map")
+	})
+
+	t.Run("single entry map", func(t *testing.T) {
+		m := map[string]struct{}{"only": {}}
+		result := MapKeys(m)
+		assert.Equal(t, []string{"only"}, result,
+			"MapKeys should return the single key from a one-entry map")
+	})
+}
+
+func TestFilterMapKeys(t *testing.T) {
+	t.Run("nil map returns empty slice", func(t *testing.T) {
+		result := FilterMapKeys[string, int](nil, func(k string, v int) bool { return true })
+		assert.Empty(t, result, "FilterMapKeys should return empty slice for nil map")
+	})
+
+	t.Run("empty map returns empty slice", func(t *testing.T) {
+		result := FilterMapKeys(map[string]int{}, func(k string, v int) bool { return true })
+		assert.Empty(t, result, "FilterMapKeys should return empty slice for empty map")
+	})
+
+	t.Run("no keys match predicate", func(t *testing.T) {
+		m := map[string]int{"apple": 1, "banana": 2}
+		result := FilterMapKeys(m, func(k string, v int) bool { return v > 10 })
+		assert.Empty(t, result, "FilterMapKeys should return empty slice when no keys match")
+	})
+
+	t.Run("some keys match predicate", func(t *testing.T) {
+		m := map[string]int{"apple": 5, "banana": 2, "cherry": 8}
+		result := FilterMapKeys(m, func(k string, v int) bool { return v > 4 })
+		assert.ElementsMatch(t, []string{"apple", "cherry"}, result,
+			"FilterMapKeys should return only keys whose values match the predicate")
+	})
+
+	t.Run("all keys match predicate", func(t *testing.T) {
+		m := map[string]int{"apple": 5, "banana": 7, "cherry": 9}
+		result := FilterMapKeys(m, func(k string, v int) bool { return v > 0 })
+		assert.ElementsMatch(t, []string{"apple", "banana", "cherry"}, result,
+			"FilterMapKeys should return all keys when all match the predicate")
+	})
+
+	t.Run("predicate uses key value", func(t *testing.T) {
+		m := map[string]int{"keep-me": 1, "skip-me": 2, "keep-too": 3}
+		result := FilterMapKeys(m, func(k string, v int) bool { return strings.HasPrefix(k, "keep") })
+		assert.ElementsMatch(t, []string{"keep-me", "keep-too"}, result,
+			"FilterMapKeys should support predicates that filter on key names")
+	})
+}
+
+func TestAny(t *testing.T) {
 	tests := []struct {
-		name       string
-		s          string
-		substrings []string
-		expected   bool
+		name      string
+		slice     []int
+		predicate func(int) bool
+		expected  bool
 	}{
 		{
-			name:       "contains first substring",
-			s:          "hello world",
-			substrings: []string{"hello", "goodbye"},
-			expected:   true,
+			name:      "at least one element matches",
+			slice:     []int{1, 2, 3, 4, 5},
+			predicate: func(x int) bool { return x > 3 },
+			expected:  true,
 		},
 		{
-			name:       "contains second substring",
-			s:          "hello world",
-			substrings: []string{"goodbye", "world"},
-			expected:   true,
+			name:      "no element matches",
+			slice:     []int{1, 2, 3},
+			predicate: func(x int) bool { return x > 10 },
+			expected:  false,
 		},
 		{
-			name:       "contains no substrings",
-			s:          "hello world",
-			substrings: []string{"goodbye", "farewell"},
-			expected:   false,
+			name:      "empty slice returns false",
+			slice:     []int{},
+			predicate: func(x int) bool { return true },
+			expected:  false,
 		},
 		{
-			name:       "empty substrings",
-			s:          "hello world",
-			substrings: []string{},
-			expected:   false,
+			name:      "nil slice returns false",
+			slice:     nil,
+			predicate: func(x int) bool { return true },
+			expected:  false,
 		},
 		{
-			name:       "empty string",
-			s:          "",
-			substrings: []string{"hello"},
-			expected:   false,
+			name:      "single element matches",
+			slice:     []int{42},
+			predicate: func(x int) bool { return x == 42 },
+			expected:  true,
 		},
 		{
-			name:       "contains empty substring",
-			s:          "hello world",
-			substrings: []string{""},
-			expected:   true,
+			name:      "single element does not match",
+			slice:     []int{42},
+			predicate: func(x int) bool { return x == 0 },
+			expected:  false,
 		},
 		{
-			name:       "multiple matches",
-			s:          "Docker images are being downloaded",
-			substrings: []string{"downloading", "retry"},
-			expected:   false,
-		},
-		{
-			name:       "match found",
-			s:          "downloading images",
-			substrings: []string{"downloading", "retry"},
-			expected:   true,
+			name:      "all elements match",
+			slice:     []int{2, 4, 6, 8},
+			predicate: func(x int) bool { return x%2 == 0 },
+			expected:  true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := ContainsAny(tt.s, tt.substrings...)
+			result := Any(tt.slice, tt.predicate)
 			assert.Equal(t, tt.expected, result,
-				"ContainsAny should return correct value for string %q and substrings %v", tt.s, tt.substrings)
+				"Any should return %v for slice %v", tt.expected, tt.slice)
 		})
 	}
 }
 
-func TestContainsIgnoreCase(t *testing.T) {
-	tests := []struct {
-		name     string
-		s        string
-		substr   string
-		expected bool
-	}{
-		{
-			name:     "exact match",
-			s:        "Hello World",
-			substr:   "Hello",
-			expected: true,
-		},
-		{
-			name:     "case insensitive match",
-			s:        "Hello World",
-			substr:   "hello",
-			expected: true,
-		},
-		{
-			name:     "case insensitive match uppercase",
-			s:        "hello world",
-			substr:   "WORLD",
-			expected: true,
-		},
-		{
-			name:     "no match",
-			s:        "Hello World",
-			substr:   "goodbye",
-			expected: false,
-		},
-		{
-			name:     "empty substring",
-			s:        "Hello World",
-			substr:   "",
-			expected: true,
-		},
-		{
-			name:     "empty string",
-			s:        "",
-			substr:   "hello",
-			expected: false,
-		},
-		{
-			name:     "both empty",
-			s:        "",
-			substr:   "",
-			expected: true,
-		},
-		{
-			name:     "mixed case substring in mixed case string",
-			s:        "GitHub Actions Workflow",
-			substr:   "actions",
-			expected: true,
-		},
-	}
+func TestAny_Strings(t *testing.T) {
+	secrets := map[string]bool{"SECRET_A": true, "SECRET_B": false}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := ContainsIgnoreCase(tt.s, tt.substr)
-			assert.Equal(t, tt.expected, result,
-				"ContainsIgnoreCase should return correct value for string %q and substring %q", tt.s, tt.substr)
-		})
-	}
+	// Mirrors the pattern used in engine_secrets.go
+	exists := Any([]string{"SECRET_A", "SECRET_C"}, func(alt string) bool {
+		return secrets[alt]
+	})
+	assert.True(t, exists, "Any should return true when one alternative secret exists")
+
+	notExists := Any([]string{"SECRET_C", "SECRET_D"}, func(alt string) bool {
+		return secrets[alt]
+	})
+	assert.False(t, notExists, "Any should return false when no alternative secret exists")
 }
 
-func BenchmarkContains(b *testing.B) {
-	slice := []string{"apple", "banana", "cherry", "date", "elderberry"}
-	for i := 0; i < b.N; i++ {
-		Contains(slice, "cherry")
-	}
+func TestAny_StopsEarly(t *testing.T) {
+	callCount := 0
+	slice := []int{1, 2, 3, 4, 5}
+	Any(slice, func(x int) bool {
+		callCount++
+		return x == 2 // matches at index 1
+	})
+	assert.Equal(t, 2, callCount, "Any should stop evaluating after first match")
 }
 
-func BenchmarkContainsAny(b *testing.B) {
-	s := "hello world from the testing framework"
-	substrings := []string{"goodbye", "world", "farewell"}
-	for i := 0; i < b.N; i++ {
-		ContainsAny(s, substrings...)
-	}
-}
-
-func BenchmarkContainsIgnoreCase(b *testing.B) {
-	s := "Hello World From The Testing Framework"
-	substr := "world"
-	for i := 0; i < b.N; i++ {
-		ContainsIgnoreCase(s, substr)
-	}
-}
-
-// Additional edge case tests for better coverage
-
-func TestContains_LargeSlice(t *testing.T) {
-	// Test with a large slice
-	largeSlice := make([]string, 1000)
-	for i := 0; i < 1000; i++ {
-		largeSlice[i] = string(rune('a' + i%26))
-	}
-
-	// Item at beginning
-	assert.True(t, Contains(largeSlice, "a"), "should find 'a' at beginning of large slice")
-
-	// Item at end
-	assert.True(t, Contains(largeSlice, string(rune('a'+999%26))), "should find item at end of large slice")
-
-	// Item not in slice
-	assert.False(t, Contains(largeSlice, "not-present"), "should not find non-existent item in large slice")
-}
-
-func TestContains_SingleElement(t *testing.T) {
-	slice := []string{"single"}
-
-	assert.True(t, Contains(slice, "single"), "should find item in single-element slice")
-	assert.False(t, Contains(slice, "other"), "should not find different item in single-element slice")
-}
-
-func TestContainsAny_MultipleMatches(t *testing.T) {
-	s := "The quick brown fox jumps over the lazy dog"
-
-	// Multiple substrings that match
-	assert.True(t, ContainsAny(s, "quick", "lazy"), "should find at least one matching substring")
-
-	// First one matches
-	assert.True(t, ContainsAny(s, "quick", "missing", "absent"), "should find first matching substring")
-
-	// Last one matches
-	assert.True(t, ContainsAny(s, "missing", "absent", "dog"), "should find last matching substring")
-}
-
-func TestContainsAny_NilSubstrings(t *testing.T) {
-	s := "test string"
-
-	// Nil substrings should return false
-	assert.False(t, ContainsAny(s, nil...), "should return false for nil substrings")
-}
-
-func TestContainsIgnoreCase_Unicode(t *testing.T) {
+func TestMergeUnique(t *testing.T) {
 	tests := []struct {
 		name     string
-		s        string
-		substr   string
-		expected bool
+		base     []string
+		extra    []string
+		expected []string
 	}{
 		{
-			name:     "unicode characters",
-			s:        "Café España",
-			substr:   "café",
-			expected: true,
+			name:     "deduplicates base and extra preserving first seen order",
+			base:     []string{"a", "b", "a"},
+			extra:    []string{"b", "c", "a", "d"},
+			expected: []string{"a", "b", "c", "d"},
 		},
 		{
-			name:     "unicode uppercase",
-			s:        "café españa",
-			substr:   "CAFÉ",
-			expected: true,
-		},
-		{
-			name:     "emoji in string",
-			s:        "Hello 👋 World",
-			substr:   "👋",
-			expected: true,
-		},
-		{
-			name:     "special characters",
-			s:        "test@example.com",
-			substr:   "EXAMPLE",
-			expected: true,
+			name:     "nil base with extra values",
+			base:     nil,
+			extra:    []string{"x", "x", "y"},
+			expected: []string{"x", "y"},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := ContainsIgnoreCase(tt.s, tt.substr)
-			assert.Equal(t, tt.expected, result,
-				"ContainsIgnoreCase should return correct value for string %q and substring %q", tt.s, tt.substr)
+			result := MergeUnique(tt.base, tt.extra...)
+			assert.Equal(t, tt.expected, result, "MergeUnique should return deduplicated merged slice")
 		})
 	}
 }
 
-func TestContainsIgnoreCase_PartialMatch(t *testing.T) {
-	s := "GitHub Actions Workflow"
-
-	// Should find partial matches
-	assert.True(t, ContainsIgnoreCase(s, "hub"), "should find partial match 'hub' in 'GitHub'")
-	assert.True(t, ContainsIgnoreCase(s, "WORK"), "should find partial match 'WORK' in 'Workflow'")
-	assert.True(t, ContainsIgnoreCase(s, "actions workflow"), "should find multi-word partial match")
-}
-
-func TestContains_Duplicates(t *testing.T) {
-	// Slice with duplicate values
-	slice := []string{"apple", "banana", "apple", "cherry", "apple"}
-
-	assert.True(t, Contains(slice, "apple"), "should find 'apple' in slice with duplicates")
-
-	// Should still return true on first match
-	count := 0
-	for _, item := range slice {
-		if item == "apple" {
-			count++
-		}
+func TestExclude(t *testing.T) {
+	tests := []struct {
+		name     string
+		base     []string
+		exclude  []string
+		expected []string
+	}{
+		{
+			name:     "excludes matching values while preserving order",
+			base:     []string{"a", "b", "c", "b"},
+			exclude:  []string{"b"},
+			expected: []string{"a", "c"},
+		},
+		{
+			name:     "no excludes returns cloned slice",
+			base:     []string{"a", "b"},
+			exclude:  nil,
+			expected: []string{"a", "b"},
+		},
 	}
-	assert.Equal(t, 3, count, "should count all occurrences of duplicate item")
-}
 
-func TestContainsAny_OrderMatters(t *testing.T) {
-	s := "test string with multiple words"
-
-	// Test that function returns on first match (short-circuit behavior)
-	// Both should find a match, order shouldn't affect result
-	result1 := ContainsAny(s, "string", "words")
-	result2 := ContainsAny(s, "words", "string")
-
-	assert.Equal(t, result1, result2, "should return same result regardless of substring order")
-	assert.True(t, result1, "should find matches in first ordering")
-	assert.True(t, result2, "should find matches in second ordering")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := Exclude(tt.base, tt.exclude...)
+			assert.Equal(t, tt.expected, result, "Exclude should remove excluded elements")
+			if len(tt.exclude) == 0 && len(tt.base) > 0 {
+				assert.NotSame(t, &tt.base[0], &result[0], "Exclude should always return a fresh slice copy")
+			}
+		})
+	}
 }

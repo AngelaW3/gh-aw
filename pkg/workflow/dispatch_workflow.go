@@ -9,8 +9,12 @@ var dispatchWorkflowLog = logger.New("workflow:dispatch_workflow")
 // DispatchWorkflowConfig holds configuration for dispatching workflows from agent output
 type DispatchWorkflowConfig struct {
 	BaseSafeOutputConfig `yaml:",inline"`
-	Workflows            []string          `yaml:"workflows,omitempty"`      // List of workflow names (without .md extension) to allow dispatching
-	WorkflowFiles        map[string]string `yaml:"workflow_files,omitempty"` // Map of workflow name to file extension (.lock.yml or .yml) - populated at compile time
+	Workflows            []string          `yaml:"workflows,omitempty"`            // List of workflow names (without .md extension) to allow dispatching
+	WorkflowFiles        map[string]string `yaml:"workflow_files,omitempty"`       // Map of workflow name to file extension (.lock.yml or .yml) - populated at compile time
+	AwContextWorkflows   []string          `yaml:"aw_context_workflows,omitempty"` // Workflows that declare aw_context in workflow_dispatch.inputs - populated at compile time
+	TargetRepoSlug       string            `yaml:"target-repo,omitempty"`          // Target repository for cross-repo dispatch (owner/repo or GitHub Actions expression)
+	AllowedRepos         []string          `yaml:"allowed-repos,omitempty"`        // Allowlist for cross-repository dispatch targets
+	TargetRef            string            `yaml:"target-ref,omitempty"`           // Target ref for cross-repo dispatch; overrides the caller's GITHUB_REF
 }
 
 // parseDispatchWorkflowConfig handles dispatch-workflow configuration
@@ -28,7 +32,7 @@ func (c *Compiler) parseDispatchWorkflowConfig(outputMap map[string]any) *Dispat
 				}
 			}
 			// Set default max to 1
-			dispatchWorkflowConfig.Max = 1
+			dispatchWorkflowConfig.Max = defaultIntStr(1)
 			return dispatchWorkflowConfig
 		}
 
@@ -50,13 +54,22 @@ func (c *Compiler) parseDispatchWorkflowConfig(outputMap map[string]any) *Dispat
 			// Parse common base fields with default max of 1
 			c.parseBaseSafeOutputConfig(configMap, &dispatchWorkflowConfig.BaseSafeOutputConfig, 1)
 
-			// Cap max at 50 (absolute maximum allowed)
-			if dispatchWorkflowConfig.Max > 50 {
-				dispatchWorkflowLog.Printf("Max value %d exceeds limit, capping at 50", dispatchWorkflowConfig.Max)
-				dispatchWorkflowConfig.Max = 50
+			// Parse target-ref (optional ref for cross-repo dispatch)
+			if targetRef, ok := configMap["target-ref"].(string); ok && targetRef != "" {
+				dispatchWorkflowConfig.TargetRef = targetRef
 			}
 
-			dispatchWorkflowLog.Printf("Parsed dispatch-workflow config: max=%d, workflows=%v",
+			// Parse target-repo (optional cross-repo dispatch target)
+			dispatchWorkflowConfig.TargetRepoSlug = extractStringFromMap(configMap, "target-repo", dispatchWorkflowLog)
+			dispatchWorkflowConfig.AllowedRepos = ParseStringArrayOrExprFromConfig(configMap, "allowed-repos", dispatchWorkflowLog)
+
+			// Cap max at 50 (absolute maximum allowed) – only for literal integer values
+			if maxVal := templatableIntValue(dispatchWorkflowConfig.Max); maxVal > 50 {
+				dispatchWorkflowLog.Printf("Max value %d exceeds limit, capping at 50", maxVal)
+				dispatchWorkflowConfig.Max = defaultIntStr(50)
+			}
+
+			dispatchWorkflowLog.Printf("Parsed dispatch-workflow config: max=%v, workflows=%v",
 				dispatchWorkflowConfig.Max, dispatchWorkflowConfig.Workflows)
 			return dispatchWorkflowConfig
 		}

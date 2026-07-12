@@ -2,6 +2,8 @@ package workflow
 
 import (
 	"fmt"
+	"maps"
+	"sort"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
@@ -27,11 +29,6 @@ type SafeJobConfig struct {
 	Inputs      map[string]*InputDefinition `yaml:"inputs,omitempty"`
 	GitHubToken string                      `yaml:"github-token,omitempty"`
 	Output      string                      `yaml:"output,omitempty"`
-}
-
-// HasSafeJobsEnabled checks if any safe-jobs are enabled at the top level
-func HasSafeJobsEnabled(safeJobs map[string]*SafeJobConfig) bool {
-	return len(safeJobs) > 0
 }
 
 // parseSafeJobsConfig parses safe-jobs configuration from a jobs map.
@@ -67,9 +64,11 @@ func (c *Compiler) parseSafeJobsConfig(jobsMap map[string]any) map[string]*SafeJ
 			}
 		}
 
-		// Parse runs-on
+		// Parse runs-on (also accept "runner" as alias)
 		if runsOn, exists := jobConfig["runs-on"]; exists {
 			safeJob.RunsOn = runsOn
+		} else if runner, exists := jobConfig["runner"]; exists {
+			safeJob.RunsOn = runner
 		}
 
 		// Parse if condition
@@ -130,10 +129,14 @@ func (c *Compiler) parseSafeJobsConfig(jobsMap map[string]any) map[string]*SafeJ
 			}
 		}
 
-		// Parse output
+		// Parse output (also accept "agent-output" as alias)
 		if output, exists := jobConfig["output"]; exists {
 			if outputStr, ok := output.(string); ok {
 				safeJob.Output = outputStr
+			}
+		} else if agentOutput, exists := jobConfig["agent-output"]; exists {
+			if agentOutputStr, ok := agentOutput.(string); ok {
+				safeJob.Output = agentOutputStr
 			}
 		}
 
@@ -159,12 +162,29 @@ func (c *Compiler) buildSafeJobs(data *WorkflowData, threatDetectionEnabled bool
 
 	safeJobsLog.Printf("Building %d safe-jobs, threatDetectionEnabled=%v", len(data.SafeOutputs.Jobs), threatDetectionEnabled)
 	var safeJobNames []string
-	for jobName, jobConfig := range data.SafeOutputs.Jobs {
-		// Normalize job name to use underscores for consistency
-		normalizedJobName := stringutil.NormalizeSafeOutputIdentifier(jobName)
+
+	// Collect normalized names and a config lookup map, then sort by normalized name.
+	// Sorting on the normalized form (rather than the raw key) guarantees that the
+	// returned safeJobNames slice and the conclusion job's needs: list are ordered
+	// consistently with the names that appear in the compiled YAML, even when raw
+	// names contain characters (e.g. '.', '-') that normalize differently from '_'.
+	type safeJobEntry struct {
+		normalizedName string
+		config         *SafeJobConfig
+	}
+	entries := make([]safeJobEntry, 0, len(data.SafeOutputs.Jobs))
+	for rawName, cfg := range data.SafeOutputs.Jobs {
+		entries = append(entries, safeJobEntry{stringutil.NormalizeSafeOutputIdentifier(rawName), cfg})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].normalizedName < entries[j].normalizedName })
+
+	for _, entry := range entries {
+		jobConfig := entry.config
+		normalizedJobName := entry.normalizedName
 
 		job := &Job{
-			Name: normalizedJobName,
+			Name:        normalizedJobName,
+			Environment: c.indentYAMLLines(resolveSafeOutputsEnvironment(data), "    "),
 		}
 
 		// Set custom job name if specified
@@ -172,8 +192,11 @@ func (c *Compiler) buildSafeJobs(data *WorkflowData, threatDetectionEnabled bool
 			job.DisplayName = jobConfig.Name
 		}
 
-		// Safe-jobs should depend on agent job (always) AND detection job (if enabled)
+		// Safe-jobs depend on agent job
 		job.Needs = append(job.Needs, string(constants.AgentJobName))
+
+		// When threat detection is enabled, safe-jobs also depend on the detection job
+		// so that the condition can gate on needs.detection.result == 'success'
 		if threatDetectionEnabled {
 			job.Needs = append(job.Needs, string(constants.DetectionJobName))
 		}
@@ -184,17 +207,17 @@ func (c *Compiler) buildSafeJobs(data *WorkflowData, threatDetectionEnabled bool
 		// Set runs-on
 		if jobConfig.RunsOn != nil {
 			if runsOnStr, ok := jobConfig.RunsOn.(string); ok {
-				job.RunsOn = fmt.Sprintf("runs-on: %s", runsOnStr)
+				job.RunsOn = "runs-on: " + runsOnStr
 			} else if runsOnList, ok := jobConfig.RunsOn.([]any); ok {
 				// Handle array format
 				var runsOnItems []string
 				for _, item := range runsOnList {
 					if itemStr, ok := item.(string); ok {
-						runsOnItems = append(runsOnItems, fmt.Sprintf("      - %s", itemStr))
+						runsOnItems = append(runsOnItems, "      - "+itemStr)
 					}
 				}
 				if len(runsOnItems) > 0 {
-					job.RunsOn = fmt.Sprintf("runs-on:\n%s", strings.Join(runsOnItems, "\n"))
+					job.RunsOn = "runs-on:\n" + strings.Join(runsOnItems, "\n")
 				}
 			}
 		} else {
@@ -206,62 +229,83 @@ func (c *Compiler) buildSafeJobs(data *WorkflowData, threatDetectionEnabled bool
 		// Use normalized job name to match the underscore format in output_types
 		safeOutputCondition := BuildSafeOutputType(normalizedJobName) // min=0 means check for the tool in output_types
 
+		// When detection is expression-controlled the detection job may be skipped at runtime.
+		// Wrap the condition with always() + detection-passed so the safe-job still runs when
+		// the caller disabled threat detection for this invocation via the expression.
+		baseCondition := safeOutputCondition
+		if IsConditionalDetection(data.SafeOutputs) {
+			baseCondition = BuildAnd(
+				BuildAnd(BuildFunctionCall("always"), safeOutputCondition),
+				buildDetectionPassedCondition(),
+			)
+		}
+
 		if jobConfig.If != "" {
-			// If user provided a custom condition, combine it with the safe output type check
+			// If user provided a custom condition, combine it with the base condition
 			userConditionStr := c.extractExpressionFromIfString(jobConfig.If)
 			userCondition := &ExpressionNode{Expression: userConditionStr}
-			job.If = BuildAnd(safeOutputCondition, userCondition).Render()
+			job.If = RenderCondition(BuildAnd(baseCondition, userCondition))
 		} else {
-			// Otherwise, just use the safe output type check
-			job.If = safeOutputCondition.Render()
+			job.If = RenderCondition(baseCondition)
 		}
 
 		// Build job steps
 		var steps []string
 
-		// Add step to download agent output artifact using shared helper
+		// Add step to download agent output artifact using shared helper.
+		// In workflow_call context, use the per-invocation prefix to avoid artifact name clashes.
+		// Safe-jobs depend on the agent job, so the prefix comes from needs.agent.outputs.
+		agentArtifactPrefix := artifactPrefixExprForAgentDownstreamJob(data)
 		downloadSteps := buildArtifactDownloadSteps(ArtifactDownloadConfig{
-			ArtifactName: constants.AgentOutputArtifactName,
-			DownloadPath: "/opt/gh-aw/safe-jobs/",
+			ArtifactName: agentArtifactPrefix + constants.AgentArtifactName,
+			DownloadPath: SafeJobsDownloadDirExpr,
 			SetupEnvStep: false, // We'll handle env vars separately to add job-specific ones
 			StepName:     "Download agent output artifact",
-		})
+		}, c.getActionPin)
 		steps = append(steps, downloadSteps...)
 
 		// the download artifacts always creates a folder, then unpacks in that folder
-		agentOutputArtifactFilename := fmt.Sprintf("/opt/gh-aw/safe-jobs/%s", constants.AgentOutputFilename)
 
-		// Add environment variables step with GH_AW_AGENT_OUTPUT and job-specific env vars
-		steps = append(steps, "      - name: Setup Safe Job Environment Variables\n")
-		steps = append(steps, "        run: |\n")
-		steps = append(steps, "          find \"/opt/gh-aw/safe-jobs/\" -type f -print\n")
-		// Configure GH_AW_AGENT_OUTPUT to point to downloaded artifact file
-		steps = append(steps, fmt.Sprintf("          echo \"GH_AW_AGENT_OUTPUT=%s\" >> \"$GITHUB_ENV\"\n", agentOutputArtifactFilename))
-
-		// Add job-specific environment variables
-		if jobConfig.Env != nil {
-			for key, value := range jobConfig.Env {
-				steps = append(steps, fmt.Sprintf("          echo \"%s=%s\" >> \"$GITHUB_ENV\"\n", key, value))
-			}
-		}
-
-		// Add custom steps from the job configuration
+		// Add custom steps from the job configuration, injecting env vars directly so
+		// user steps can access GH_AW_AGENT_OUTPUT and all job-specific env vars.
 		if len(jobConfig.Steps) > 0 {
+			// GH_AW_AGENT_OUTPUT uses the runner.temp Actions expression so the path is
+			// resolved by the runner without requiring a $GITHUB_OUTPUT write.
+			setupEnvVars := map[string]string{
+				"GH_AW_AGENT_OUTPUT": SafeJobsDownloadDirExpr + constants.AgentOutputFilename,
+			}
+			// All job-specific env vars (literal or expression-based) are injected with
+			// their original values. Nothing goes through $GITHUB_OUTPUT.
+			maps.Copy(setupEnvVars, jobConfig.Env)
 			for _, step := range jobConfig.Steps {
 				if stepMap, ok := step.(map[string]any); ok {
 					// Convert to typed step for action pinning
 					typedStep, err := MapToStep(stepMap)
 					if err != nil {
-						return nil, fmt.Errorf("failed to convert step to typed step for safe job %s: %w", jobName, err)
+						return nil, fmt.Errorf("failed to convert step to typed step for safe job %s: %w", normalizedJobName, err)
+					}
+
+					// Inject setup env vars so user steps can access GH_AW_AGENT_OUTPUT
+					// and job-specific env vars (previously available via GITHUB_ENV).
+					if typedStep.Env == nil {
+						typedStep.Env = make(map[string]string)
+					}
+					for k, v := range setupEnvVars {
+						if _, exists := typedStep.Env[k]; !exists {
+							typedStep.Env[k] = v
+						}
 					}
 
 					// Apply action pinning using type-safe version
-					pinnedStep := ApplyActionPinToTypedStep(typedStep, data)
+					pinnedStep, err := applyActionPinToTypedStep(typedStep, data)
+					if err != nil {
+						return nil, fmt.Errorf("failed to pin action for step in safe job %s: %w", normalizedJobName, err)
+					}
 
 					// Convert back to map for YAML generation
-					stepYAML, err := c.convertStepToYAML(pinnedStep.ToMap())
+					stepYAML, err := ConvertStepToYAML(pinnedStep.ToMap())
 					if err != nil {
-						return nil, fmt.Errorf("failed to convert step to YAML for safe job %s: %w", jobName, err)
+						return nil, fmt.Errorf("failed to convert step to YAML for safe job %s: %w", normalizedJobName, err)
 					}
 					steps = append(steps, stepYAML)
 				}
@@ -283,7 +327,7 @@ func (c *Compiler) buildSafeJobs(data *WorkflowData, threatDetectionEnabled bool
 		// Add the job to the job manager
 		if err := c.jobManager.AddJob(job); err != nil {
 			safeJobsLog.Printf("Failed to add safe-job %s: %v", normalizedJobName, err)
-			return nil, fmt.Errorf("failed to add safe job %s: %w", jobName, err)
+			return nil, fmt.Errorf("failed to add safe job %s: %w", normalizedJobName, err)
 		}
 		safeJobsLog.Printf("Created safe-job: %s with %d dependencies and %d steps", normalizedJobName, len(job.Needs), len(job.Steps))
 		safeJobNames = append(safeJobNames, normalizedJobName)
@@ -301,7 +345,7 @@ func extractSafeJobsFromFrontmatter(frontmatter map[string]any) map[string]*Safe
 		if safeOutputsMap, ok := safeOutputs.(map[string]any); ok {
 			if jobs, exists := safeOutputsMap["jobs"]; exists {
 				if jobsMap, ok := jobs.(map[string]any); ok {
-					c := &Compiler{} // Create a temporary compiler instance for parsing
+					c := NewCompiler() // Create a temporary compiler instance for parsing
 					return c.parseSafeJobsConfig(jobsMap)
 				}
 			}
@@ -324,9 +368,7 @@ func mergeSafeJobs(base map[string]*SafeJobConfig, additional map[string]*SafeJo
 	result := make(map[string]*SafeJobConfig)
 
 	// Copy base safe-jobs
-	for name, config := range base {
-		result[name] = config
-	}
+	maps.Copy(result, base)
 
 	// Add additional safe-jobs, checking for conflicts
 	for name, config := range additional {

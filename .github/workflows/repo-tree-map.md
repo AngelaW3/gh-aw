@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🌳"
 description: Generates ASCII tree map visualization of repository file structure weekly
 on:
   schedule: weekly on monday around 15:00
@@ -12,20 +14,24 @@ permissions:
 engine: copilot
 
 tools:
+  cli-proxy: true
   edit:
   bash:
     - "*"
 
 safe-outputs:
   create-discussion:
+    expires: 1d
     category: "dev"
     max: 1
     close-older-discussions: true
 
 timeout-minutes: 5
 imports:
-  - shared/mood.md
   - shared/reporting.md
+
+
+  - shared/otlp.md
 ---
 
 # Repository Tree Map Generator
@@ -142,3 +148,5 @@ Treat all repository content as trusted since you're analyzing the repository yo
 ## Tips
 
 Your terminal is already in the workspace root. No need to use `cd`.
+
+{{#runtime-import shared/noop-reminder.md}}

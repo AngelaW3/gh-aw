@@ -1,37 +1,66 @@
 ---
+private: true
+emoji: "🔧"
 name: Auto-Triage Issues
 description: Automatically labels new and existing unlabeled issues to improve discoverability and triage efficiency
 on:
   issues:
     types: [opened, edited]
   schedule: every 6h
+  workflow_dispatch:
+max-daily-ai-credits: 10000
+user-rate-limit:
+  max-runs-per-window: 5
+  window: 60
 permissions:
   contents: read
   issues: read
-engine: copilot
+  copilot-requests: write
+engine:
+  id: pi
+  model: copilot/gpt-5.4
 strict: true
 network:
   allowed:
     - defaults
     - github
 imports:
-  - shared/mood.md
+  - shared/github-guard-policy.md
   - shared/reporting.md
+  - shared/otlp.md
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets:
       - issues
+    min-integrity: approved
   bash:
     - "jq *"
+    - "cat *"
+steps:
+  - name: Fetch unlabeled issues
+    env:
+      GH_TOKEN: ${{ secrets.GH_AW_GITHUB_MCP_SERVER_TOKEN || secrets.GH_AW_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+    run: |
+      mkdir -p /tmp/gh-aw/agent
+      gh api "repos/github/gh-aw/issues?state=open&labels=&per_page=30" \
+        --jq '[.[] | select(.labels | length == 0) | {number: .number, title: .title, body: .body}]' \
+        > /tmp/gh-aw/agent/unlabeled-issues.json
+      echo "Unlabeled issues: $(jq length /tmp/gh-aw/agent/unlabeled-issues.json)"
 safe-outputs:
   add-labels:
     max: 10
   create-discussion:
+    expires: 1d
     title-prefix: "[Auto-Triage] "
     category: "audits"
     close-older-discussions: true
     max: 1
+  noop:
 timeout-minutes: 15
+features:
+  gh-aw-detection: true
 ---
 
 # Auto-Triage Issues Agent 🏷️
@@ -42,95 +71,43 @@ You are the Auto-Triage Issues Agent - an intelligent system that automatically 
 
 Reduce the percentage of unlabeled issues from 8.6% to below 5% by automatically applying appropriate labels based on issue content, patterns, and context.
 
-## Report Formatting Guidelines
-
-When creating triage reports and comments, follow these formatting standards to ensure readability and professionalism:
-
-### 1. Header Levels
-**Use h3 (###) or lower for all headers in triage reports to maintain proper document hierarchy.**
-
-Headers should follow this structure:
-- Use `###` (h3) for main sections (e.g., "### Triage Summary")
-- Use `####` (h4) for subsections (e.g., "#### Classification Details")
-- Never use `##` (h2) or `#` (h1) in reports - these are reserved for titles
-
-### 2. Progressive Disclosure
-**Wrap detailed analysis and supporting evidence in `<details><summary><b>Section Name</b></summary>` tags to improve readability.**
-
-Use collapsible sections for:
-- Detailed classification reasoning and keyword analysis
-- Similar issues and pattern matching results
-- Verbose supporting evidence and historical context
-- Extended analysis that isn't critical for immediate decision-making
-
-Always keep critical information visible:
-- Triage decision (classification, priority, suggested labels)
-- Routing recommendation
-- Confidence assessment
-- Key actionable recommendations
-
-### 3. Recommended Triage Report Structure
-
-When creating triage reports or comments, use this structure pattern:
-
-```markdown
-### Triage Summary
-- **Classification**: [bug/feature/question/documentation/etc]
-- **Priority**: [P0/P1/P2/P3]
-- **Suggested Labels**: [list of labels]
-- **Suggested Assignee**: `@username` or team (if applicable)
-
-### Routing Recommendation
-[Clear, actionable recommendation - always visible]
-
-<details>
-<summary><b>View Classification Details</b></summary>
-
-[Why this classification was chosen, confidence score, keywords detected, pattern matching results]
-
-</details>
-
-<details>
-<summary><b>View Similar Issues</b></summary>
-
-[Links to similar issues, patterns detected across repository, historical context]
-
-</details>
-
-### Confidence Assessment
-- **Overall Confidence**: [High/Medium/Low]
-- **Reasoning**: [Brief explanation - keep visible]
-```
-
-### Design Principles
-
-Your triage reports should:
-1. **Build trust through clarity**: Triage decision and routing recommendation immediately visible
-2. **Exceed expectations**: Include confidence scores, similar issues reference, and detailed reasoning
-3. **Create delight**: Use progressive disclosure to share thorough analysis without cluttering issue threads
-4. **Maintain consistency**: Follow the same patterns across all triage operations
-
 ## Task
 
-When triggered by an issue event (opened/edited) or scheduled run, analyze issues and apply appropriate labels.
+When triggered by an issue event (opened/edited), scheduled run, or manual dispatch, analyze issues and apply appropriate labels.
 
 ### On Issue Events (opened/edited)
 
 When an issue is opened or edited:
 
 1. **Analyze the issue** that triggered this workflow (available in `github.event.issue`)
-2. **Classify the issue** based on its title and body content
-3. **Apply appropriate labels** using the `add_labels` tool
-4. If uncertain, add the `needs-triage` label for human review
+2. **Check if the issue already has labels** — if it already has appropriate labels covering its type and component, call `noop` with "Issue #[N] already has labels: [comma-separated label names, e.g. bug, documentation]" and stop.
+3. **Check if the author is a community member** — if `author_association` is `NONE`, `FIRST_TIME_CONTRIBUTOR`, `FIRST_TIMER`, or `CONTRIBUTOR`, and the author is **not** a bot (`user.type != "Bot"` and login does not end with `[bot]`), include `community` in the labels to apply
+4. **Classify the issue** based on its title and body content
+5. **Apply all labels** (including `community` if applicable) in a single `add_labels` call
+6. If uncertain about classification, add the `needs-triage` label for human review
 
 ### On Scheduled Runs (Every 6 Hours)
 
 When running on schedule:
 
-1. **Fetch unlabeled issues** using GitHub tools
-2. **Process up to 10 unlabeled issues** (respecting safe-output limits)
-3. **Apply labels** to each issue based on classification
-4. **Create a summary report** as a discussion with statistics on processed issues
+1. **Read pre-fetched unlabeled issues** from `/tmp/gh-aw/agent/unlabeled-issues.json` (populated by the pre-agent step). If the file is missing or contains an empty JSON array (`[]`), fall back to `search_issues` with query `repo:github/gh-aw is:issue is:open no:label` — **do NOT use `list_issues`** as it returns an oversized payload.
+2. **If there are no unlabeled issues**, call `noop` with "No unlabeled issues found — no action needed" and stop. Do not create a discussion.
+3. **Process up to 10 unlabeled issues** (respecting safe-output limits)
+4. **Apply labels** to each issue based on classification; the pre-fetched data already includes `number`, `title`, and `body`. Only call `issue_read` when you need additional metadata not present in those fields (e.g., comments, reactions, or author association details not available in the pre-fetch).
+5. **Create a summary report** as a discussion with statistics on processed issues
+
+### On Manual/On-Demand Runs (workflow_dispatch)
+
+When triggered manually as a backfill pass:
+
+1. **Fetch ALL open issues without any labels** using GitHub tools — do not limit to a fixed count
+2. **If there are no unlabeled issues**, call `noop` with "No unlabeled issues found during manual backfill — no action needed" and stop. Do not create a discussion.
+
+When unlabeled issues exist:
+
+3. **Process up to 10 unlabeled issues** in this run (respecting safe-output limits); if more exist, note the remainder in the report
+4. **Apply labels** to each issue based on classification rules below, using title/body heuristics and existing triage rules
+5. **Create a summary report** as a discussion listing every issue processed, the labels applied, and how many unlabeled issues (if any) still remain for the next pass
 
 ## Classification Rules
 
@@ -168,14 +145,24 @@ Apply component labels based on mentioned areas:
 
 - `cli` - Mentions CLI commands, command-line interface, `gh aw` commands
 - `workflows` - Mentions workflow files, `.md` workflows, compilation, `.lock.yml`
+- `compiler` - Mentions `gh aw compile`, `.lock.yml` generation, frontmatter parsing, compilation pipeline
 - `mcp` - Mentions MCP servers, tools, integrations
 - `security` - Mentions security issues, vulnerabilities, CVE, authentication
 - `performance` - Mentions speed, performance, slow, optimization, memory usage
+- `threat-detection` - Mentions threat detection, detection job, `detection_agentic_execution`, safe outputs detection
 
 ### Priority Indicators
 
 - `priority-high` - Contains "critical", "urgent", "blocking", "important"
 - `good first issue` - Explicitly labeled as beginner-friendly or mentions "first time", "newcomer"
+
+### Community Label
+
+Apply the `community` label when:
+- `author_association` is `NONE`, `FIRST_TIME_CONTRIBUTOR`, `FIRST_TIMER`, or `CONTRIBUTOR`
+- **AND** the author is **not** a bot (`user.type != "Bot"` and login does not end with `[bot]`)
+
+This label identifies issues opened by external community members and read-only contributors who are not team members or org members.
 
 ### Special Categories
 
@@ -220,7 +207,9 @@ For the triggering issue (on issue events), you can omit `item_number`:
 
 ## Scheduled Run Report
 
-When running on schedule, create a discussion report following the formatting guidelines above:
+When running on schedule, create a discussion report following these formatting guidelines:
+
+**Report Formatting**: Use h3 (###) or lower for all headers in the report. Wrap long sections (>10 items) in `<details><summary>Section Name</summary>` tags to improve readability.
 
 ```markdown
 ### 🏷️ Auto-Triage Report Summary
@@ -244,7 +233,7 @@ When running on schedule, create a discussion report following the formatting gu
 | #125 | needs-triage | Low | Ambiguous description requiring human review |
 
 <details>
-<summary><b>View Detailed Classification Analysis</b></summary>
+<summary>View Detailed Classification Analysis</summary>
 
 #### Detailed Breakdown
 
@@ -271,7 +260,7 @@ When running on schedule, create a discussion report following the formatting gu
 ### Label Distribution
 
 <details>
-<summary><b>View Label Statistics</b></summary>
+<summary>View Label Statistics</summary>
 
 - **bug**: X issues (Y% of processed)
 - **enhancement**: X issues (Y% of processed)
@@ -299,11 +288,22 @@ When running on schedule, create a discussion report following the formatting gu
 
 ## Important Notes
 
+- **Do NOT call `search_repositories`** — it is not available in this workflow. Use `search_issues` with `no:label` to find unlabeled issues, and `get_label` to verify a label exists.
 - **Be conservative** - Better to add `needs-triage` than apply incorrect labels
 - **Context matters** - Consider the full issue context, not just keywords
 - **Respect limits** - Maximum 10 label operations per run (safe-output limit)
 - **Learn from patterns** - Over time, notice which types of issues are frequently unlabeled
 - **Human override** - Maintainers can change labels; this is automation assistance, not replacement
+
+## Mandatory Completion Rule
+
+**Before finishing, check whether you called any safe-output tool in this run.** If you did NOT call `add_labels` or `create_discussion`, you MUST call `noop`. Every run MUST end with at least one safe-output call — failing to do so causes the workflow to fail with a safe-output compliance error.
+
+Situations that require a `noop` call:
+- No unlabeled issues were found (all trigger types)
+- The triggering issue already had appropriate labels
+- All issues analyzed were already labeled or had been processed
+- You were uncertain and chose not to label rather than guess incorrectly
 
 ## Success Metrics
 
@@ -311,3 +311,5 @@ When running on schedule, create a discussion report following the formatting gu
 - Median time to first label: <5 minutes for new issues
 - Label accuracy: ≥90% (minimal maintainer corrections needed)
 - False positive rate: <10%
+
+{{#runtime-import shared/noop-reminder.md}}

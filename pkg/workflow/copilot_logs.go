@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 )
 
@@ -49,6 +50,7 @@ func (e *CopilotEngine) parseSessionJSONL(logContent string, verbose bool) (LogM
 	toolCallMap := make(map[string]*ToolCallInfo)
 	var currentSequence []string
 	turns := 0
+	assistantMessageCount := 0 // fallback: count assistant messages when num_turns is absent
 
 	lines := strings.Split(logContent, "\n")
 	foundSessionEntry := false
@@ -78,6 +80,9 @@ func (e *CopilotEngine) parseSessionJSONL(logContent string, verbose bool) (LogM
 			}
 
 		case "assistant":
+			// Each assistant message represents one LLM turn
+			assistantMessageCount++
+
 			// Assistant message with potential tool calls
 			if entry.Message != nil {
 				for _, content := range entry.Message.Content {
@@ -90,7 +95,7 @@ func (e *CopilotEngine) parseSessionJSONL(logContent string, verbose bool) (LogM
 						// Calculate input size
 						inputSize := 0
 						if content.Input != nil {
-							inputJSON, _ := json.Marshal(content.Input)
+							inputJSON, _ := json.Marshal(content.Input) //nolint:jsonmarshalignoredeerror // used only for len() size metric; failure yields len(nil)==0 which is acceptable
 							inputSize = len(inputJSON)
 						}
 
@@ -151,6 +156,14 @@ func (e *CopilotEngine) parseSessionJSONL(logContent string, verbose bool) (LogM
 				}
 			}
 		}
+	}
+
+	// If turns was not set from num_turns (0 or absent), fall back to counting assistant messages.
+	// The Copilot CLI may omit num_turns from the result entry; each assistant message represents
+	// one LLM conversation turn.
+	if turns == 0 && assistantMessageCount > 0 {
+		turns = assistantMessageCount
+		copilotLogsLog.Printf("num_turns not available in result entry, using assistant message count as turns: %d", turns)
 	}
 
 	// If we found no session entries, return false to indicate fallback needed
@@ -227,6 +240,15 @@ func (e *CopilotEngine) ParseLogMetrics(logContent string, verbose bool) LogMetr
 		if strings.Contains(line, "[DEBUG] data:") {
 			inDataBlock = true
 			currentJSONLines = []string{}
+			// Each API response data block represents one LLM conversation turn.
+			// Copilot CLI debug logs don't have "User:"/"Human:" patterns, so we
+			// count turns based on the number of API responses (data blocks).
+			turns++
+			// Save previous sequence before starting new turn
+			if len(currentSequence) > 0 {
+				metrics.ToolSequences = append(metrics.ToolSequences, currentSequence)
+				currentSequence = []string{}
+			}
 			continue
 		}
 
@@ -238,9 +260,9 @@ func (e *CopilotEngine) ParseLogMetrics(logContent string, verbose bool) LogMetr
 			if hasTimestamp {
 				// Strip the timestamp and [DEBUG] prefix to see what remains
 				// Format: "YYYY-MM-DDTHH:MM:SS.sssZ [DEBUG] {json content}"
-				debugIndex := strings.Index(line, "[DEBUG]")
-				if debugIndex != -1 {
-					cleanLine := strings.TrimSpace(line[debugIndex+7:]) // Skip "[DEBUG]"
+				_, after, ok := strings.Cut(line, "[DEBUG]")
+				if ok {
+					cleanLine := strings.TrimSpace(after) // Skip "[DEBUG]"
 
 					// If after stripping, the line starts with JSON characters, it's part of JSON
 					// Otherwise, it's a new log entry and we should end the block
@@ -282,17 +304,10 @@ func (e *CopilotEngine) ParseLogMetrics(logContent string, verbose bool) LogMetr
 			}
 		}
 
-		// Count turns based on interaction patterns (adjust based on actual Copilot CLI output)
-		if strings.Contains(line, "User:") || strings.Contains(line, "Human:") || strings.Contains(line, "Query:") {
-			turns++
-			// Start of a new turn, save previous sequence if any
-			if len(currentSequence) > 0 {
-				metrics.ToolSequences = append(metrics.ToolSequences, currentSequence)
-				currentSequence = []string{}
-			}
-		}
-
-		// Extract tool calls and add to sequence (adjust based on actual Copilot CLI output format)
+		// Extract tool calls and add to sequence and toolCallMap
+		// "Executing tool: <name>" lines confirm tool execution and are used to populate
+		// both the tool sequence and tool call statistics. This handles the common case where
+		// Copilot CLI JSON blocks have empty tool_calls arrays but emit execution log lines.
 		if toolName := e.parseCopilotToolCallsWithSequence(line, toolCallMap); toolName != "" {
 			currentSequence = append(currentSequence, toolName)
 		}
@@ -403,19 +418,29 @@ func (e *CopilotEngine) processToolCalls(toolCalls []any, toolCallMap map[string
 	}
 }
 
-// parseCopilotToolCallsWithSequence extracts tool call information from Copilot CLI log lines and returns tool name
+// parseCopilotToolCallsWithSequence extracts tool call information from Copilot CLI log lines and returns tool name.
+// It also updates toolCallMap with the tool execution count for statistics tracking.
 func (e *CopilotEngine) parseCopilotToolCallsWithSequence(line string, toolCallMap map[string]*ToolCallInfo) string {
-	// This method handles simple tool execution log lines for sequence tracking
-	// Tool size extraction is now handled by extractToolCallSizes which parses JSON
-
 	// Look for "Executing tool:" pattern in Copilot logs
 	if strings.Contains(line, "Executing tool:") {
 		// Extract tool name from "Executing tool: <name>" format
 		parts := strings.Split(line, "Executing tool:")
 		if len(parts) > 1 {
 			toolName := strings.TrimSpace(parts[1])
-			// Return the tool name for sequence tracking
-			// Size information is handled separately by extractToolCallSizes
+			if toolName == "" {
+				return ""
+			}
+			// Update toolCallMap: this captures tool calls from execution log lines.
+			// This is the primary source of tool call data in the Copilot CLI debug log
+			// format, since JSON response blocks often have empty tool_calls arrays.
+			if toolInfo, exists := toolCallMap[toolName]; exists {
+				toolInfo.CallCount++
+			} else {
+				toolCallMap[toolName] = &ToolCallInfo{
+					Name:      toolName,
+					CallCount: 1,
+				}
+			}
 			return toolName
 		}
 	}
@@ -428,74 +453,15 @@ func (e *CopilotEngine) GetLogParserScriptId() string {
 	return "parse_copilot_log"
 }
 
+// GetErrorDetectionScriptId returns the JavaScript script name for detecting agent errors
+// from the agent stdio log. The script runs on the host runner after the AWF container exits,
+// allowing it to write GITHUB_OUTPUT values that are not accessible inside the container.
+func (e *CopilotEngine) GetErrorDetectionScriptId() string {
+	return "detect_agent_errors"
+}
+
 // GetLogFileForParsing returns the log directory for Copilot CLI logs
 // Copilot writes detailed debug logs to /tmp/gh-aw/sandbox/agent/logs/
 func (e *CopilotEngine) GetLogFileForParsing() string {
-	return "/tmp/gh-aw/sandbox/agent/logs/"
-}
-
-// GetFirewallLogsCollectionStep returns steps for collecting firewall logs and copying session state files
-func (e *CopilotEngine) GetFirewallLogsCollectionStep(workflowData *WorkflowData) []GitHubActionStep {
-	var steps []GitHubActionStep
-
-	// Add step to copy Copilot session state files to logs folder
-	// This ensures session files are in /tmp/gh-aw/ where secret redaction can scan them
-	sessionCopyStep := generateCopilotSessionFileCopyStep()
-	steps = append(steps, sessionCopyStep)
-
-	return steps
-}
-
-// GetSquidLogsSteps returns the steps for uploading and parsing Squid logs (after secret redaction)
-func (e *CopilotEngine) GetSquidLogsSteps(workflowData *WorkflowData) []GitHubActionStep {
-	var steps []GitHubActionStep
-
-	// Only add upload and parsing steps if firewall is enabled
-	if isFirewallEnabled(workflowData) {
-		copilotLogsLog.Printf("Adding Squid logs upload and parsing steps for workflow: %s", workflowData.Name)
-
-		squidLogsUpload := generateSquidLogsUploadStep(workflowData.Name)
-		steps = append(steps, squidLogsUpload)
-
-		// Add firewall log parsing step to create step summary
-		firewallLogParsing := generateFirewallLogParsingStep(workflowData.Name)
-		steps = append(steps, firewallLogParsing)
-	} else {
-		copilotLogsLog.Print("Firewall disabled, skipping Squid logs upload")
-	}
-
-	return steps
-}
-
-// GetCleanupStep returns the post-execution cleanup step (currently empty)
-func (e *CopilotEngine) GetCleanupStep(workflowData *WorkflowData) GitHubActionStep {
-	// Return empty step - cleanup steps have been removed
-	return GitHubActionStep([]string{})
-}
-
-// generateCopilotSessionFileCopyStep generates a step to copy Copilot session state files
-// from ~/.copilot/session-state/ to /tmp/gh-aw/sandbox/agent/logs/
-// This ensures session files are in /tmp/gh-aw/ where secret redaction can scan them
-func generateCopilotSessionFileCopyStep() GitHubActionStep {
-	var step []string
-
-	step = append(step, "      - name: Copy Copilot session state files to logs")
-	step = append(step, "        if: always()")
-	step = append(step, "        continue-on-error: true")
-	step = append(step, "        run: |")
-	step = append(step, "          # Copy Copilot session state files to logs folder for artifact collection")
-	step = append(step, "          # This ensures they are in /tmp/gh-aw/ where secret redaction can scan them")
-	step = append(step, "          SESSION_STATE_DIR=\"$HOME/.copilot/session-state\"")
-	step = append(step, "          LOGS_DIR=\"/tmp/gh-aw/sandbox/agent/logs\"")
-	step = append(step, "          ")
-	step = append(step, "          if [ -d \"$SESSION_STATE_DIR\" ]; then")
-	step = append(step, "            echo \"Copying Copilot session state files from $SESSION_STATE_DIR to $LOGS_DIR\"")
-	step = append(step, "            mkdir -p \"$LOGS_DIR\"")
-	step = append(step, "            cp -v \"$SESSION_STATE_DIR\"/*.jsonl \"$LOGS_DIR/\" 2>/dev/null || true")
-	step = append(step, "            echo \"Session state files copied successfully\"")
-	step = append(step, "          else")
-	step = append(step, "            echo \"No session-state directory found at $SESSION_STATE_DIR\"")
-	step = append(step, "          fi")
-
-	return GitHubActionStep(step)
+	return constants.TmpSandboxAgentLogsDir
 }

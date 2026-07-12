@@ -1,9 +1,9 @@
 package parser
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -55,139 +55,121 @@ type GitHubURLComponents struct {
 //   - Enterprise URLs: https://github.example.com/owner/repo/...
 func ParseGitHubURL(urlStr string) (*GitHubURLComponents, error) {
 	urlLog.Printf("Parsing GitHub URL: %s", urlStr)
-	// Parse the URL
 	parsedURL, err := url.Parse(urlStr)
 	if err != nil {
 		urlLog.Printf("Failed to parse URL: %v", err)
 		return nil, fmt.Errorf("invalid URL: %w", err)
 	}
 
-	// Check if it's a GitHub-like host
 	host := parsedURL.Host
 	if host == "" {
-		return nil, fmt.Errorf("URL must include a host")
+		return nil, errors.New("URL must include a host")
 	}
-
 	urlLog.Printf("Detected host: %s", host)
-
-	// Handle raw.githubusercontent.com specially
 	if host == "raw.githubusercontent.com" {
 		urlLog.Print("Detected raw.githubusercontent.com URL")
 		return parseRawGitHubContentURL(parsedURL)
 	}
+	return parseStandardGitHubURL(parsedURL, host)
+}
 
-	// Parse the path
+func parseStandardGitHubURL(parsedURL *url.URL, host string) (*GitHubURLComponents, error) {
 	pathParts := strings.Split(strings.Trim(parsedURL.Path, "/"), "/")
-
-	// Need at least owner and repo
 	if len(pathParts) < 2 {
-		return nil, fmt.Errorf("invalid GitHub URL format: path too short")
+		return nil, errors.New("invalid GitHub URL format: path too short")
 	}
 
 	owner := pathParts[0]
 	repo := pathParts[1]
-
-	// Validate owner and repo are not empty
 	if owner == "" || repo == "" {
-		return nil, fmt.Errorf("invalid GitHub URL: owner and repo cannot be empty")
+		return nil, errors.New("invalid GitHub URL: owner and repo cannot be empty")
 	}
+	if len(pathParts) < 4 {
+		return nil, errors.New("unrecognized GitHub URL format")
+	}
+	urlType := pathParts[2]
+	urlLog.Printf("Detected URL type segment: %s for %s/%s", urlType, owner, repo)
+	return parseGitHubURLByType(parsedURL, host, owner, repo, pathParts, urlType)
+}
 
-	// Determine the type based on path structure
-	if len(pathParts) >= 4 {
-		urlType := pathParts[2]
-		urlLog.Printf("Detected URL type segment: %s for %s/%s", urlType, owner, repo)
-
-		switch urlType {
-		case "actions":
-			// Pattern: /owner/repo/actions/runs/12345678
-			if len(pathParts) >= 5 && pathParts[3] == "runs" {
-				urlLog.Print("Parsing GitHub Actions run URL")
-				components, err := parseRunURL(host, owner, repo, pathParts[4:])
-				if err != nil {
-					return nil, err
-				}
-				// Parse fragment for step information
-				parseStepFragment(parsedURL.Fragment, components)
-				return components, nil
-			}
-
-		case "runs":
-			// Pattern: /owner/repo/runs/12345678 (short form)
-			if len(pathParts) >= 4 {
-				urlLog.Print("Parsing GitHub Actions run URL (short form)")
-				components, err := parseRunURL(host, owner, repo, pathParts[3:])
-				if err != nil {
-					return nil, err
-				}
-				// Parse fragment for step information
-				parseStepFragment(parsedURL.Fragment, components)
-				return components, nil
-			}
-
-		case "pull":
-			// Pattern: /owner/repo/pull/123
-			if len(pathParts) >= 4 {
-				urlLog.Print("Parsing pull request URL")
-				prNumber, err := strconv.ParseInt(pathParts[3], 10, 32)
-				if err != nil {
-					return nil, fmt.Errorf("invalid PR number: %s", pathParts[3])
-				}
-				return &GitHubURLComponents{
-					Host:   host,
-					Owner:  owner,
-					Repo:   repo,
-					Type:   URLTypePullRequest,
-					Number: prNumber,
-				}, nil
-			}
-
-		case "issues":
-			// Pattern: /owner/repo/issues/123
-			if len(pathParts) >= 4 {
-				issueNumber, err := strconv.ParseInt(pathParts[3], 10, 32)
-				if err != nil {
-					return nil, fmt.Errorf("invalid issue number: %s", pathParts[3])
-				}
-				return &GitHubURLComponents{
-					Host:   host,
-					Owner:  owner,
-					Repo:   repo,
-					Type:   URLTypeIssue,
-					Number: issueNumber,
-				}, nil
-			}
-
-		case "blob", "tree", "raw":
-			// Pattern: /owner/repo/{blob|tree|raw}/ref/path/to/file
-			if len(pathParts) >= 5 {
-				urlLog.Printf("Parsing file URL (type=%s)", urlType)
-				ref := pathParts[3]
-				filePath := strings.Join(pathParts[4:], "/")
-
-				var urlTypeEnum GitHubURLType
-				switch urlType {
-				case "blob":
-					urlTypeEnum = URLTypeBlob
-				case "tree":
-					urlTypeEnum = URLTypeTree
-				case "raw":
-					urlTypeEnum = URLTypeRaw
-				}
-
-				urlLog.Printf("Parsed file URL: ref=%s, path=%s", ref, filePath)
-				return &GitHubURLComponents{
-					Host:  host,
-					Owner: owner,
-					Repo:  repo,
-					Type:  urlTypeEnum,
-					Path:  filePath,
-					Ref:   ref,
-				}, nil
-			}
+func parseGitHubURLByType(parsedURL *url.URL, host, owner, repo string, pathParts []string, urlType string) (*GitHubURLComponents, error) {
+	switch urlType {
+	case "actions":
+		if len(pathParts) >= 5 && pathParts[3] == "runs" {
+			return parseActionsRunURL(parsedURL, host, owner, repo, pathParts[4:], "Parsing GitHub Actions run URL")
+		}
+	case "runs":
+		if len(pathParts) >= 4 {
+			return parseActionsRunURL(parsedURL, host, owner, repo, pathParts[3:], "Parsing GitHub Actions run URL (short form)")
+		}
+	case "pull":
+		if len(pathParts) >= 4 {
+			urlLog.Print("Parsing pull request URL")
+			return parseNumberedURL(host, owner, repo, URLTypePullRequest, "PR", pathParts[3])
+		}
+	case "issues":
+		if len(pathParts) >= 4 {
+			return parseNumberedURL(host, owner, repo, URLTypeIssue, "issue", pathParts[3])
+		}
+	case "blob", "tree", "raw":
+		if len(pathParts) >= 5 {
+			return parseFileURL(host, owner, repo, pathParts, urlType)
 		}
 	}
+	return nil, errors.New("unrecognized GitHub URL format")
+}
 
-	return nil, fmt.Errorf("unrecognized GitHub URL format")
+func parseActionsRunURL(parsedURL *url.URL, host, owner, repo string, parts []string, logMessage string) (*GitHubURLComponents, error) {
+	urlLog.Print(logMessage)
+	components, err := parseRunURL(host, owner, repo, parts)
+	if err != nil {
+		return nil, err
+	}
+	parseStepFragment(parsedURL.Fragment, components)
+	return components, nil
+}
+
+func parseNumberedURL(host, owner, repo string, urlType GitHubURLType, label, numberText string) (*GitHubURLComponents, error) {
+	number, err := strconv.ParseInt(numberText, 10, 32)
+	if err != nil {
+		return nil, fmt.Errorf("invalid %s number: %s", label, numberText)
+	}
+	return &GitHubURLComponents{
+		Host:   host,
+		Owner:  owner,
+		Repo:   repo,
+		Type:   urlType,
+		Number: number,
+	}, nil
+}
+
+func parseFileURL(host, owner, repo string, pathParts []string, urlType string) (*GitHubURLComponents, error) {
+	urlLog.Printf("Parsing file URL (type=%s)", urlType)
+	ref := pathParts[3]
+	filePath := strings.Join(pathParts[4:], "/")
+	urlTypeEnum := parseFileURLType(urlType)
+	urlLog.Printf("Parsed file URL: ref=%s, path=%s", ref, filePath)
+	return &GitHubURLComponents{
+		Host:  host,
+		Owner: owner,
+		Repo:  repo,
+		Type:  urlTypeEnum,
+		Path:  filePath,
+		Ref:   ref,
+	}, nil
+}
+
+func parseFileURLType(urlType string) GitHubURLType {
+	switch urlType {
+	case "blob":
+		return URLTypeBlob
+	case "tree":
+		return URLTypeTree
+	case "raw":
+		return URLTypeRaw
+	default:
+		return URLTypeUnknown
+	}
 }
 
 // parseRunURL parses the run ID portion of a GitHub Actions URL
@@ -198,7 +180,7 @@ func ParseGitHubURL(urlStr string) (*GitHubURLComponents, error) {
 //   - /runs/12345678/attempts/2
 func parseRunURL(host, owner, repo string, parts []string) (*GitHubURLComponents, error) {
 	if len(parts) == 0 {
-		return nil, fmt.Errorf("missing run ID")
+		return nil, errors.New("missing run ID")
 	}
 
 	runID, err := strconv.ParseInt(parts[0], 10, 64)
@@ -262,7 +244,7 @@ func parseRawGitHubContentURL(parsedURL *url.URL) (*GitHubURLComponents, error) 
 
 	// Need at least: owner, repo, ref-or-sha, and filename
 	if len(pathParts) < 4 {
-		return nil, fmt.Errorf("invalid raw.githubusercontent.com URL format: path too short")
+		return nil, errors.New("invalid raw.githubusercontent.com URL format: path too short")
 	}
 
 	owner := pathParts[0]
@@ -276,7 +258,7 @@ func parseRawGitHubContentURL(parsedURL *url.URL) (*GitHubURLComponents, error) 
 		// Format: /owner/repo/refs/heads/branch/path/to/file
 		// or /owner/repo/refs/tags/tag/path/to/file
 		if len(pathParts) < 5 {
-			return nil, fmt.Errorf("invalid raw.githubusercontent.com URL format: refs path too short")
+			return nil, errors.New("invalid raw.githubusercontent.com URL format: refs path too short")
 		}
 		// pathParts[3] is "heads" or "tags"
 		ref = pathParts[4] // branch or tag name
@@ -289,7 +271,7 @@ func parseRawGitHubContentURL(parsedURL *url.URL) (*GitHubURLComponents, error) 
 
 	// Validate owner and repo
 	if owner == "" || repo == "" {
-		return nil, fmt.Errorf("invalid raw.githubusercontent.com URL: owner and repo cannot be empty")
+		return nil, errors.New("invalid raw.githubusercontent.com URL: owner and repo cannot be empty")
 	}
 
 	return &GitHubURLComponents{
@@ -300,35 +282,6 @@ func parseRawGitHubContentURL(parsedURL *url.URL) (*GitHubURLComponents, error) 
 		Path:  filePath,
 		Ref:   ref,
 	}, nil
-}
-
-// ParseRunURL is a convenience function that parses a run ID or URL and extracts run information.
-// It accepts:
-//   - Numeric run ID: "1234567890"
-//   - GitHub Actions run URL: "https://github.com/owner/repo/actions/runs/12345678"
-//   - Short run URL: "https://github.com/owner/repo/runs/12345678"
-//   - Job URL: "https://github.com/owner/repo/actions/runs/12345678/job/98765432"
-//   - Job URL with step: "https://github.com/owner/repo/actions/runs/12345678/job/98765432#step:7:1"
-//   - Enterprise URLs: "https://github.example.com/owner/repo/actions/runs/12345678"
-//
-// For deep URLs with job/step information, use ParseRunURLExtended to get all details.
-func ParseRunURL(input string) (runID int64, owner, repo, hostname string, err error) {
-	// First try to parse as a direct numeric ID
-	if runID, err := strconv.ParseInt(input, 10, 64); err == nil {
-		return runID, "", "", "", nil
-	}
-
-	// Try to parse as a GitHub URL
-	components, err := ParseGitHubURL(input)
-	if err != nil {
-		return 0, "", "", "", fmt.Errorf("invalid run ID or URL '%s': must be a numeric run ID or a GitHub URL containing '/actions/runs/{run-id}' or '/runs/{run-id}'", input)
-	}
-
-	if components.Type != URLTypeRun {
-		return 0, "", "", "", fmt.Errorf("URL is not a GitHub Actions run URL")
-	}
-
-	return components.Number, components.Owner, components.Repo, components.Host, nil
 }
 
 // ParseRunURLExtended is similar to ParseRunURL but returns additional information
@@ -349,7 +302,7 @@ func ParseRunURLExtended(input string) (*GitHubURLComponents, error) {
 	}
 
 	if components.Type != URLTypeRun {
-		return nil, fmt.Errorf("URL is not a GitHub Actions run URL")
+		return nil, errors.New("URL is not a GitHub Actions run URL")
 	}
 
 	return components, nil
@@ -364,7 +317,7 @@ func ParsePRURL(prURL string) (owner, repo string, prNumber int, err error) {
 	}
 
 	if components.Type != URLTypePullRequest {
-		return "", "", 0, fmt.Errorf("URL is not a GitHub PR URL")
+		return "", "", 0, errors.New("URL is not a GitHub PR URL")
 	}
 
 	// Validate that Number fits in int range (important for 32-bit systems)
@@ -395,15 +348,19 @@ func ParseRepoFileURL(fileURL string) (owner, repo, ref, filePath string, err er
 	case URLTypeBlob, URLTypeTree, URLTypeRaw, URLTypeRawContent:
 		return components.Owner, components.Repo, components.Ref, components.Path, nil
 	default:
-		return "", "", "", "", fmt.Errorf("URL is not a GitHub file URL")
+		return "", "", "", "", errors.New("URL is not a GitHub file URL")
 	}
 }
 
-// IsValidGitHubIdentifier checks if a string is a valid GitHub username or repository name
-func IsValidGitHubIdentifier(s string) bool {
-	// GitHub identifiers can contain alphanumeric characters, hyphens, and underscores
-	// They cannot start or end with a hyphen and must be 1-39 characters long
-	if len(s) == 0 || len(s) > 39 {
+const (
+	maxGitHubOwnerIdentifierLength = 39
+	maxGitHubRepositoryNameLength  = 100
+)
+
+func isValidGitHubNameWithMaxLength(s string, maxLength int) bool {
+	// GitHub identifiers can contain alphanumeric characters, hyphens, and underscores.
+	// They cannot start or end with a hyphen.
+	if s == "" || len(s) > maxLength {
 		return false
 	}
 	if s[0] == '-' || s[len(s)-1] == '-' {
@@ -417,15 +374,12 @@ func IsValidGitHubIdentifier(s string) bool {
 	return true
 }
 
-// GetRepoSlug returns the repository slug in "owner/repo" format
-func (c *GitHubURLComponents) GetRepoSlug() string {
-	return fmt.Sprintf("%s/%s", c.Owner, c.Repo)
+// IsValidGitHubIdentifier checks if a string is a valid GitHub user or organization identifier.
+func IsValidGitHubIdentifier(s string) bool {
+	return isValidGitHubNameWithMaxLength(s, maxGitHubOwnerIdentifierLength)
 }
 
-// GetWorkflowName returns the workflow name from a file path (without .md extension)
-func (c *GitHubURLComponents) GetWorkflowName() string {
-	if c.Path == "" {
-		return ""
-	}
-	return strings.TrimSuffix(filepath.Base(c.Path), ".md")
+// IsValidGitHubRepositoryName checks if a string is a valid GitHub repository name.
+func IsValidGitHubRepositoryName(s string) bool {
+	return isValidGitHubNameWithMaxLength(s, maxGitHubRepositoryNameLength)
 }

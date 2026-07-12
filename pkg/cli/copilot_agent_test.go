@@ -7,11 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/github/gh-aw/pkg/logger"
 )
 
-func TestCopilotAgentDetector_IsGitHubCopilotAgent(t *testing.T) {
+func TestCopilotCodingAgentDetector_IsGitHubCopilotCodingAgent(t *testing.T) {
 	tests := []struct {
 		name           string
 		setupFunc      func(string) error
@@ -111,13 +109,13 @@ func TestCopilotAgentDetector_IsGitHubCopilotAgent(t *testing.T) {
 			}
 
 			// Run detector with workflow path if provided
-			var detector *CopilotAgentDetector
+			var detector *CopilotCodingAgentDetector
 			if tt.workflowPath != "" {
-				detector = NewCopilotAgentDetectorWithPath(tmpDir, false, tt.workflowPath)
+				detector = NewCopilotCodingAgentDetectorWithPath(tmpDir, false, tt.workflowPath)
 			} else {
-				detector = NewCopilotAgentDetector(tmpDir, false)
+				detector = NewCopilotCodingAgentDetector(tmpDir, false)
 			}
-			result := detector.IsGitHubCopilotAgent()
+			result := detector.IsGitHubCopilotCodingAgent()
 
 			if result != tt.expectedResult {
 				t.Errorf("Expected %v, got %v", tt.expectedResult, result)
@@ -126,13 +124,14 @@ func TestCopilotAgentDetector_IsGitHubCopilotAgent(t *testing.T) {
 	}
 }
 
-func TestParseCopilotAgentLogMetrics(t *testing.T) {
+func TestParseCopilotCodingAgentLogMetrics(t *testing.T) {
 	tests := []struct {
 		name           string
 		logContent     string
 		expectedTurns  int
 		expectedErrors int
 		expectedTools  int
+		expectNoTools  bool // true when the test asserts that zero tool calls are extracted
 	}{
 		{
 			name: "parses agent turns",
@@ -167,6 +166,30 @@ Executing tool: read
 			expectedTools: 4,
 		},
 		{
+			name: "extracts tool from bullet point format",
+			logContent: `
+● startHttpServer
+● noop
+● label_agent
+`,
+			expectedTools: 3,
+		},
+		{
+			name: "does not extract common English words as tool names",
+			logContent: `
+The agent tool calls a command which launches the unified process
+Since the tool or alternative is needed, we use it
+The tool calls for analysis
+tool call to the API
+The agent is making tool calls with certain parameters
+agent calls a bash command
+executing something important
+calling the helper function
+`,
+			expectedTools: 0,
+			expectNoTools: true,
+		},
+		{
 			name: "extracts token usage from JSON",
 			logContent: `
 {"token_usage": 1500, "estimated_cost": 0.05}
@@ -184,12 +207,13 @@ Task step 1 complete
 			expectedTurns:  0,
 			expectedErrors: 0,
 			expectedTools:  0,
+			expectNoTools:  true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			metrics := ParseCopilotAgentLogMetrics(tt.logContent, false)
+			metrics := ParseCopilotCodingAgentLogMetrics(tt.logContent, false)
 
 			if tt.expectedTurns > 0 && metrics.Turns != tt.expectedTurns {
 				t.Errorf("Expected %d turns, got %d", tt.expectedTurns, metrics.Turns)
@@ -197,6 +221,14 @@ Task step 1 complete
 
 			if tt.expectedTools > 0 && len(metrics.ToolCalls) < 1 {
 				t.Errorf("Expected tool calls to be detected, got none")
+			}
+
+			if tt.expectNoTools && len(metrics.ToolCalls) > 0 {
+				var names []string
+				for _, tc := range metrics.ToolCalls {
+					names = append(names, tc.Name)
+				}
+				t.Errorf("Expected no tool calls, but got %d: %v", len(metrics.ToolCalls), names)
 			}
 		})
 	}
@@ -233,6 +265,48 @@ func TestExtractToolName(t *testing.T) {
 			line:     "Just a regular log line",
 			expected: "",
 		},
+		// False positive prevention: common English words near "tool" without colon separator
+		{
+			name:     "does not extract 'calls' from 'tool calls' in prose",
+			line:     "The agent tool calls a command",
+			expected: "",
+		},
+		{
+			name:     "does not extract 'call' from 'tool call' without colon",
+			line:     "Making a tool call to the API",
+			expected: "",
+		},
+		{
+			name:     "does not extract 'or' from 'tool or' in prose",
+			line:     "The tool or alternative approach",
+			expected: "",
+		},
+		{
+			name:     "does not extract 'for' from 'tool for' in prose",
+			line:     "Use a tool for building the project",
+			expected: "",
+		},
+		{
+			name:     "does not extract word from 'calling' without colon",
+			line:     "The agent is calling a function here",
+			expected: "",
+		},
+		// Bullet point format
+		{
+			name:     "extracts tool name from bullet point format",
+			line:     "● startHttpServer",
+			expected: "startHttpServer",
+		},
+		{
+			name:     "extracts snake_case tool name from bullet point",
+			line:     "● label_agent",
+			expected: "label_agent",
+		},
+		{
+			name:     "extracts tool from bullet with leading whitespace",
+			line:     "  ● noop",
+			expected: "noop",
+		},
 	}
 
 	for _, tt := range tests {
@@ -245,52 +319,9 @@ func TestExtractToolName(t *testing.T) {
 	}
 }
 
-func TestExtractErrorMessage(t *testing.T) {
-	tests := []struct {
-		name     string
-		line     string
-		expected string
-	}{
-		{
-			name:     "removes ISO timestamp",
-			line:     "2024-01-15T10:00:00.123Z ERROR: Connection failed",
-			expected: "Connection failed",
-		},
-		{
-			name:     "removes bracketed timestamp",
-			line:     "[2024-01-15 10:00:00] ERROR: File not found",
-			expected: "File not found",
-		},
-		{
-			name:     "removes log level prefix",
-			line:     "ERROR: Invalid input",
-			expected: "Invalid input",
-		},
-		{
-			name:     "handles warning prefix",
-			line:     "WARNING: Deprecated API",
-			expected: "Deprecated API",
-		},
-		{
-			name:     "handles plain message",
-			line:     "   Simple error message   ",
-			expected: "Simple error message",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := logger.ExtractErrorMessage(tt.line)
-			if result != tt.expected {
-				t.Errorf("Expected '%s', got '%s'", tt.expected, result)
-			}
-		})
-	}
-}
-
-func TestIntegration_CopilotAgentWithAudit(t *testing.T) {
-	// Create a temporary directory that simulates a GitHub Copilot agent run
-	// NOTE: GitHub Copilot agent runs do NOT have aw_info.json (that's for agentic workflows)
+func TestIntegration_CopilotCodingAgentWithAudit(t *testing.T) {
+	// Create a temporary directory that simulates a GitHub Copilot coding agent run
+	// NOTE: GitHub Copilot coding agent runs do NOT have aw_info.json (that's for agentic workflows)
 	tmpDir, err := os.MkdirTemp("", "copilot-agent-integration-*")
 	if err != nil {
 		t.Fatalf("Failed to create temp dir: %v", err)
@@ -313,10 +344,10 @@ Tool call: github_create_pr
 		t.Fatalf("Failed to write log file: %v", err)
 	}
 
-	// Verify detector recognizes this as a GitHub Copilot agent run (no aw_info.json)
-	detector := NewCopilotAgentDetector(tmpDir, false)
-	if !detector.IsGitHubCopilotAgent() {
-		t.Error("Expected GitHub Copilot agent to be detected from log patterns")
+	// Verify detector recognizes this as a GitHub Copilot coding agent run (no aw_info.json)
+	detector := NewCopilotCodingAgentDetector(tmpDir, false)
+	if !detector.IsGitHubCopilotCodingAgent() {
+		t.Error("Expected GitHub Copilot coding agent to be detected from log patterns")
 	}
 
 	// Test: Extract metrics using the system that would be used by audit
@@ -325,7 +356,7 @@ Tool call: github_create_pr
 		t.Fatalf("extractLogMetrics failed: %v", err)
 	}
 
-	// Verify that GitHub Copilot agent parser was used (indicated by extracted metrics)
+	// Verify that GitHub Copilot coding agent parser was used (indicated by extracted metrics)
 	if metrics.Turns < 1 {
 		t.Errorf("Expected turns to be parsed from agent log, got %d", metrics.Turns)
 	}
@@ -372,7 +403,7 @@ Task iteration 1
 Tool call: github
 ERROR: Test error
 `
-	metrics := ParseCopilotAgentLogMetrics(logContent, false)
+	metrics := ParseCopilotCodingAgentLogMetrics(logContent, false)
 
 	// Verify the returned type is workflow.LogMetrics
 	var _ = metrics

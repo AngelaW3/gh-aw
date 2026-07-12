@@ -837,53 +837,39 @@ func TestIsValidGitHubIdentifier(t *testing.T) {
 	}
 }
 
-func TestGitHubURLComponents_GetRepoSlug(t *testing.T) {
-	c := &GitHubURLComponents{
-		Owner: "owner",
-		Repo:  "repo",
-	}
-
-	got := c.GetRepoSlug()
-	want := "owner/repo"
-
-	if got != want {
-		t.Errorf("GetRepoSlug() = %v, want %v", got, want)
-	}
-}
-
-func TestGitHubURLComponents_GetWorkflowName(t *testing.T) {
+func TestIsValidGitHubRepositoryName(t *testing.T) {
 	tests := []struct {
-		name string
-		path string
-		want string
+		name  string
+		input string
+		want  bool
 	}{
 		{
-			name: "Markdown file",
-			path: "workflows/my-workflow.md",
-			want: "my-workflow",
+			name:  "Valid short name",
+			input: "repo",
+			want:  true,
 		},
 		{
-			name: "Nested path",
-			path: ".github/workflows/release.md",
-			want: "release",
+			name:  "Valid long hyphenated name",
+			input: "long-repository-name-with-many-hyphens-that-exceeds-thirty-nine-characters",
+			want:  true,
 		},
 		{
-			name: "Empty path",
-			path: "",
-			want: "",
+			name:  "Invalid too long name",
+			input: "this-repository-name-is-intentionally-very-long-to-exceed-the-github-repository-name-limit-of-one-hundred-characters-total",
+			want:  false,
+		},
+		{
+			name:  "Invalid starts with hyphen",
+			input: "-repo",
+			want:  false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := &GitHubURLComponents{
-				Path: tt.path,
-			}
-
-			got := c.GetWorkflowName()
-
+			got := IsValidGitHubRepositoryName(tt.input)
 			if got != tt.want {
-				t.Errorf("GetWorkflowName() = %v, want %v", got, tt.want)
+				t.Errorf("IsValidGitHubRepositoryName() = %v, want %v", got, tt.want)
 			}
 		})
 	}

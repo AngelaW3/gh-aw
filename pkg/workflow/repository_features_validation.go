@@ -1,3 +1,5 @@
+//go:build !js && !wasm
+
 // This file provides repository feature detection and validation.
 //
 // # Repository Features Validation
@@ -47,10 +49,10 @@ import (
 	"github.com/cli/go-gh/v2/pkg/api"
 	"github.com/cli/go-gh/v2/pkg/repository"
 	"github.com/github/gh-aw/pkg/console"
-	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/syncutil"
 )
 
-var repositoryFeaturesLog = logger.New("workflow:repository_features_validation")
+var repositoryFeaturesLog = newValidationLogger("repository_features")
 
 // RepositoryFeatures holds cached information about repository capabilities
 type RepositoryFeatures struct {
@@ -62,33 +64,8 @@ type RepositoryFeatures struct {
 var (
 	repositoryFeaturesCache       = sync.Map{} // sync.Map is thread-safe and efficient for read-heavy workloads
 	repositoryFeaturesLoggedCache = sync.Map{} // Tracks which repositories have had their success messages logged
-	getCurrentRepositoryOnce      sync.Once
-	currentRepositoryResult       string
-	currentRepositoryError        error
+	currentRepositoryCache        syncutil.OnceLoader[string]
 )
-
-// ClearRepositoryFeaturesCache clears the repository features cache
-// This is useful for testing or when repository settings might have changed
-func ClearRepositoryFeaturesCache() {
-	// Clear the features cache
-	repositoryFeaturesCache.Range(func(key, value any) bool {
-		repositoryFeaturesCache.Delete(key)
-		return true
-	})
-
-	// Clear the logged cache
-	repositoryFeaturesLoggedCache.Range(func(key, value any) bool {
-		repositoryFeaturesLoggedCache.Delete(key)
-		return true
-	})
-
-	// Reset the current repository cache
-	getCurrentRepositoryOnce = sync.Once{}
-	currentRepositoryResult = ""
-	currentRepositoryError = nil
-
-	repositoryFeaturesLog.Print("Repository features and current repository caches cleared")
-}
 
 // validateRepositoryFeatures validates that required repository features are enabled
 // when safe-outputs are configured that depend on them (discussions, issues)
@@ -114,11 +91,8 @@ func (c *Compiler) validateRepositoryFeatures(workflowData *WorkflowData) error 
 	// Collect all validation errors using ErrorCollector
 	collector := NewErrorCollector(c.failFast)
 
-	// Check if discussions are enabled when create-discussion or add-comment with discussion: true is configured
-	needsDiscussions := workflowData.SafeOutputs.CreateDiscussions != nil ||
-		(workflowData.SafeOutputs.AddComments != nil &&
-			workflowData.SafeOutputs.AddComments.Discussion != nil &&
-			*workflowData.SafeOutputs.AddComments.Discussion)
+	// Check if discussions are enabled when create-discussion is configured
+	needsDiscussions := workflowData.SafeOutputs.CreateDiscussions != nil
 
 	if needsDiscussions {
 		hasDiscussions, err := checkRepositoryHasDiscussions(repo, c.verbose)
@@ -136,13 +110,7 @@ func (c *Compiler) validateRepositoryFeatures(workflowData *WorkflowData) error 
 			// Changed to warning instead of error per issue feedback
 			// Strategy: Always try to create the discussion at runtime and investigate if it fails
 			// The runtime create_discussion handler will provide better error messages if creation fails
-			var warningMsg string
-			if workflowData.SafeOutputs.CreateDiscussions != nil {
-				warningMsg = fmt.Sprintf("Repository %s may not have discussions enabled. The workflow will attempt to create discussions at runtime. If creation fails, enable discussions in repository settings.", repo)
-			} else {
-				// For add-comment with discussion: true
-				warningMsg = fmt.Sprintf("Repository %s may not have discussions enabled for add-comment with discussion: true. The workflow will attempt to add comments at runtime. If this fails, enable discussions in repository settings.", repo)
-			}
+			warningMsg := fmt.Sprintf("Repository %s may not have discussions enabled. The workflow will attempt to create discussions at runtime. If creation fails, enable discussions in repository settings.", repo)
 			repositoryFeaturesLog.Printf("Warning: %s", warningMsg)
 			if c.verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(warningMsg))
@@ -179,16 +147,14 @@ func (c *Compiler) validateRepositoryFeatures(workflowData *WorkflowData) error 
 
 // getCurrentRepository gets the current repository from git context (with caching)
 func getCurrentRepository() (string, error) {
-	getCurrentRepositoryOnce.Do(func() {
-		currentRepositoryResult, currentRepositoryError = getCurrentRepositoryUncached()
-	})
+	result, err := currentRepositoryCache.Get(getCurrentRepositoryUncached)
 
-	if currentRepositoryError != nil {
-		return "", currentRepositoryError
+	if err != nil {
+		return "", err
 	}
 
-	repositoryFeaturesLog.Printf("Using cached current repository: %s", currentRepositoryResult)
-	return currentRepositoryResult, nil
+	repositoryFeaturesLog.Printf("Using cached current repository: %s", result)
+	return result, nil
 }
 
 // getCurrentRepositoryUncached fetches the current repository from gh CLI (no caching)
@@ -216,7 +182,11 @@ func getCurrentRepositoryUncached() (string, error) {
 func getRepositoryFeatures(repo string, verbose bool) (*RepositoryFeatures, error) {
 	// Check cache first using sync.Map
 	if cached, exists := repositoryFeaturesCache.Load(repo); exists {
-		features := cached.(*RepositoryFeatures)
+		features, ok := cached.(*RepositoryFeatures)
+		if !ok {
+			repositoryFeaturesCache.Delete(repo)
+			return nil, fmt.Errorf("invalid repository feature cache entry for %s: expected *RepositoryFeatures, got %T", repo, cached)
+		}
 		repositoryFeaturesLog.Printf("Using cached repository features for: %s", repo)
 		return features, nil
 	}
@@ -243,7 +213,11 @@ func getRepositoryFeatures(repo string, verbose bool) (*RepositoryFeatures, erro
 	// Cache the result using sync.Map's LoadOrStore for atomic caching
 	// This handles the race condition where multiple goroutines might fetch the same repo
 	actual, loaded := repositoryFeaturesCache.LoadOrStore(repo, features)
-	actualFeatures := actual.(*RepositoryFeatures)
+	actualFeatures, ok := actual.(*RepositoryFeatures)
+	if !ok {
+		repositoryFeaturesCache.Delete(repo)
+		return nil, fmt.Errorf("invalid repository feature cache entry for %s: expected *RepositoryFeatures, got %T", repo, actual)
+	}
 
 	repositoryFeaturesLog.Printf("Cached repository features for: %s (discussions: %v, issues: %v)", repo, actualFeatures.HasDiscussions, actualFeatures.HasIssues)
 
@@ -302,8 +276,8 @@ func checkRepositoryHasDiscussionsUncached(repo string) (bool, error) {
 		} `json:"data"`
 	}
 
-	stdOut, _, err := gh.Exec("api", "graphql", "-f", fmt.Sprintf("query=%s", query),
-		"-f", fmt.Sprintf("owner=%s", owner), "-f", fmt.Sprintf("name=%s", name))
+	stdOut, _, err := gh.Exec("api", "graphql", "-f", "query="+query,
+		"-f", "owner="+owner, "-f", "name="+name)
 	if err != nil {
 		return false, fmt.Errorf("failed to query discussions status: %w", err)
 	}
@@ -341,7 +315,7 @@ func checkRepositoryHasIssuesUncached(repo string) (bool, error) {
 
 	// Fetch repository data using REST client
 	var response RepositoryResponse
-	err = client.Get(fmt.Sprintf("repos/%s", repo), &response)
+	err = client.Get("repos/"+repo, &response)
 	if err != nil {
 		return false, fmt.Errorf("failed to query repository: %w", err)
 	}

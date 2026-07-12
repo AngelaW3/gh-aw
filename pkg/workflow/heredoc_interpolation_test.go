@@ -5,6 +5,7 @@ package workflow
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -13,7 +14,7 @@ import (
 	"github.com/github/gh-aw/pkg/testutil"
 )
 
-// TestHeredocInterpolation verifies that PROMPT_EOF heredoc delimiter is quoted
+// TestHeredocInterpolation verifies that GH_AW_PROMPT_*_EOF heredoc delimiters are quoted
 // to prevent bash variable interpolation. Variables are interpolated using github-script instead.
 func TestHeredocInterpolation(t *testing.T) {
 	// Create temporary directory for test files
@@ -56,44 +57,36 @@ Actor: ${{ github.actor }}
 
 	compiledStr := string(compiledYAML)
 
-	// Verify that heredoc delimiters ARE quoted (should be 'PROMPT_EOF' not PROMPT_EOF)
+	// Verify that heredoc delimiters ARE quoted (should be '<< 'GH_AW_PROMPT_..._EOF'' not GH_AW_PROMPT_..._EOF)
 	// This prevents shell variable interpolation
-	if !strings.Contains(compiledStr, "<< 'PROMPT_EOF'") {
-		t.Error("PROMPT_EOF delimiter should be quoted to prevent shell variable interpolation")
+	quotedDelimRE := regexp.MustCompile(`<< 'GH_AW_PROMPT_[0-9a-f]{16}_EOF'`)
+	if !quotedDelimRE.MatchString(compiledStr) {
+		t.Error("GH_AW_PROMPT_*_EOF delimiter should be quoted to prevent shell variable interpolation")
 
 		// Show the problematic lines
 		lines := strings.Split(compiledStr, "\n")
+		unquotedDelimRE := regexp.MustCompile(`<< GH_AW_PROMPT_[0-9a-f]{16}_EOF`)
 		for i, line := range lines {
-			if strings.Contains(line, "<< PROMPT_EOF") && !strings.Contains(line, "'PROMPT_EOF'") {
+			if unquotedDelimRE.MatchString(line) {
 				t.Logf("Line %d with unquoted delimiter: %s", i, line)
 			}
 		}
 	}
 
-	// Verify that the prompt content contains ${GH_AW_...} references
-	// These will be interpolated by the github-script step, not by bash
+	// Verify that the prompt content contains __GH_AW_...__ references
+	// These are Handlebars-style placeholders interpolated by the github-script step
 	// Simple expressions like github.repository generate pretty names like GH_AW_GITHUB_REPOSITORY
-	if !strings.Contains(compiledStr, "${GH_AW_") {
-		t.Error("Prompt content should contain ${GH_AW_...} references for JavaScript interpolation")
+	if !strings.Contains(compiledStr, "__GH_AW_") {
+		t.Error("Prompt content should contain __GH_AW_...__ references for JavaScript interpolation")
 	}
 
-	// Verify the original expressions have been replaced in the prompt heredoc content
-	// Find the heredoc section by looking for the "cat " line and the PROMPT_EOF delimiter
-	heredocStart := strings.Index(compiledStr, "cat << 'PROMPT_EOF' > \"$GH_AW_PROMPT\"")
-	if heredocStart == -1 {
-		t.Error("Could not find prompt heredoc section")
-	} else {
-		// Find the end of the heredoc (PROMPT_EOF on its own line)
-		heredocEnd := strings.Index(compiledStr[heredocStart:], "\n          PROMPT_EOF\n")
-		if heredocEnd == -1 {
-			t.Error("Could not find end of prompt heredoc")
-		} else {
-			heredocContent := compiledStr[heredocStart : heredocStart+heredocEnd]
-			// Verify original expressions are NOT in the heredoc content
-			if strings.Contains(heredocContent, "Repository: ${{ github.repository }}") {
-				t.Error("Original GitHub expressions should be replaced with ${GH_AW_...} references in prompt heredoc")
-			}
-		}
+	// Verify the original expressions have been replaced in the prompt content
+	// With grouped redirects, heredocs inside the group have no individual redirects
+	if strings.Contains(compiledStr, "Repository: ${{ github.repository }}") {
+		t.Error("Original GitHub expressions should be replaced with __GH_AW_...__ references in prompt heredoc")
+	}
+	if !strings.Contains(compiledStr, "__GH_AW_") {
+		t.Error("Prompt content should contain __GH_AW_...__ references for JavaScript interpolation")
 	}
 
 	// Verify that the interpolation and template rendering step exists
@@ -149,9 +142,9 @@ Actor: ${{ github.actor }}
 	compiledStr := string(compiledYAML)
 
 	// All heredoc delimiters should be quoted to prevent shell expansion
-	quotedCount := strings.Count(compiledStr, "<< 'PROMPT_EOF'")
-	if quotedCount == 0 {
-		t.Error("Expected quoted PROMPT_EOF delimiters to prevent shell variable interpolation")
+	quotedDelimRE := regexp.MustCompile(`<< 'GH_AW_PROMPT_[0-9a-f]{16}_EOF'`)
+	if !quotedDelimRE.MatchString(compiledStr) {
+		t.Error("Expected quoted GH_AW_PROMPT_*_EOF delimiters to prevent shell variable interpolation")
 	}
 
 	// Verify interpolation and template rendering step exists

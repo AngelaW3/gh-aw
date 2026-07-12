@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/stringutil"
+	"github.com/stretchr/testify/require"
 )
 
 // ========================================
@@ -85,6 +85,13 @@ func TestHasSafeOutputsEnabled(t *testing.T) {
 			name: "create PR review comments enabled",
 			safeOutputs: &SafeOutputsConfig{
 				CreatePullRequestReviewComments: &CreatePullRequestReviewCommentsConfig{},
+			},
+			expected: true,
+		},
+		{
+			name: "submit pull request review enabled",
+			safeOutputs: &SafeOutputsConfig{
+				SubmitPullRequestReview: &SubmitPullRequestReviewConfig{},
 			},
 			expected: true,
 		},
@@ -481,6 +488,62 @@ func TestSerializeMessagesConfigComprehensive(t *testing.T) {
 // GenerateSafeOutputsConfig Tests
 // ========================================
 
+// TestExtractSafeOutputsConfigActivationComments tests activation-comments parsing at top-level safe-outputs
+func TestExtractSafeOutputsConfigActivationComments(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    map[string]any
+		expected string
+	}{
+		{
+			name: "activation-comments bool false is stored as string in Messages",
+			input: map[string]any{
+				"safe-outputs": map[string]any{
+					"create-pull-requests": map[string]any{},
+					"activation-comments":  false,
+				},
+			},
+			expected: "false",
+		},
+		{
+			name: "activation-comments bool true is stored as string in Messages",
+			input: map[string]any{
+				"safe-outputs": map[string]any{
+					"create-pull-requests": map[string]any{},
+					"activation-comments":  true,
+				},
+			},
+			expected: "true",
+		},
+		{
+			name: "activation-comments string value is stored as-is in Messages",
+			input: map[string]any{
+				"safe-outputs": map[string]any{
+					"create-pull-requests": map[string]any{},
+					"activation-comments":  "false",
+				},
+			},
+			expected: "false",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &Compiler{}
+			result := c.extractSafeOutputsConfig(tt.input)
+			if result == nil {
+				t.Fatal("expected non-nil SafeOutputsConfig")
+			}
+			if result.Messages == nil {
+				t.Fatal("expected non-nil Messages in SafeOutputsConfig")
+			}
+			if result.Messages.ActivationComments != tt.expected {
+				t.Errorf("Messages.ActivationComments: got %q, want %q", result.Messages.ActivationComments, tt.expected)
+			}
+		})
+	}
+}
+
 // TestGenerateSafeOutputsConfig tests the generateSafeOutputsConfig function
 func TestGenerateSafeOutputsConfig(t *testing.T) {
 	tests := []struct {
@@ -502,7 +565,7 @@ func TestGenerateSafeOutputsConfig(t *testing.T) {
 			workflowData: &WorkflowData{
 				SafeOutputs: &SafeOutputsConfig{
 					CreateIssues: &CreateIssuesConfig{
-						BaseSafeOutputConfig: BaseSafeOutputConfig{Max: 5},
+						BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("5")},
 					},
 				},
 			},
@@ -513,7 +576,7 @@ func TestGenerateSafeOutputsConfig(t *testing.T) {
 			workflowData: &WorkflowData{
 				SafeOutputs: &SafeOutputsConfig{
 					CreateAgentSessions: &CreateAgentSessionConfig{
-						BaseSafeOutputConfig: BaseSafeOutputConfig{Max: 3},
+						BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("3")},
 					},
 				},
 			},
@@ -524,7 +587,7 @@ func TestGenerateSafeOutputsConfig(t *testing.T) {
 			workflowData: &WorkflowData{
 				SafeOutputs: &SafeOutputsConfig{
 					AddComments: &AddCommentsConfig{
-						BaseSafeOutputConfig: BaseSafeOutputConfig{Max: 2},
+						BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("2")},
 						Target:               "issue",
 					},
 				},
@@ -535,10 +598,10 @@ func TestGenerateSafeOutputsConfig(t *testing.T) {
 			name: "multiple safe outputs",
 			workflowData: &WorkflowData{
 				SafeOutputs: &SafeOutputsConfig{
-					CreateIssues:       &CreateIssuesConfig{BaseSafeOutputConfig: BaseSafeOutputConfig{Max: 1}},
-					AddComments:        &AddCommentsConfig{BaseSafeOutputConfig: BaseSafeOutputConfig{Max: 3}},
+					CreateIssues:       &CreateIssuesConfig{BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")}},
+					AddComments:        &AddCommentsConfig{BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("3")}},
 					CreatePullRequests: &CreatePullRequestsConfig{},
-					AddLabels:          &AddLabelsConfig{BaseSafeOutputConfig: BaseSafeOutputConfig{Max: 5}},
+					AddLabels:          &AddLabelsConfig{BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("5")}},
 				},
 			},
 			expectedKeys: []string{"create_issue", "add_comment", "create_pull_request", "add_labels"},
@@ -562,7 +625,7 @@ func TestGenerateSafeOutputsConfig(t *testing.T) {
 			workflowData: &WorkflowData{
 				SafeOutputs: &SafeOutputsConfig{
 					CloseDiscussions: &CloseDiscussionsConfig{
-						BaseSafeOutputConfig: BaseSafeOutputConfig{Max: 1},
+						BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
 						SafeOutputDiscussionFilterConfig: SafeOutputDiscussionFilterConfig{
 							RequiredCategory: "general",
 							SafeOutputFilterConfig: SafeOutputFilterConfig{
@@ -579,7 +642,7 @@ func TestGenerateSafeOutputsConfig(t *testing.T) {
 			name: "noop config",
 			workflowData: &WorkflowData{
 				SafeOutputs: &SafeOutputsConfig{
-					NoOp: &NoOpConfig{BaseSafeOutputConfig: BaseSafeOutputConfig{Max: 1}},
+					NoOp: &NoOpConfig{BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")}},
 				},
 			},
 			expectedKeys: []string{"noop"},
@@ -589,7 +652,7 @@ func TestGenerateSafeOutputsConfig(t *testing.T) {
 			workflowData: &WorkflowData{
 				SafeOutputs: &SafeOutputsConfig{
 					UpdateProjects: &UpdateProjectConfig{
-						BaseSafeOutputConfig: BaseSafeOutputConfig{Max: 10},
+						BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("10")},
 					},
 				},
 			},
@@ -599,7 +662,8 @@ func TestGenerateSafeOutputsConfig(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := generateSafeOutputsConfig(tt.workflowData)
+			result, err := generateSafeOutputsConfig(tt.workflowData)
+			require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
 
 			if tt.expectEmpty {
 				if result != "" {
@@ -635,52 +699,6 @@ func TestGenerateSafeOutputsConfig(t *testing.T) {
 // ========================================
 // FormatSafeOutputsRunsOn Tests
 // ========================================
-
-// TestFormatSafeOutputsRunsOn tests the formatSafeOutputsRunsOn function
-func TestFormatSafeOutputsRunsOn(t *testing.T) {
-	compiler := NewCompiler()
-
-	tests := []struct {
-		name           string
-		safeOutputs    *SafeOutputsConfig
-		expectedRunsOn string
-	}{
-		{
-			name:           "nil safe outputs returns default",
-			safeOutputs:    nil,
-			expectedRunsOn: "runs-on: " + constants.DefaultActivationJobRunnerImage,
-		},
-		{
-			name:           "empty runs-on returns default",
-			safeOutputs:    &SafeOutputsConfig{RunsOn: ""},
-			expectedRunsOn: "runs-on: " + constants.DefaultActivationJobRunnerImage,
-		},
-		{
-			name:           "custom runs-on",
-			safeOutputs:    &SafeOutputsConfig{RunsOn: "ubuntu-latest"},
-			expectedRunsOn: "runs-on: ubuntu-latest",
-		},
-		{
-			name:           "self-hosted runs-on",
-			safeOutputs:    &SafeOutputsConfig{RunsOn: "self-hosted"},
-			expectedRunsOn: "runs-on: self-hosted",
-		},
-		{
-			name:           "windows-latest runs-on",
-			safeOutputs:    &SafeOutputsConfig{RunsOn: "windows-latest"},
-			expectedRunsOn: "runs-on: windows-latest",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := compiler.formatSafeOutputsRunsOn(tt.safeOutputs)
-			if result != tt.expectedRunsOn {
-				t.Errorf("formatSafeOutputsRunsOn() = %q, want %q", result, tt.expectedRunsOn)
-			}
-		})
-	}
-}
 
 // ========================================
 // BuildWorkflowMetadataEnvVarsWithTrackerID Tests
@@ -750,7 +768,7 @@ func TestBuildWorkflowMetadataEnvVarsWithTrackerID(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := buildWorkflowMetadataEnvVarsWithTrackerID(tt.workflowName, tt.workflowSource, tt.trackerID)
+			result := buildWorkflowMetadataEnvVarsWithTrackerID(tt.workflowName, tt.workflowSource, tt.trackerID, "")
 			resultStr := strings.Join(result, "")
 
 			for _, expected := range tt.expectedVars {
@@ -793,14 +811,14 @@ func TestBuildGitHubScriptStepWithoutDownload(t *testing.T) {
 				StepID:      "test_step",
 				MainJobName: "main_job",
 				Script:      "console.log('test');",
-				Token:       "",
+				CustomToken: "",
 			},
 			expectedInSteps: []string{
 				"- name: Test Step",
 				"id: test_step",
 				"uses: actions/github-script@",
 				"env:",
-				"GH_AW_AGENT_OUTPUT: ${{ env.GH_AW_AGENT_OUTPUT }}",
+				"GH_AW_AGENT_OUTPUT: ${{ steps.setup-agent-output-env.outputs.GH_AW_AGENT_OUTPUT }}",
 				"with:",
 				"script: |",
 				"console.log('test');",
@@ -821,8 +839,8 @@ func TestBuildGitHubScriptStepWithoutDownload(t *testing.T) {
 				CustomEnvVars: []string{
 					"          CUSTOM_VAR: value\n",
 				},
-				Script: "const x = 1;",
-				Token:  "",
+				Script:      "const x = 1;",
+				CustomToken: "",
 			},
 			expectedInSteps: []string{
 				"- name: Custom Step",
@@ -989,119 +1007,6 @@ func TestBuildStandardSafeOutputEnvVars(t *testing.T) {
 			for _, notExpected := range tt.notExpectedVars {
 				if strings.Contains(resultStr, notExpected) {
 					t.Errorf("Unexpected %q in result, got: %s", notExpected, resultStr)
-				}
-			}
-		})
-	}
-}
-
-// ========================================
-// GetEnabledSafeOutputToolNames Tests
-// ========================================
-
-// TestGetEnabledSafeOutputToolNames tests that tool names are returned in sorted order
-func TestGetEnabledSafeOutputToolNames(t *testing.T) {
-	tests := []struct {
-		name        string
-		safeOutputs *SafeOutputsConfig
-		expected    []string
-	}{
-		{
-			name:        "nil safe outputs returns nil",
-			safeOutputs: nil,
-			expected:    nil,
-		},
-		{
-			name:        "empty safe outputs returns empty slice",
-			safeOutputs: &SafeOutputsConfig{},
-			expected:    nil,
-		},
-		{
-			name: "single tool",
-			safeOutputs: &SafeOutputsConfig{
-				CreateIssues: &CreateIssuesConfig{},
-			},
-			expected: []string{"create_issue"},
-		},
-		{
-			name: "multiple tools in alphabetical order",
-			safeOutputs: &SafeOutputsConfig{
-				AddComments:  &AddCommentsConfig{},
-				CreateIssues: &CreateIssuesConfig{},
-				UpdateIssues: &UpdateIssuesConfig{},
-			},
-			expected: []string{"add_comment", "create_issue", "update_issue"},
-		},
-		{
-			name: "custom jobs are sorted with standard tools",
-			safeOutputs: &SafeOutputsConfig{
-				CreateIssues: &CreateIssuesConfig{},
-				UpdateIssues: &UpdateIssuesConfig{},
-				Jobs: map[string]*SafeJobConfig{
-					"zzz_custom":    {},
-					"aaa_custom":    {},
-					"middle_custom": {},
-				},
-			},
-			expected: []string{"aaa_custom", "create_issue", "middle_custom", "update_issue", "zzz_custom"},
-		},
-		{
-			name: "all standard tools are sorted",
-			safeOutputs: &SafeOutputsConfig{
-				CreateIssues:        &CreateIssuesConfig{},
-				CreateAgentSessions: &CreateAgentSessionConfig{},
-				CreateDiscussions:   &CreateDiscussionsConfig{},
-				CloseDiscussions:    &CloseDiscussionsConfig{},
-				CloseIssues:         &CloseIssuesConfig{},
-				ClosePullRequests:   &ClosePullRequestsConfig{},
-				AddComments:         &AddCommentsConfig{},
-				CreatePullRequests:  &CreatePullRequestsConfig{},
-				AddLabels:           &AddLabelsConfig{},
-				AddReviewer:         &AddReviewerConfig{},
-				AssignMilestone:     &AssignMilestoneConfig{},
-				UpdateIssues:        &UpdateIssuesConfig{},
-				UpdatePullRequests:  &UpdatePullRequestsConfig{},
-				NoOp:                &NoOpConfig{},
-			},
-			// Expected order is alphabetical
-			expected: []string{
-				"add_comment",
-				"add_labels",
-				"add_reviewer",
-				"assign_milestone",
-				"close_discussion",
-				"close_issue",
-				"close_pull_request",
-				"create_agent_session",
-				"create_discussion",
-				"create_issue",
-				"create_pull_request",
-				"noop",
-				"update_issue",
-				"update_pull_request",
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := GetEnabledSafeOutputToolNames(tt.safeOutputs)
-
-			if len(result) != len(tt.expected) {
-				t.Errorf("Expected %d tools, got %d: %v", len(tt.expected), len(result), result)
-				return
-			}
-
-			for i, tool := range result {
-				if tool != tt.expected[i] {
-					t.Errorf("Tool at index %d: expected %q, got %q", i, tt.expected[i], tool)
-				}
-			}
-
-			// Verify the list is sorted
-			for i := 1; i < len(result); i++ {
-				if result[i-1] > result[i] {
-					t.Errorf("Tools not in sorted order: %q comes after %q", result[i-1], result[i])
 				}
 			}
 		})

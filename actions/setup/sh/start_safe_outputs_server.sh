@@ -1,23 +1,25 @@
 #!/usr/bin/env bash
+set +o histexpand
+
 # Start Safe Outputs MCP HTTP Server
 # This script starts the safe-outputs MCP server and waits for it to become ready
 
 set -e
 
-cd /opt/gh-aw/safeoutputs || exit 1
+cd ${RUNNER_TEMP}/gh-aw/safeoutputs || exit 1
 
 # Verify required files exist
 echo "Verifying safe-outputs setup..."
 
 # Check core files (mcp-server.cjs and tools.json are required)
 if [ ! -f mcp-server.cjs ]; then
-  echo "ERROR: mcp-server.cjs not found in /opt/gh-aw/safeoutputs"
-  ls -la /opt/gh-aw/safeoutputs/
+  echo "ERROR: mcp-server.cjs not found in ${RUNNER_TEMP}/gh-aw/safeoutputs"
+  ls -la ${RUNNER_TEMP}/gh-aw/safeoutputs/
   exit 1
 fi
 if [ ! -f tools.json ]; then
-  echo "ERROR: tools.json not found in /opt/gh-aw/safeoutputs"
-  ls -la /opt/gh-aw/safeoutputs/
+  echo "ERROR: tools.json not found in ${RUNNER_TEMP}/gh-aw/safeoutputs"
+  ls -la ${RUNNER_TEMP}/gh-aw/safeoutputs/
   exit 1
 fi
 
@@ -30,14 +32,20 @@ fi
 # These files are required by safe_outputs_mcp_server_http.cjs and its dependencies
 REQUIRED_DEPS=(
   "safe_outputs_mcp_server_http.cjs"
+  "safe_outputs_mcp_arguments.cjs"
   "mcp_http_transport.cjs"
   "mcp_logger.cjs"
   "safe_outputs_bootstrap.cjs"
   "error_helpers.cjs"
   "safe_outputs_append.cjs"
   "safe_outputs_handlers.cjs"
+  "intent_probe.cjs"
+  "sanitize_title.cjs"
+  "issue_title_dedup.cjs"
   "safe_outputs_tools_loader.cjs"
   "safe_outputs_config.cjs"
+  "safe_outputs_config_redact.cjs"
+  "checkout_manifest.cjs"
 )
 
 MISSING_FILES=()
@@ -48,13 +56,13 @@ for dep in "${REQUIRED_DEPS[@]}"; do
 done
 
 if [ ${#MISSING_FILES[@]} -gt 0 ]; then
-  echo "ERROR: Missing required dependency files in /opt/gh-aw/safeoutputs/"
+  echo "ERROR: Missing required dependency files in ${RUNNER_TEMP}/gh-aw/safeoutputs/"
   for file in "${MISSING_FILES[@]}"; do
     echo "  - $file"
   done
   echo
   echo "Current directory contents:"
-  ls -la /opt/gh-aw/safeoutputs/
+  ls -la ${RUNNER_TEMP}/gh-aw/safeoutputs/
   echo
   echo "These files should have been copied by the Setup Scripts action."
   echo "This usually indicates a problem with the actions/setup step."
@@ -103,7 +111,6 @@ for i in {1..60}; do
     echo "Safe Outputs MCP server is ready (attempt $i/60)"
     
     # Print the startup log for debugging
-    echo "::notice::Safe Outputs MCP Server Startup Log"
     echo "::group::Server Log Contents"
     cat /tmp/gh-aw/mcp-logs/safeoutputs/server.log
     echo "::endgroup::"
@@ -128,5 +135,5 @@ done
 # Output the configuration for the MCP client
 {
   echo "port=$GH_AW_SAFE_OUTPUTS_PORT"
-  echo "api_key=$GH_AW_SAFE_OUTPUTS_API_KEY"
+  echo "api_key=${GH_AW_SAFE_OUTPUTS_API_KEY@Q}"
 } >> "$GITHUB_OUTPUT"

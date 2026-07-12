@@ -1,11 +1,15 @@
 package cli
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/stringutil"
 	"github.com/github/gh-aw/pkg/workflow"
 	"github.com/goccy/go-yaml"
@@ -13,33 +17,21 @@ import (
 
 var compileValidationLog = logger.New("cli:compile_validation")
 
-// RunActionlintOnFiles runs actionlint on multiple lock files in a single batch
-// This is more efficient than running actionlint once per file
-func RunActionlintOnFiles(lockFiles []string, verbose bool, strict bool) error {
-	if len(lockFiles) == 0 {
-		return nil
-	}
-	return runActionlintOnFile(lockFiles, verbose, strict)
-}
-
-// RunZizmorOnFiles runs zizmor on multiple lock files in a single batch
-// This is more efficient than running zizmor once per file
-func RunZizmorOnFiles(lockFiles []string, verbose bool, strict bool) error {
-	if len(lockFiles) == 0 {
-		return nil
-	}
-	return runZizmorOnFiles(lockFiles, verbose, strict)
-}
-
-// RunPoutineOnDirectory runs poutine security scanner once on a directory
-// Poutine scans all workflows in a directory, so it only needs to run once
-func RunPoutineOnDirectory(workflowDir string, verbose bool, strict bool) error {
-	return runPoutineOnDirectory(workflowDir, verbose, strict)
+// CompileValidationOptions holds optional validation flags for workflow compilation.
+type CompileValidationOptions struct {
+	Verbose              bool
+	RunZizmorPerFile     bool
+	RunPoutinePerFile    bool
+	RunActionlintPerFile bool
+	Strict               bool
+	ValidateActionSHAs   bool
 }
 
 // CompileWorkflowWithValidation compiles a workflow with always-on YAML validation for CLI usage
-func CompileWorkflowWithValidation(compiler *workflow.Compiler, filePath string, verbose bool, runZizmorPerFile bool, runPoutinePerFile bool, runActionlintPerFile bool, strict bool, validateActionSHAs bool) error {
-	compileValidationLog.Printf("Compiling workflow with validation: file=%s, strict=%v, validateSHAs=%v", filePath, strict, validateActionSHAs)
+func CompileWorkflowWithValidation(ctx context.Context, compiler *workflow.Compiler, filePath string, opts CompileValidationOptions) error {
+	compileValidationLog.Printf("Compiling workflow with validation: file=%s, strict=%v, validateSHAs=%v", filePath, opts.Strict, opts.ValidateActionSHAs)
+
+	compiler.SetContext(ctx)
 
 	// Set workflow identifier for schedule scattering (use repository-relative path for stability)
 	relPath, err := getRepositoryRelativePath(filePath)
@@ -51,10 +43,15 @@ func CompileWorkflowWithValidation(compiler *workflow.Compiler, filePath string,
 	compiler.SetWorkflowIdentifier(relPath)
 
 	// Set repository slug for this specific file (may differ from CWD's repo)
+	// Uses SetRepositorySlugIfUnlocked so that an explicit --schedule-seed flag is never overridden.
 	fileRepoSlug := getRepositorySlugFromRemoteForPath(filePath)
 	if fileRepoSlug != "" {
-		compiler.SetRepositorySlug(fileRepoSlug)
-		compileValidationLog.Printf("Repository slug for file set: %s", fileRepoSlug)
+		if compiler.IsRepositorySlugLocked() {
+			compileValidationLog.Printf("Repository slug from file remote (%s) ignored: overridden via --schedule-seed (%s)", fileRepoSlug, compiler.GetRepositorySlug())
+		} else {
+			compiler.SetRepositorySlugIfUnlocked(fileRepoSlug)
+			compileValidationLog.Printf("Repository slug for file set: %s", fileRepoSlug)
+		}
 	}
 
 	// Compile the workflow first
@@ -85,34 +82,34 @@ func CompileWorkflowWithValidation(compiler *workflow.Compiler, filePath string,
 	}
 
 	// Validate action SHAs if requested
-	if validateActionSHAs {
+	if opts.ValidateActionSHAs {
 		compileValidationLog.Print("Validating action SHAs in lock file")
 		// Use the compiler's shared action cache to benefit from cached resolutions
 		actionCache := compiler.GetSharedActionCache()
-		if err := workflow.ValidateActionSHAsInLockFile(lockFile, actionCache, verbose); err != nil {
+		if err := workflow.ValidateActionSHAsInLockFile(ctx, lockFile, actionCache, opts.Verbose); err != nil {
 			// Action SHA validation warnings are non-fatal
 			compileValidationLog.Printf("Action SHA validation completed with warnings: %v", err)
 		}
 	}
 
 	// Run zizmor on the generated lock file if requested
-	if runZizmorPerFile {
-		if err := runZizmorOnFile(lockFile, verbose, strict); err != nil {
+	if opts.RunZizmorPerFile {
+		if err := runZizmorOnFile(lockFile, opts.Verbose, opts.Strict); err != nil {
 			return fmt.Errorf("zizmor security scan failed: %w", err)
 		}
 	}
 
 	// Run poutine on the generated lock file if requested
-	if runPoutinePerFile {
-		if err := runPoutineOnFile(lockFile, verbose, strict); err != nil {
+	if opts.RunPoutinePerFile {
+		if err := runPoutineOnFile(lockFile, opts.Verbose, opts.Strict); err != nil {
 			return fmt.Errorf("poutine security scan failed: %w", err)
 		}
 	}
 
 	// Run actionlint on the generated lock file if requested
 	// Note: For batch processing, use RunActionlintOnFiles instead
-	if runActionlintPerFile {
-		if err := runActionlintOnFile([]string{lockFile}, verbose, strict); err != nil {
+	if opts.RunActionlintPerFile {
+		if err := runActionlintOnFiles(ctx, []string{lockFile}, opts.Verbose, opts.Strict); err != nil {
 			return fmt.Errorf("actionlint linter failed: %w", err)
 		}
 	}
@@ -122,8 +119,10 @@ func CompileWorkflowWithValidation(compiler *workflow.Compiler, filePath string,
 
 // CompileWorkflowDataWithValidation compiles from already-parsed WorkflowData with validation
 // This avoids re-parsing when the workflow data has already been parsed
-func CompileWorkflowDataWithValidation(compiler *workflow.Compiler, workflowData *workflow.WorkflowData, filePath string, verbose bool, runZizmorPerFile bool, runPoutinePerFile bool, runActionlintPerFile bool, strict bool, validateActionSHAs bool) error {
+func CompileWorkflowDataWithValidation(ctx context.Context, compiler *workflow.Compiler, workflowData *workflow.WorkflowData, filePath string, opts CompileValidationOptions) error {
 	compileValidationLog.Printf("Compiling from parsed WorkflowData: file=%s", filePath)
+
+	compiler.SetContext(ctx)
 
 	// Compile the workflow using already-parsed data
 	if err := compiler.CompileWorkflowData(workflowData, filePath); err != nil {
@@ -153,34 +152,34 @@ func CompileWorkflowDataWithValidation(compiler *workflow.Compiler, workflowData
 	}
 
 	// Validate action SHAs if requested
-	if validateActionSHAs {
+	if opts.ValidateActionSHAs {
 		compileValidationLog.Print("Validating action SHAs in lock file")
 		// Use the compiler's shared action cache to benefit from cached resolutions
 		actionCache := compiler.GetSharedActionCache()
-		if err := workflow.ValidateActionSHAsInLockFile(lockFile, actionCache, verbose); err != nil {
+		if err := workflow.ValidateActionSHAsInLockFile(ctx, lockFile, actionCache, opts.Verbose); err != nil {
 			// Action SHA validation warnings are non-fatal
 			compileValidationLog.Printf("Action SHA validation completed with warnings: %v", err)
 		}
 	}
 
 	// Run zizmor on the generated lock file if requested
-	if runZizmorPerFile {
-		if err := runZizmorOnFile(lockFile, verbose, strict); err != nil {
+	if opts.RunZizmorPerFile {
+		if err := runZizmorOnFile(lockFile, opts.Verbose, opts.Strict); err != nil {
 			return fmt.Errorf("zizmor security scan failed: %w", err)
 		}
 	}
 
 	// Run poutine on the generated lock file if requested
-	if runPoutinePerFile {
-		if err := runPoutineOnFile(lockFile, verbose, strict); err != nil {
+	if opts.RunPoutinePerFile {
+		if err := runPoutineOnFile(lockFile, opts.Verbose, opts.Strict); err != nil {
 			return fmt.Errorf("poutine security scan failed: %w", err)
 		}
 	}
 
 	// Run actionlint on the generated lock file if requested
 	// Note: For batch processing, use RunActionlintOnFiles instead
-	if runActionlintPerFile {
-		if err := runActionlintOnFile([]string{lockFile}, verbose, strict); err != nil {
+	if opts.RunActionlintPerFile {
+		if err := runActionlintOnFiles(ctx, []string{lockFile}, opts.Verbose, opts.Strict); err != nil {
 			return fmt.Errorf("actionlint linter failed: %w", err)
 		}
 	}
@@ -197,18 +196,18 @@ func validateCompileConfig(config CompileConfig) error {
 	if config.Dependabot {
 		if len(config.MarkdownFiles) > 0 {
 			compileValidationLog.Print("Config validation failed: dependabot flag with specific files")
-			return fmt.Errorf("--dependabot flag cannot be used with specific workflow files")
+			return errors.New("--dependabot flag cannot be used with specific workflow files")
 		}
-		if config.WorkflowDir != "" && config.WorkflowDir != ".github/workflows" {
+		if config.WorkflowDir != "" && config.WorkflowDir != constants.GetWorkflowDir() {
 			compileValidationLog.Printf("Config validation failed: dependabot with custom dir: %s", config.WorkflowDir)
-			return fmt.Errorf("--dependabot flag cannot be used with custom --dir")
+			return errors.New("--dependabot flag cannot be used with custom --dir")
 		}
 	}
 
 	// Validate purge flag usage
 	if config.Purge && len(config.MarkdownFiles) > 0 {
 		compileValidationLog.Print("Config validation failed: purge flag with specific files")
-		return fmt.Errorf("--purge flag can only be used when compiling all markdown files (no specific files specified)")
+		return errors.New("--purge flag can only be used when compiling all markdown files (no specific files specified)")
 	}
 
 	// Validate workflow directory path
@@ -219,4 +218,51 @@ func validateCompileConfig(config CompileConfig) error {
 
 	compileValidationLog.Print("Config validation successful")
 	return nil
+}
+
+// validateActionModeConfig validates the action mode configuration
+func validateActionModeConfig(actionMode string) error {
+	if actionMode == "" {
+		return nil
+	}
+
+	mode := workflow.ActionMode(actionMode)
+	if !mode.IsValid() {
+		// ActionModeScript is intentionally excluded from this user-facing error:
+		// it remains internal and is not advertised as a CLI-supported mode.
+		return fmt.Errorf("invalid action mode '%s'. Must be 'dev', 'release', or 'action'", actionMode)
+	}
+
+	return nil
+}
+
+// sanitizeValidationResults creates a sanitized copy of validation results with all
+// error and warning messages sanitized to remove potential secret key names.
+// This is applied at the JSON output boundary to ensure no sensitive information
+// is leaked regardless of where error messages originated.
+func sanitizeValidationResults(results []ValidationResult) []ValidationResult {
+	if results == nil {
+		return nil
+	}
+
+	compileValidationLog.Printf("Sanitizing validation results: workflow_count=%d", len(results))
+
+	sanitizeError := func(e CompileValidationError) CompileValidationError {
+		return CompileValidationError{
+			Type:    e.Type,
+			Message: stringutil.SanitizeErrorMessage(e.Message),
+			Line:    e.Line,
+		}
+	}
+
+	return sliceutil.Map(results, func(result ValidationResult) ValidationResult {
+		return ValidationResult{
+			Workflow:     result.Workflow,
+			Valid:        result.Valid,
+			CompiledFile: result.CompiledFile,
+			Errors:       sliceutil.Map(result.Errors, sanitizeError),
+			Warnings:     sliceutil.Map(result.Warnings, sanitizeError),
+			Labels:       result.Labels,
+		}
+	})
 }

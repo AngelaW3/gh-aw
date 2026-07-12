@@ -60,18 +60,18 @@ func TestAgentVersionInAwInfo(t *testing.T) {
 			description:          "Should use default version when not provided",
 		},
 		{
-			name:                 "Custom engine with explicit version",
-			engineID:             "custom",
-			explicitVersion:      "1.0.0",
-			expectedAgentVersion: "1.0.0",
+			name:                 "Pi with explicit version",
+			engineID:             "pi",
+			explicitVersion:      "0.2.0",
+			expectedAgentVersion: "0.2.0",
 			description:          "Should use explicit version when provided",
 		},
 		{
-			name:                 "Custom engine without version",
-			engineID:             "custom",
+			name:                 "Pi with default version",
+			engineID:             "pi",
 			explicitVersion:      "",
-			expectedAgentVersion: "",
-			description:          "Should use empty string for custom engines without version",
+			expectedAgentVersion: string(constants.DefaultPiVersion),
+			description:          "Should use default version when not provided",
 		},
 	}
 
@@ -102,19 +102,22 @@ func TestAgentVersionInAwInfo(t *testing.T) {
 			compiler.generateCreateAwInfo(&yaml, workflowData, engine)
 			output := yaml.String()
 
-			// Check that agent_version is set correctly
-			expectedLine := `agent_version: "` + tt.expectedAgentVersion + `"`
+			// Check that GH_AW_INFO_AGENT_VERSION is set correctly
+			expectedLine := `GH_AW_INFO_AGENT_VERSION: "` + tt.expectedAgentVersion + `"`
 			if !strings.Contains(output, expectedLine) {
 				t.Errorf("%s: Expected output to contain '%s', got:\n%s",
 					tt.description, expectedLine, output)
 			}
 
-			// Also verify that the version field matches (for non-custom engines with defaults)
-			if tt.explicitVersion != "" {
-				expectedVersionLine := `version: "` + tt.explicitVersion + `"`
-				if !strings.Contains(output, expectedVersionLine) {
-					t.Errorf("Expected output to contain version '%s'", expectedVersionLine)
-				}
+			// GH_AW_INFO_VERSION should always be set: explicit version takes priority,
+			// otherwise the installation version (same as GH_AW_INFO_AGENT_VERSION) is used.
+			expectedVersion := tt.explicitVersion
+			if expectedVersion == "" {
+				expectedVersion = tt.expectedAgentVersion
+			}
+			expectedVersionLine := `GH_AW_INFO_VERSION: "` + expectedVersion + `"`
+			if !strings.Contains(output, expectedVersionLine) {
+				t.Errorf("Expected output to contain version '%s', got:\n%s", expectedVersionLine, output)
 			}
 		})
 	}
@@ -164,10 +167,16 @@ func TestGetInstallationVersion(t *testing.T) {
 			expectedVersion: string(constants.DefaultCodexVersion),
 		},
 		{
-			name:            "Custom engine without version",
-			engineID:        "custom",
+			name:            "Pi with explicit version",
+			engineID:        "pi",
+			explicitVersion: "0.2.0",
+			expectedVersion: "0.2.0",
+		},
+		{
+			name:            "Pi without explicit version",
+			engineID:        "pi",
 			explicitVersion: "",
-			expectedVersion: "",
+			expectedVersion: string(constants.DefaultPiVersion),
 		},
 	}
 

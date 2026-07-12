@@ -1,5 +1,5 @@
 ---
-title: Permissions
+title: GitHub Tools Read Permissions
 description: Configure GitHub Actions permissions for agentic workflows
 sidebar:
   order: 500
@@ -16,36 +16,57 @@ safe-outputs:
   add-comment:
 ```
 
-## Permission Model
+This separation provides an audit trail, limits blast radius if an agent misbehaves, supports compliance approval gates, and defends against prompt injection. Safe outputs add one extra job but provide critical safety guarantees.
 
-### Security-First Design
+## Permission Scopes
 
-Agentic workflows follow a principle of least privilege:
+Key read permission scopes include:
 
-- **Read-only by default**: Main job runs with minimal read permissions only
-- **Write through safe outputs**: Write operations happen in separate jobs with sanitized content
-- **No direct write permissions**: Use safe-outputs instead of `write` permissions in the main job
+- `contents` (code access)
+- `issues` (issue management)
+- `pull-requests` (PR management)
+- `discussions` (discussions and comments)
+- `actions` (workflow control)
+- `checks` (checks and statuses)
+- `deployments` (deployment management)
+- `packages` (package management)
+- `pages` (GitHub Pages management)
+- `statuses` (commit status management)
 
-This model prevents AI agents from accidentally or maliciously modifying repository content during execution.
+See [GitHub's permissions reference](https://docs.github.com/en/actions/using-jobs/assigning-permissions-to-jobs) for the complete list.
 
-### Why This Model?
+**Shorthand Options:**
 
-AI agents require careful security controls:
+- **`read-all`**: Read access to all scopes (useful for inspection workflows)
+- **`{}`**: No permissions (for computation-only workflows)
 
-- **Audit Trail**: Separating read (agent) from write (safe outputs) provides clear accountability for all changes
-- **Blast Radius Containment**: If an agent misbehaves, it cannot modify code, merge PRs, or delete resources
-- **Compliance**: Many organizations require approval workflows for automated changes - safe outputs provide the approval gate
-- **Defense in Depth**: Even if prompt injection occurs, the agent cannot perform destructive actions
+### GitHub App-Only Permissions
 
-This model trades convenience for security. Safe outputs add one extra job but provide critical safety guarantees.
+Certain permission scopes require [additional authentication](/gh-aw/reference/github-tools/#additional-authentication-for-github-tools). These include:
 
-### Permission Scopes
+> **Note:** All scopes in this section must always be declared as `read`.
 
-Key permissions include `contents` (code access), `issues` (issue management), `pull-requests` (PR management), `discussions`, `actions` (workflow control), `checks`, `deployments`, `packages`, `pages`, and `statuses`. Each has read and write levels. See [GitHub's permissions reference](https://docs.github.com/en/actions/using-jobs/assigning-permissions-to-jobs) for the complete list.
+**Repository-level** (repository configuration and access):
+`administration`, `environments`, `git-signing`, `workflows`, `repository-hooks`,
+`single-file`, `codespaces`, `repository-custom-properties`
 
-#### Special Permission: `id-token`
+**Organization-level** (organization membership and settings):
+`organization-projects`, `members`, `organization-administration`, `team-discussions`,
+`organization-hooks`, `organization-members`, `organization-packages`,
+`organization-self-hosted-runners`, `organization-custom-org-roles`,
+`organization-custom-properties`, `organization-custom-repository-roles`,
+`organization-announcement-banners`, `organization-events`, `organization-plan`,
+`organization-user-blocking`, `organization-personal-access-token-requests`,
+`organization-personal-access-tokens`, `organization-copilot`, `organization-codespaces`
 
-The `id-token: write` permission is a special case that is explicitly allowed in workflows, including strict mode. This permission enables [OpenID Connect (OIDC) authentication](https://docs.github.com/en/actions/deployment/security-hardening-your-deployments/about-security-hardening-with-openid-connect) for cloud provider authentication (AWS, GCP, Azure) without storing long-lived credentials.
+**User-level** (user account access):
+`email-addresses`, `codespaces-lifecycle-admin`, `codespaces-metadata`
+
+### Special Permission: `id-token`
+
+The `id-token` permission controls access to GitHub's OIDC token service for [OpenID Connect (OIDC) authentication](https://docs.github.com/en/actions/deployment/security-hardening-your-deployments/about-security-hardening-with-openid-connect) with cloud providers (AWS, GCP, Azure).
+
+The only valid values are `write` and `none`. `id-token: read` is not a valid permission and will be rejected at compile time.
 
 Unlike other write permissions, `id-token: write` does not grant any ability to modify repository content. It only allows the workflow to request a short-lived OIDC token from GitHub's token service for authentication with external cloud providers.
 
@@ -56,126 +77,21 @@ permissions:
   contents: read       # Read repository code
 ```
 
-This permission is safe to use and does not require safe-outputs, even in strict mode.
+This permission does not require safe-outputs.
 
-## Configuration
+### Special Permission: `copilot-requests: write`
 
-### Basic Configuration
-
-Specify individual permission levels:
+The `copilot-requests: write` permission enables Copilot inference using the built-in GitHub Actions token. This is the recommended way to authenticate Copilot for workflows running in organizations with a Copilot subscription.
 
 ```yaml wrap
 permissions:
   contents: read
-  actions: read
-safe-outputs:
-  create-issue:
+  copilot-requests: write
 ```
 
-### Shorthand Options
+When `copilot-requests: write` is set, gh-aw uses the GitHub Actions token for all Copilot inference calls. `COPILOT_GITHUB_TOKEN` and `GH_AW_GITHUB_TOKEN` are **ignored** for inference — you do not need to configure either secret. Billing is handled centrally through your organization's Copilot plan.
 
-- **`read-all`**: Read access to all scopes (useful for inspection workflows)
-- **`{}`**: No permissions (for computation-only workflows)
-
-> [!CAUTION]
-> Avoid using `write-all` or direct write permissions in agentic workflows. Use [safe outputs](/gh-aw/reference/safe-outputs/) instead for secure write operations.
-
-## Common Patterns
-
-All workflows should use read-only permissions with safe outputs for write operations:
-
-```yaml wrap
-# IssueOps: Read code, comment via safe outputs
-permissions:
-  contents: read
-  actions: read
-safe-outputs:
-  add-comment:
-    max: 5
-
-# PR Review: Read code, review via safe outputs
-permissions:
-  contents: read
-  actions: read
-safe-outputs:
-  create-pr-review-comment:
-    max: 10
-
-# Scheduled: Analysis with issue creation via safe outputs
-permissions:
-  contents: read
-  actions: read
-safe-outputs:
-  create-issue:
-    max: 3
-
-# Manual: Admin tasks with approval gate
-permissions: read-all
-manual-approval: production
-```
-
-## Safe Outputs
-
-Write operations use safe outputs instead of direct API access. This provides content sanitization, rate limiting, audit trails, and security isolation by separating write permissions from AI execution. See [Safe Outputs](/gh-aw/reference/safe-outputs/) for details.
-
-## Permission Validation
-
-Run `gh aw compile workflow.md` to validate permissions. Common errors include undefined permissions, direct write permissions in the main job (use safe outputs instead), and insufficient permissions for declared tools. Use `--strict` mode to enforce read-only permissions and require explicit network configuration.
-
-### Write Permission Policy
-
-Write permissions are blocked by default to enforce the security-first design. Workflows with write permissions will fail compilation with an error:
-
-```
-Write permissions are not allowed.
-
-Found write permissions:
-  - contents: write
-
-To fix this issue, change write permissions to read:
-permissions:
-  contents: read
-```
-
-**Exception:** The `id-token: write` permission is explicitly allowed as it is used for OIDC authentication with cloud providers and does not grant repository write access.
-
-#### Migrating Existing Workflows
-
-To migrate workflows with write permissions, use the automated codemod (recommended):
-```bash
-# Check what would be changed (dry-run)
-gh aw fix workflow.md
-
-# Apply the fix
-gh aw fix workflow.md --write
-```
-
-This automatically converts all write permissions to read permissions.
-
-> [!TIP]
-> Use Safe Outputs Instead
-> For workflows that need to make changes to your repository, use [safe outputs](/gh-aw/reference/safe-outputs/) instead of write permissions. Safe outputs provide a secure way to create issues, pull requests, and comments without granting direct write access to the AI agent.
-   :::
-
-#### Scope
-
-This validation applies to:
-- Top-level workflow `permissions:` configuration
-
-This validation does **not** apply to:
-- Custom jobs (defined in `jobs:` section)
-- Safe outputs jobs (defined in `safe-outputs.job:` section)
-
-Custom jobs and safe outputs jobs can have their own permission requirements based on their specific needs.
-
-### Tool-Specific Requirements
-
-Some tools require specific permissions to function:
-
-- **`agentic-workflows`**: Requires `actions: read` to access workflow logs and run data
-- **GitHub Model Context Protocol (MCP) toolsets**: See [Tools](/gh-aw/reference/tools/) for GitHub API permission requirements
-
-The compiler validates these requirements and provides clear error messages when permissions are missing.
+The only valid value is `write`. See [Authentication → `copilot-requests: write` permission](/gh-aw/reference/auth/#copilot-requests-write-permission) for setup details and prerequisites.
 
 ## Related Documentation
 

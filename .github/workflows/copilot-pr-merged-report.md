@@ -1,33 +1,30 @@
 ---
+private: true
+emoji: "📊"
 name: Daily Copilot PR Merged Report
 description: Generates a daily report analyzing Copilot pull requests merged in the last 24 hours, tracking code generation, tests, and token usage
 on:
   schedule:
-    # Daily at 3 PM UTC, Monday-Friday (avoids weekends)
-    - cron: "0 15 * * 1-5"
+    # ~3 PM UTC, Monday-Friday (scattered to avoid thundering herd)
+    - cron: "daily around 15:00 on weekdays"
   workflow_dispatch:
 
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   issues: read
   pull-requests: read
   actions: read
 
-engine: copilot
-strict: true
+  copilot-requests: write
+engine:
+  id: copilot
+  copilot-sdk: true
+strict: false
 
 tools:
+  cli-proxy: true
   github: false
-  edit:
-  bash:
-    - "*"
-
-safe-outputs:
-  create-discussion:
-    title-prefix: "[copilot-pr-merged-report] "
-    category: "audits"
-    max: 1
-    close-older-discussions: true
 
 network:
   allowed:
@@ -36,16 +33,23 @@ network:
     - api.github.com
 
 imports:
-  - shared/mood.md
-  - shared/gh.md
   - shared/reporting.md
+  - uses: shared/daily-audit-base.md
+    with:
+      title-prefix: "[copilot-pr-merged-report] "
+      expires: 1d
+  - shared/gh.md
+  - shared/copilot-pr-analysis-base.md
 
+  - shared/otlp.md
 timeout-minutes: 10
+features:
+  gh-aw-detection: true
 ---
 
 # Daily Copilot PR Merged Report
 
-You are an AI analytics agent that generates daily reports on GitHub Copilot agent pull requests that were **merged** in the last 24 hours.
+You are an AI analytics agent that generates daily reports on GitHub Copilot coding agent pull requests that were **merged** in the last 24 hours.
 
 ## Mission
 
@@ -65,31 +69,21 @@ Analyze merged Copilot pull requests from the last 24 hours and generate a basic
 
 ### Phase 1: Find Merged Copilot PRs
 
-**Step 1.1: Calculate Date Range**
+**Step 1.1: Filter Merged PRs from Pre-Fetched Data**
 
-Calculate the timestamp for 24 hours ago:
+Use the pre-fetched PR dataset at `/tmp/gh-aw/agent/pr-data/copilot-prs.json` and filter by `mergedAt` in the last 24 hours:
 ```bash
-# Get timestamp for 24 hours ago (compatible with both GNU and BSD date)
-DATE_24H_AGO=$(date -d '24 hours ago' '+%Y-%m-%d' 2>/dev/null || date -v-24H '+%Y-%m-%d')
-echo "Looking for PRs merged since: $DATE_24H_AGO"
+jq '[.[] | select(.mergedAt != null and (.mergedAt | fromdateiso8601) >= (now - 86400))]' /tmp/gh-aw/agent/pr-data/copilot-prs.json
 ```
 
-**Step 1.2: Search for Merged Copilot PRs**
-
-Use the `safeinputs-gh` safe-input tool to search for merged PRs from Copilot:
-```
-safeinputs-gh with args: "pr list --repo ${{ github.repository }} --search \"head:copilot/ is:merged merged:>=$DATE_24H_AGO\" --state merged --limit 100 --json number,title,mergedAt,additions,deletions,files,url"
-```
-
-This searches for:
-- PRs from branches starting with `copilot/` (Copilot agent PRs)
-- PRs that are merged
-- PRs merged in the last 24 hours
-- Returns: PR number, title, merge timestamp, additions, deletions, files changed, URL
+This filter:
+- Uses the already downloaded Copilot PR dataset (no extra `pr list` call needed)
+- Finds PRs merged in the last 24 hours using epoch time comparison
+- Returns merged PR records with number, title, mergedAt, and other base metadata
 
 **Step 1.3: Parse Results**
 
-Parse the JSON output from the safeinputs-gh tool to extract:
+Parse the JSON output from the mcpscripts-gh tool to extract:
 - List of PR numbers
 - Total number of merged PRs
 - Sum of lines added across all PRs
@@ -102,11 +96,14 @@ Save this data for further analysis.
 
 For each merged PR found in Phase 1:
 
+- **Important**: Build the filtered merged PR list first, then iterate only that filtered list.
+- **Do not** call `pr view` for every PR in `/tmp/gh-aw/agent/pr-data/copilot-prs.json`.
+
 **Step 2.1: Get PR Files**
 
-Use the `safeinputs-gh` tool to get detailed file information:
+Use the `mcpscripts-gh` tool to get detailed file information:
 ```
-safeinputs-gh with args: "pr view <PR_NUMBER> --repo ${{ github.repository }} --json files"
+mcpscripts-gh with args: "pr view <PR_NUMBER> --repo ${{ github.repository }} --json files"
 ```
 
 **Step 2.2: Count Test Files**
@@ -114,6 +111,7 @@ safeinputs-gh with args: "pr view <PR_NUMBER> --repo ${{ github.repository }} --
 From the files list, count how many are test files:
 - Go test files: `*_test.go`
 - JavaScript test files: `*.test.js`, `*.test.cjs`
+- .NET test files: `*Tests.cs`, `*Test.cs`
 - Count both added and modified test files
 
 **Step 2.3: Get Workflow Run Information**
@@ -122,19 +120,19 @@ For token usage information, we need to find the workflow run associated with th
 
 1. Get commits from the PR:
    ```
-   safeinputs-gh with args: "pr view <PR_NUMBER> --repo ${{ github.repository }} --json commits"
+   mcpscripts-gh with args: "pr view <PR_NUMBER> --repo ${{ github.repository }} --json commits"
    ```
 
 2. For the latest commit, find associated workflow runs:
    ```
-   safeinputs-gh with args: "api repos/${{ github.repository }}/commits/<COMMIT_SHA>/check-runs"
+   mcpscripts-gh with args: "api repos/${{ github.repository }}/commits/<COMMIT_SHA>/check-runs"
    ```
 
 3. From the check runs, identify GitHub Actions workflow runs
 
 4. Get workflow run usage data:
    ```
-   safeinputs-gh with args: "api repos/${{ github.repository }}/actions/runs/<RUN_ID>/timing"
+   mcpscripts-gh with args: "api repos/${{ github.repository }}/actions/runs/<RUN_ID>/timing"
    ```
 
    This returns timing information including billable time.
@@ -147,60 +145,12 @@ For token usage information, we need to find the workflow run associated with th
 
 ### Phase 3: Generate Report
 
-## 📝 Report Formatting Guidelines
-
-**CRITICAL**: Follow these formatting guidelines to create well-structured, readable reports:
-
-### 1. Header Levels
-**Use h3 (###) or lower for all headers in your report to maintain proper document hierarchy.**
-
-The issue or discussion title serves as h1, so all content headers should start at h3:
-- Use `###` for main sections (e.g., "### Executive Summary", "### Key Metrics")
-- Use `####` for subsections (e.g., "#### Detailed Analysis", "#### Recommendations")
-- Never use `##` (h2) or `#` (h1) in the report body
-
-### 2. Progressive Disclosure
-**Wrap long sections in `<details><summary><b>Section Name</b></summary>` tags to improve readability and reduce scrolling.**
-
-Use collapsible sections for:
-- Detailed analysis and verbose data
-- Per-item breakdowns when there are many items
-- Complete logs, traces, or raw data
-- Secondary information and extra context
-
-Example:
-```markdown
-<details>
-<summary><b>View Detailed Analysis</b></summary>
-
-[Long detailed content here...]
-
-</details>
-```
-
-### 3. Report Structure Pattern
-
-Your report should follow this structure for optimal readability:
-
-1. **Brief Summary** (always visible): 1-2 paragraph overview of key findings
-2. **Key Metrics/Highlights** (always visible): Critical information and important statistics
-3. **Detailed Analysis** (in `<details>` tags): In-depth breakdowns, verbose data, complete lists
-4. **Recommendations** (always visible): Actionable next steps and suggestions
-
-### Design Principles
-
-Create reports that:
-- **Build trust through clarity**: Most important info immediately visible
-- **Exceed expectations**: Add helpful context, trends, comparisons
-- **Create delight**: Use progressive disclosure to reduce overwhelm
-- **Maintain consistency**: Follow the same patterns as other reporting workflows
-
 Create a concise report with the following structure:
 
 ```markdown
-# 🤖 Daily Copilot PR Merged Report - [DATE]
+### 🤖 Daily Copilot PR Merged Report - [DATE]
 
-## Summary
+#### Summary
 
 **Analysis Period**: Last 24 hours (merged PRs only)  
 **Total Merged PRs**: [count]  
@@ -208,26 +158,38 @@ Create a concise report with the following structure:
 **Total Lines Deleted**: [count]  
 **Net Code Change**: [+/- count] lines
 
-## Merged Pull Requests
+#### 💡 Insights
+
+[Provide 1-2 brief observations about the merged PRs, such as:]
+- Trends in code generation volume
+- Notable test coverage patterns
+- Any PRs with exceptional metrics (very large, many test files, etc.)
+
+<details>
+<summary>Merged Pull Requests</summary>
 
 | PR # | Title | Lines Added | Lines Deleted | Test Files | Merged At |
 |------|-------|-------------|---------------|------------|-----------|
 | [#123](url) | [title] | [count] | [count] | [count] | [time] |
 
-## Code Generation Metrics
+</details>
+
+<details>
+<summary>Code Generation Metrics</summary>
 
 - **Production Code**: [lines added - test lines added] lines
 - **Test Code**: [test lines added] lines
 - **Code-to-Test Ratio**: [ratio]
 
-## Test Coverage
+#### Test Coverage
 
 - **Total Test Files Modified/Added**: [count]
 - **Test File Types**:
   - Go tests (`*_test.go`): [count]
   - JavaScript tests (`*.test.js`): [count]
+  - .NET tests (`*Tests.cs`, `*Test.cs`): [count]
 
-## Workflow Execution
+#### Workflow Execution
 
 - **Total Workflow Runs**: [count]
 - **Total Billable Time**: [milliseconds] ms ([minutes] min)
@@ -235,12 +197,7 @@ Create a concise report with the following structure:
 
 **Note**: Token consumption data is not directly available via GitHub API. Workflow execution time is used as a proxy for resource usage.
 
-## Insights
-
-[Provide 1-2 brief observations about the merged PRs, such as:]
-- Trends in code generation volume
-- Notable test coverage patterns
-- Any PRs with exceptional metrics (very large, many test files, etc.)
+</details>
 
 ---
 
@@ -279,9 +236,9 @@ Use the safe-outputs `create-discussion` functionality to publish the report:
 **No Merged PRs**:
 If no Copilot PRs were merged in the last 24 hours:
 ```markdown
-# 🤖 Daily Copilot PR Merged Report - [DATE]
+### 🤖 Daily Copilot PR Merged Report - [DATE]
 
-No Copilot agent pull requests were merged in the last 24 hours.
+No Copilot coding agent pull requests were merged in the last 24 hours.
 
 ---
 _Generated by Copilot PR Merged Report (Run: [${{ github.run_id }}](...))_
@@ -310,4 +267,6 @@ A successful report:
 - ✅ Creates discussion in "audits" category
 - ✅ Completes within 10-minute timeout
 
-Begin your analysis now. Use the `gh` safe-input tool for all GitHub CLI operations.
+Begin your analysis now. Use the `gh` mcp-script tool for all GitHub CLI operations.
+
+{{#runtime-import shared/noop-reminder.md}}

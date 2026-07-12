@@ -19,8 +19,9 @@ func TestClaudeEngineNetworkPermissions(t *testing.T) {
 		}
 
 		steps := engine.GetInstallationSteps(workflowData)
-		if len(steps) != 3 {
-			t.Errorf("Expected 3 installation steps without network permissions (secret validation + Node.js setup + install), got %d", len(steps))
+		// Secret validation is now in the activation job; installation has Node.js setup + install = 2 steps
+		if len(steps) != 2 {
+			t.Errorf("Expected 2 installation steps without network permissions (Node.js setup + install), got %d", len(steps))
 		}
 	})
 
@@ -37,15 +38,16 @@ func TestClaudeEngineNetworkPermissions(t *testing.T) {
 		}
 
 		steps := engine.GetInstallationSteps(workflowData)
-		// With AWF enabled: secret validation + Node.js setup + AWF install + Claude install
-		if len(steps) != 4 {
-			t.Errorf("Expected 4 installation steps with network permissions and AWF (secret validation + Node.js setup + AWF install + Claude install), got %d", len(steps))
+		// With AWF enabled: Node.js setup + AWF install + Claude install = 3 steps
+		// (secret validation is now in the activation job)
+		if len(steps) != 3 {
+			t.Errorf("Expected 3 installation steps with network permissions and AWF (Node.js setup + AWF install + Claude install), got %d", len(steps))
 		}
 
-		// Check AWF installation step (3rd step, index 2)
-		awfStepStr := strings.Join(steps[2], "\n")
-		if !strings.Contains(awfStepStr, "Install awf binary") {
-			t.Error("Third step should install AWF binary")
+		// Check AWF installation step (2nd step, index 1)
+		awfStepStr := strings.Join(steps[1], "\n")
+		if !strings.Contains(awfStepStr, "Install AWF binary") {
+			t.Error("Second step should install AWF binary")
 		}
 	})
 
@@ -71,9 +73,9 @@ func TestClaudeEngineNetworkPermissions(t *testing.T) {
 			t.Error("AWF should not be used without network permissions")
 		}
 
-		// Verify model parameter is present
-		if !strings.Contains(stepYAML, "--model claude-3-5-sonnet-20241022") {
-			t.Error("Expected model 'claude-3-5-sonnet-20241022' in step YAML")
+		// Verify model is passed via ANTHROPIC_MODEL env var (not as --model flag)
+		if !strings.Contains(stepYAML, "ANTHROPIC_MODEL: claude-3-5-sonnet-20241022") {
+			t.Error("Expected ANTHROPIC_MODEL env var for model 'claude-3-5-sonnet-20241022' in step YAML")
 		}
 	})
 
@@ -108,14 +110,14 @@ func TestClaudeEngineNetworkPermissions(t *testing.T) {
 			t.Error("--tty flag should be present for Claude with AWF")
 		}
 
-		// Verify --allow-domains is present
-		if !strings.Contains(stepYAML, "--allow-domains") {
-			t.Error("--allow-domains should be present with AWF")
+		// Verify domains are in the AWF config JSON (not as --allow-domains CLI flag)
+		if !strings.Contains(stepYAML, "allowDomains") {
+			t.Error("allowDomains should be present in AWF config JSON")
 		}
 
-		// Verify model parameter is present
-		if !strings.Contains(stepYAML, "--model claude-3-5-sonnet-20241022") {
-			t.Error("Expected model 'claude-3-5-sonnet-20241022' in step YAML")
+		// Verify model is passed via ANTHROPIC_MODEL env var (not as --model flag)
+		if !strings.Contains(stepYAML, "ANTHROPIC_MODEL: claude-3-5-sonnet-20241022") {
+			t.Error("Expected ANTHROPIC_MODEL env var for model 'claude-3-5-sonnet-20241022' in step YAML")
 		}
 	})
 
@@ -188,15 +190,16 @@ func TestNetworkPermissionsIntegration(t *testing.T) {
 
 		// Get installation steps
 		steps := engine.GetInstallationSteps(&WorkflowData{EngineConfig: config, NetworkPermissions: networkPermissions})
-		// With AWF enabled: secret validation + Node.js setup + AWF install + Claude install
-		if len(steps) != 4 {
-			t.Fatalf("Expected 4 installation steps (secret validation + Node.js setup + AWF install + Claude install), got %d", len(steps))
+		// With AWF enabled: Node.js setup + AWF install + Claude install = 3 steps
+		// (secret validation is now in the activation job)
+		if len(steps) != 3 {
+			t.Fatalf("Expected 3 installation steps (Node.js setup + AWF install + Claude install), got %d", len(steps))
 		}
 
-		// Verify AWF installation step (third step, index 2)
-		awfStep := strings.Join(steps[2], "\n")
-		if !strings.Contains(awfStep, "Install awf binary") {
-			t.Error("Third step should install AWF binary")
+		// Verify AWF installation step (second step, index 1)
+		awfStep := strings.Join(steps[1], "\n")
+		if !strings.Contains(awfStep, "Install AWF binary") {
+			t.Error("Second step should install AWF binary")
 		}
 
 		// Get execution steps

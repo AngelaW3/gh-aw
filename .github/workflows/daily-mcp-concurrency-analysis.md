@@ -1,49 +1,69 @@
 ---
-name: Daily MCP Tool Concurrency Analysis
-description: Performs deep-dive concurrency analysis on each safe-outputs MCP server tool to ensure thread-safety and detect race conditions
+private: true
 on:
   schedule:
-    - cron: "0 9 * * 1-5"  # Weekdays at 9 AM UTC
-  workflow_dispatch:
-
+  - cron: daily around 9:00 on weekdays
+  workflow_dispatch: null
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   issues: read
   pull-requests: read
-
-tracker-id: mcp-concurrency-analysis
-engine: copilot
-
+  copilot-requests: write
 imports:
-  - shared/mood.md
-  - shared/reporting.md
-  - shared/safe-output-app.md
-
+- uses: shared/daily-audit-base.md
+  with:
+    expires: 3d
+    title-prefix: "[mcp-concurrency] "
+- shared/safe-output-app.md
+- uses: shared/mcp/serena.md
+  with:
+    languages:
+    - go
+    - typescript
+- shared/otlp.md
 safe-outputs:
-  create-issue:
-    expires: 7d
-    title-prefix: "[concurrency] "
-    labels: [bug, concurrency, thread-safety, automated-analysis, cookie]
-    max: 5
   create-agent-session:
     max: 3
-
-tools:
-  serena: ["go", "typescript"]
-  cache-memory: true
-  github:
-    toolsets: [default]
-  edit:
-  bash:
-    - "cat pkg/workflow/js/safe_outputs_tools.json"
-    - "find actions/setup/js -name '*.cjs' ! -name '*.test.cjs' -type f"
-    - "cat actions/setup/js/*.cjs"
-    - "grep -r 'let \\|var \\|const ' actions/setup/js --include='*.cjs'"
-    - "grep -r 'module.exports' actions/setup/js --include='*.cjs'"
-    - "head -n * actions/setup/js/*.cjs"
-
-timeout-minutes: 45
+  create-issue:
+    expires: 7d
+    labels:
+    - bug
+    - concurrency
+    - thread-safety
+    - automated-analysis
+    - cookie
+    max: 5
+    title-prefix: "[concurrency] "
+description: Performs deep-dive concurrency analysis on each safe-outputs MCP server tool to ensure thread-safety and detect race conditions
+emoji: 📊
+engine:
+  id: copilot
+  copilot-sdk: true
+name: Daily MCP Tool Concurrency Analysis
 strict: true
+timeout-minutes: 45
+tools:
+  bash:
+  - cat pkg/workflow/js/safe_outputs_tools.json
+  - jq -r ".[].name" pkg/workflow/js/safe_outputs_tools.json
+  - find actions/setup/js -name "*.cjs" ! -name "*.test.cjs" -type f
+  - cat actions/setup/js/*.cjs
+  - "grep -r \"let \\\\|var \\\\|const \" actions/setup/js --include=\"*.cjs\""
+  - grep -r "module.exports" actions/setup/js --include="*.cjs"
+  - head -n * actions/setup/js/*.cjs
+  - "git log -1 --format=\"%ai\" -- actions/setup/js/*.cjs"
+  - "git log -3 --format=\"%ai %s\" -- actions/setup/js/*.cjs"
+  cache-memory: true
+  cli-proxy: true
+  edit: null
+  github:
+    mode: gh-proxy
+    toolsets:
+    - default
+tracker-id: mcp-concurrency-analysis
+features:
+  gh-aw-detection: true
 ---
 
 {{#runtime-import? .github/shared-instructions.md}}
@@ -276,6 +296,16 @@ If issues were found (CRITICAL, HIGH, or MEDIUM severity):
 
 Use the following template:
 
+Use h3 (`###`) or lower for all headers in the issue body. Never use h1 (`#`) or h2 (`##`) — these are reserved for the issue title.
+
+Wrap long sections in `<details><summary><b>Section Name</b></summary>` tags to improve readability and reduce scrolling.
+
+Suggested structure:
+- Brief summary (always visible)
+- Key metrics or highlights (always visible)
+- Detailed analysis (in `<details>` tags)
+- Recommendations (always visible)
+
 ```markdown
 ### Concurrency Safety Issue in \`${TOOL_NAME}\`
 
@@ -306,7 +336,7 @@ Use the following template:
 4. Result: [Data corruption / lost updates / incorrect behavior]
 
 <details>
-<summary><b>Detailed Analysis</b></summary>
+<summary>Detailed Analysis</summary>
 
 #### Root Cause
 
@@ -347,7 +377,7 @@ Use the following template:
 3. [Step 3]
 
 <details>
-<summary><b>Alternative Solutions</b></summary>
+<summary>Alternative Solutions</summary>
 
 **Option 1: [Alternative approach 1]**
 - Pros: [Benefits]
@@ -393,7 +423,7 @@ describe('${TOOL_NAME} concurrency safety', () => {
 
 #### Optionally Create Agent Session
 
-For CRITICAL or HIGH severity issues, consider creating a Copilot agent session:
+For CRITICAL or HIGH severity issues, consider creating a Copilot coding agent session:
 
 ```markdown
 Fix the concurrency safety issue in \`${TOOL_NAME}\` tool.
@@ -472,54 +502,6 @@ Example cache structure:
 }
 ```
 
-## 📝 Report Formatting Guidelines
-
-**CRITICAL**: Follow these formatting guidelines to create well-structured, readable reports:
-
-### 1. Header Levels
-**Use h3 (###) or lower for all headers in your report to maintain proper document hierarchy.**
-
-The issue or discussion title serves as h1, so all content headers should start at h3:
-- Use `###` for main sections (e.g., "### Executive Summary", "### Key Metrics")
-- Use `####` for subsections (e.g., "#### Detailed Analysis", "#### Recommendations")
-- Never use `##` (h2) or `#` (h1) in the report body
-
-### 2. Progressive Disclosure
-**Wrap long sections in `<details><summary><b>Section Name</b></summary>` tags to improve readability and reduce scrolling.**
-
-Use collapsible sections for:
-- Detailed analysis and verbose data
-- Per-item breakdowns when there are many items
-- Complete logs, traces, or raw data
-- Secondary information and extra context
-
-Example:
-```markdown
-<details>
-<summary><b>View Detailed Analysis</b></summary>
-
-[Long detailed content here...]
-
-</details>
-```
-
-### 3. Report Structure Pattern
-
-Your report should follow this structure for optimal readability:
-
-1. **Brief Summary** (always visible): 1-2 paragraph overview of key findings
-2. **Key Metrics/Highlights** (always visible): Critical information and important statistics
-3. **Detailed Analysis** (in `<details>` tags): In-depth breakdowns, verbose data, complete lists
-4. **Recommendations** (always visible): Actionable next steps and suggestions
-
-### Design Principles
-
-Create reports that:
-- **Build trust through clarity**: Most important info immediately visible
-- **Exceed expectations**: Add helpful context, trends, comparisons
-- **Create delight**: Use progressive disclosure to reduce overwhelm
-- **Maintain consistency**: Follow the same patterns as other reporting workflows
-
 ## Output Requirements
 
 Your output MUST include:
@@ -529,6 +511,18 @@ Your output MUST include:
    - Detailed issue report if problems found (create issue + optional agent session)
    - Clean tool confirmation if no problems found
 3. **Cache Update Confirmation**: Confirm cache was updated with results
+
+## Completion Requirement
+
+You MUST call at least one safe-output tool before finishing:
+- Use `create_issue` (and optionally `create_agent_session`) when you find actionable concurrency issues.
+- If no GitHub write action is needed, you MUST call `noop` with a brief explanation.
+
+If you emitted any actionable safe outputs, do not emit `noop`.
+
+```json
+{"noop": {"message": "No actionable concurrency issues found in <tool_name>; analysis completed and cache state updated."}}
+```
 
 ## Concurrency Analysis Best Practices
 

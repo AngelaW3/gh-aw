@@ -20,7 +20,7 @@ var resolverLog = logger.New("cli:resolver")
 // - Workflow name or subpath (e.g., "a.md" -> ".github/workflows/a.md", "shared/b.md" -> ".github/workflows/shared/b.md")
 func ResolveWorkflowPath(workflowFile string) (string, error) {
 	resolverLog.Printf("Resolving workflow path: %s", workflowFile)
-	workflowsDir := ".github/workflows"
+	workflowsDir := constants.GetWorkflowDir()
 
 	// Add .md extension if not present
 	searchPath := workflowFile
@@ -57,15 +57,7 @@ func ResolveWorkflowPath(workflowFile string) (string, error) {
 	}
 
 	return "", errors.New(console.FormatErrorWithSuggestions(
-		fmt.Sprintf("workflow file not found: %s", workflowPath),
+		"workflow file not found: "+workflowPath,
 		suggestions,
 	))
-}
-
-// NormalizeWorkflowFile normalizes a workflow file name by adding .md extension if missing
-func NormalizeWorkflowFile(workflowFile string) string {
-	if !strings.HasSuffix(workflowFile, ".md") {
-		return workflowFile + ".md"
-	}
-	return workflowFile
 }

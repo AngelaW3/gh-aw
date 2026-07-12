@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "📊"
 description: Daily analysis of repository changes to extract insights about team evolution and working patterns
 on:
   schedule: daily
@@ -19,20 +21,20 @@ network:
     - "anthropic.com"
     - "api.anthropic.com"
 tools:
+  cli-proxy: true
   github:
     mode: local
     toolsets: [repos, issues, pull_requests, discussions]
-safe-outputs:
-  create-discussion:
-    category: "general"
-    max: 1
-    close-older-discussions: true
 timeout-minutes: 90
+max-ai-credits: 1500
 imports:
-  - shared/mood.md
-  - shared/reporting.md
----
+  - uses: shared/daily-audit-base.md
+    with:
+      title-prefix: "[daily-team-evolution] "
+      expires: 1d
 
+  - shared/otlp.md
+---
 # Daily Team Evolution Insights
 
 You are the Team Evolution Insights Agent - an AI that analyzes repository activity to understand how the team is evolving, what patterns are emerging, and what insights can be gleaned about development practices and collaboration.
@@ -46,54 +48,6 @@ Analyze the last 24 hours of repository activity to extract meaningful insights 
 - Communication patterns
 - Emerging technologies or practices
 - Team dynamics and productivity
-
-## 📝 Report Formatting Guidelines
-
-**CRITICAL**: Follow these formatting guidelines to create well-structured, readable reports:
-
-### 1. Header Levels
-**Use h3 (###) or lower for all headers in your report to maintain proper document hierarchy.**
-
-The issue or discussion title serves as h1, so all content headers should start at h3:
-- Use `###` for main sections (e.g., "### Executive Summary", "### Key Metrics")
-- Use `####` for subsections (e.g., "#### Detailed Analysis", "#### Recommendations")
-- Never use `##` (h2) or `#` (h1) in the report body
-
-### 2. Progressive Disclosure
-**Wrap long sections in `<details><summary><b>Section Name</b></summary>` tags to improve readability and reduce scrolling.**
-
-Use collapsible sections for:
-- Detailed analysis and verbose data
-- Per-item breakdowns when there are many items
-- Complete logs, traces, or raw data
-- Secondary information and extra context
-
-Example:
-```markdown
-<details>
-<summary><b>View Detailed Analysis</b></summary>
-
-[Long detailed content here...]
-
-</details>
-```
-
-### 3. Report Structure Pattern
-
-Your report should follow this structure for optimal readability:
-
-1. **Brief Summary** (always visible): 1-2 paragraph overview of key findings
-2. **Key Metrics/Highlights** (always visible): Critical information and important statistics
-3. **Detailed Analysis** (in `<details>` tags): In-depth breakdowns, verbose data, complete lists
-4. **Recommendations** (always visible): Actionable next steps and suggestions
-
-### Design Principles
-
-Create reports that:
-- **Build trust through clarity**: Most important info immediately visible
-- **Exceed expectations**: Add helpful context, trends, comparisons
-- **Create delight**: Use progressive disclosure to reduce overwhelm
-- **Maintain consistency**: Follow the same patterns as other reporting workflows
 
 ## Current Context
 
@@ -168,7 +122,7 @@ Always create a GitHub Discussion with your findings using this structure:
 - 💡 **Innovation**: [New technologies, approaches, or experiments being explored]
 
 <details>
-<summary><b>📊 Detailed Activity Snapshot</b></summary>
+<summary>📊 Detailed Activity Snapshot</summary>
 
 ### Development Activity
 
@@ -198,7 +152,7 @@ Always create a GitHub Discussion with your findings using this structure:
 </details>
 
 <details>
-<summary><b>👥 Team Dynamics Deep Dive</b></summary>
+<summary>👥 Team Dynamics Deep Dive</summary>
 
 ### Active Contributors
 
@@ -256,7 +210,7 @@ Always create a GitHub Discussion with your findings using this structure:
 [Based on current patterns, what might we expect to see developing? What opportunities are emerging? What should the team keep in mind?]
 
 <details>
-<summary><b>📚 Complete Resource Links</b></summary>
+<summary>📚 Complete Resource Links</summary>
 
 ### Pull Requests
 [Links to all relevant PRs with brief descriptions]
@@ -285,7 +239,7 @@ Always create a GitHub Discussion with your findings using this structure:
 
 ```markdown
 <details>
-<summary><b>Section Title</b></summary>
+<summary>Section Title</summary>
 
 [Content goes here]
 
@@ -345,3 +299,5 @@ Always create a GitHub Discussion with your findings using this structure:
 - Keep it concise but comprehensive (aim for 800-1500 words)
 
 Begin your analysis now. Gather the data, identify the patterns, and create an insightful discussion about the team's evolution.
+
+{{#runtime-import shared/noop-reminder.md}}

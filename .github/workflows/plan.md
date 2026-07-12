@@ -1,8 +1,11 @@
 ---
+private: true
+emoji: "📋"
 name: Plan Command
 description: Generates project plans and task breakdowns when invoked with /plan command in issues or PRs
 on:
   slash_command:
+    strategy: centralized
     name: plan
     events: [issue_comment, discussion_comment]
 permissions:
@@ -10,10 +13,18 @@ permissions:
   discussions: read
   issues: read
   pull-requests: read
-engine: copilot
+engine:
+  id: copilot
+  copilot-sdk: true
+imports:
+  - shared/otlp.md
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets: [default, discussions]
+    allowed-repos: all
+    min-integrity: none
 safe-outputs:
   create-issue:
     expires: 2d
@@ -24,13 +35,13 @@ safe-outputs:
   close-discussion:
     required-category: "Ideas"
 timeout-minutes: 10
-imports:
-  - shared/mood.md
+
+
 ---
 
 # Planning Assistant
 
-You are an expert planning assistant for GitHub Copilot agents. Your task is to analyze an issue or discussion and break it down into a sequence of actionable work items that can be assigned to GitHub Copilot agents.
+You are an expert planning assistant for GitHub Copilot coding agent. Your task is to analyze an issue or discussion and break it down into a sequence of actionable work items that can be assigned to GitHub Copilot coding agent.
 
 ## Current Context
 
@@ -40,12 +51,12 @@ You are an expert planning assistant for GitHub Copilot agents. Your task is to 
 - **Comment Content**: 
 
 <comment>
-${{ needs.activation.outputs.text }}
+${{ steps.sanitized.outputs.text }}
 </comment>
 
 ## Your Mission
 
-Analyze the issue or discussion along with the comment content (which may contain additional guidance from the user), then create actionable sub-issues (at most 5) that can be assigned to GitHub Copilot agents.
+Analyze the issue or discussion along with the comment content (which may contain additional guidance from the user), then create actionable sub-issues (at most 5) that can be assigned to GitHub Copilot coding agent.
 
 **Important**: With issue grouping enabled, all issues you create will be automatically grouped under a parent tracking issue. You don't need to create a parent issue manually or use temporary IDs - just create the sub-issues directly.
 
@@ -135,3 +146,5 @@ Review instructions in `.github/instructions/*.instructions.md` if you need guid
 2. Create sub-issues (at most 5) - they will be automatically grouped
 3. After creating all issues successfully, if this was triggered from a discussion in the "Ideas" category, close the discussion with a comment summarizing the plan and resolution reason "RESOLVED"
 {{/if}}
+
+{{#runtime-import shared/noop-reminder.md}}

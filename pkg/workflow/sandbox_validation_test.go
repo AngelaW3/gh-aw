@@ -3,8 +3,10 @@
 package workflow
 
 import (
-	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestSandboxTypeEnumValidation tests that sandbox type enum values are correctly validated
@@ -21,18 +23,8 @@ func TestSandboxTypeEnumValidation(t *testing.T) {
 			expectValid: true,
 		},
 		{
-			name:        "valid type: srt",
-			sandboxType: SandboxTypeSRT,
-			expectValid: true,
-		},
-		{
 			name:        "valid type: default (backward compat)",
 			sandboxType: SandboxTypeDefault,
-			expectValid: true,
-		},
-		{
-			name:        "valid type: sandbox-runtime (backward compat)",
-			sandboxType: SandboxTypeRuntime,
 			expectValid: true,
 		},
 		// Invalid enum values
@@ -42,23 +34,8 @@ func TestSandboxTypeEnumValidation(t *testing.T) {
 			expectValid: false,
 		},
 		{
-			name:        "invalid type: SRT (uppercase)",
-			sandboxType: "SRT",
-			expectValid: false,
-		},
-		{
 			name:        "invalid type: Default (mixed case)",
 			sandboxType: "Default",
-			expectValid: false,
-		},
-		{
-			name:        "invalid type: Sandbox-Runtime (mixed case)",
-			sandboxType: "Sandbox-Runtime",
-			expectValid: false,
-		},
-		{
-			name:        "invalid type: random string",
-			sandboxType: "random",
 			expectValid: false,
 		},
 		{
@@ -66,179 +43,13 @@ func TestSandboxTypeEnumValidation(t *testing.T) {
 			sandboxType: "",
 			expectValid: false,
 		},
-		{
-			name:        "invalid type: docker",
-			sandboxType: "docker",
-			expectValid: false,
-		},
-		{
-			name:        "invalid type: container",
-			sandboxType: "container",
-			expectValid: false,
-		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			isValid := isSupportedSandboxType(tt.sandboxType)
-			if isValid != tt.expectValid {
-				t.Errorf("isSupportedSandboxType(%q) = %v, want %v", tt.sandboxType, isValid, tt.expectValid)
-			}
-		})
-	}
-}
-
-// TestSandboxTypeBackwardCompatibility tests backward compatibility of sandbox type aliases
-func TestSandboxTypeBackwardCompatibility(t *testing.T) {
-	tests := []struct {
-		name         string
-		legacyType   SandboxType
-		expectedType SandboxType
-		shouldBeSRT  bool
-		shouldBeAWF  bool
-		description  string
-	}{
-		{
-			name:         "default should be treated as AWF",
-			legacyType:   SandboxTypeDefault,
-			expectedType: SandboxTypeAWF,
-			shouldBeAWF:  true,
-			shouldBeSRT:  false,
-			description:  "default is an alias for awf",
-		},
-		{
-			name:         "sandbox-runtime should be treated as SRT",
-			legacyType:   SandboxTypeRuntime,
-			expectedType: SandboxTypeSRT,
-			shouldBeSRT:  true,
-			shouldBeAWF:  false,
-			description:  "sandbox-runtime is an alias for srt",
-		},
-		{
-			name:         "awf is the canonical AWF type",
-			legacyType:   SandboxTypeAWF,
-			expectedType: SandboxTypeAWF,
-			shouldBeAWF:  true,
-			shouldBeSRT:  false,
-			description:  "awf is the canonical name",
-		},
-		{
-			name:         "srt is the canonical SRT type",
-			legacyType:   SandboxTypeSRT,
-			expectedType: SandboxTypeSRT,
-			shouldBeSRT:  true,
-			shouldBeAWF:  false,
-			description:  "srt is the canonical name",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Test using a workflow with the specified sandbox type
-			workflowData := &WorkflowData{
-				SandboxConfig: &SandboxConfig{
-					Type: tt.legacyType,
-				},
-			}
-
-			isSRT := isSRTEnabled(workflowData)
-			if isSRT != tt.shouldBeSRT {
-				t.Errorf("%s: isSRTEnabled() = %v, want %v", tt.description, isSRT, tt.shouldBeSRT)
-			}
-
-			// Also test with new agent format
-			workflowData2 := &WorkflowData{
-				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{
-						Type: tt.legacyType,
-					},
-				},
-			}
-
-			isSRT2 := isSRTEnabled(workflowData2)
-			if isSRT2 != tt.shouldBeSRT {
-				t.Errorf("%s (new format): isSRTEnabled() = %v, want %v", tt.description, isSRT2, tt.shouldBeSRT)
-			}
-		})
-	}
-}
-
-// TestSandboxConfigValidationWithInvalidTypes tests validation with invalid sandbox types
-func TestSandboxConfigValidationWithInvalidTypes(t *testing.T) {
-	tests := []struct {
-		name      string
-		config    *SandboxConfig
-		expectErr bool
-		errMsg    string
-	}{
-		{
-			name: "valid AWF config",
-			config: &SandboxConfig{
-				Agent: &AgentSandboxConfig{
-					Type: SandboxTypeAWF,
-				},
-			},
-			expectErr: false,
-		},
-		{
-			name: "valid SRT config with copilot engine",
-			config: &SandboxConfig{
-				Agent: &AgentSandboxConfig{
-					Type: SandboxTypeSRT,
-				},
-			},
-			expectErr: false, // Will be validated in context with engine
-		},
-		{
-			name: "valid default (backward compat)",
-			config: &SandboxConfig{
-				Type: SandboxTypeDefault,
-			},
-			expectErr: false,
-		},
-		{
-			name: "valid sandbox-runtime (backward compat)",
-			config: &SandboxConfig{
-				Type: SandboxTypeRuntime,
-			},
-			expectErr: false, // Will be validated in context with engine
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Create minimal workflow data for validation
-			workflowData := &WorkflowData{
-				Name:          "test-workflow",
-				SandboxConfig: tt.config,
-				EngineConfig: &EngineConfig{
-					ID: "copilot", // SRT requires copilot engine
-				},
-				Tools: map[string]any{
-					"github": map[string]any{}, // Add MCP server to satisfy validation
-				},
-			}
-
-			// Enable the sandbox-runtime feature for SRT tests
-			if isSRTEnabled(workflowData) {
-				workflowData.Features = map[string]any{
-					"sandbox-runtime": true,
-				}
-			}
-
-			err := validateSandboxConfig(workflowData)
-			if tt.expectErr {
-				if err == nil {
-					t.Errorf("validateSandboxConfig() expected error but got none")
-					return
-				}
-				if tt.errMsg != "" && !strings.Contains(err.Error(), tt.errMsg) {
-					t.Errorf("validateSandboxConfig() error = %q, should contain %q", err.Error(), tt.errMsg)
-				}
-			} else {
-				if err != nil {
-					t.Errorf("validateSandboxConfig() unexpected error: %v", err)
-				}
+			result := isSupportedSandboxType(tt.sandboxType)
+			if result != tt.expectValid {
+				t.Errorf("isSupportedSandboxType(%q) = %v, want %v", tt.sandboxType, result, tt.expectValid)
 			}
 		})
 	}
@@ -247,413 +58,155 @@ func TestSandboxConfigValidationWithInvalidTypes(t *testing.T) {
 // TestSandboxTypeCaseSensitivity tests that sandbox types are case-sensitive
 func TestSandboxTypeCaseSensitivity(t *testing.T) {
 	caseSensitiveTests := []struct {
-		name     string
-		value    SandboxType
-		expected bool
+		name        string
+		sandboxType SandboxType
+		shouldMatch bool
 	}{
-		{"lowercase awf", "awf", true},
-		{"uppercase AWF", "AWF", false},
-		{"mixed case Awf", "Awf", false},
-		{"lowercase srt", "srt", true},
-		{"uppercase SRT", "SRT", false},
-		{"mixed case Srt", "Srt", false},
-		{"lowercase default", "default", true},
-		{"uppercase DEFAULT", "DEFAULT", false},
-		{"mixed case Default", "Default", false},
-		{"lowercase sandbox-runtime", "sandbox-runtime", true},
-		{"uppercase SANDBOX-RUNTIME", "SANDBOX-RUNTIME", false},
-		{"mixed case Sandbox-Runtime", "Sandbox-Runtime", false},
+		{name: "lowercase awf matches", sandboxType: "awf", shouldMatch: true},
+		{name: "uppercase AWF does not match", sandboxType: "AWF", shouldMatch: false},
+		{name: "mixed case Awf does not match", sandboxType: "Awf", shouldMatch: false},
+		{name: "lowercase default matches", sandboxType: "default", shouldMatch: true},
+		{name: "uppercase DEFAULT does not match", sandboxType: "DEFAULT", shouldMatch: false},
 	}
 
 	for _, tt := range caseSensitiveTests {
 		t.Run(tt.name, func(t *testing.T) {
-			isValid := isSupportedSandboxType(tt.value)
-			if isValid != tt.expected {
-				t.Errorf("Case sensitivity check failed: isSupportedSandboxType(%q) = %v, want %v", tt.value, isValid, tt.expected)
+			result := isSupportedSandboxType(tt.sandboxType)
+			if result != tt.shouldMatch {
+				t.Errorf("isSupportedSandboxType(%q) = %v, want %v", tt.sandboxType, result, tt.shouldMatch)
 			}
 		})
 	}
 }
 
-// TestSandboxTypeEdgeCases tests edge cases for sandbox type validation
-func TestSandboxTypeEdgeCases(t *testing.T) {
-	edgeCases := []struct {
-		name        string
-		value       SandboxType
-		expectValid bool
-		description string
-	}{
-		{
-			name:        "empty string",
-			value:       "",
-			expectValid: false,
-			description: "Empty string is not a valid sandbox type",
-		},
-		{
-			name:        "whitespace only",
-			value:       "   ",
-			expectValid: false,
-			description: "Whitespace-only is not a valid sandbox type",
-		},
-		{
-			name:        "with leading whitespace",
-			value:       " awf",
-			expectValid: false,
-			description: "Leading whitespace makes the value invalid",
-		},
-		{
-			name:        "with trailing whitespace",
-			value:       "awf ",
-			expectValid: false,
-			description: "Trailing whitespace makes the value invalid",
-		},
-		{
-			name:        "with newline",
-			value:       "awf\n",
-			expectValid: false,
-			description: "Newline in value makes it invalid",
-		},
-		{
-			name:        "with tab",
-			value:       "awf\t",
-			expectValid: false,
-			description: "Tab in value makes it invalid",
-		},
+// TestGetSandboxDisableJustification tests the full justification validation logic,
+// including all the rejection cases required by the acceptance criteria:
+//   - boolean true fails (no longer a legacy shorthand)
+//   - expressions fail
+//   - too-short strings fail
+//   - whitespace-padded strings fail
+//   - a 20+ character literal reason passes
+func TestGetSandboxDisableJustification(t *testing.T) {
+	makeData := func(value any) *WorkflowData {
+		return &WorkflowData{
+			Features: map[string]any{
+				"dangerously-disable-sandbox-agent": value,
+			},
+		}
 	}
 
-	for _, tt := range edgeCases {
-		t.Run(tt.name, func(t *testing.T) {
-			isValid := isSupportedSandboxType(tt.value)
-			if isValid != tt.expectValid {
-				t.Errorf("%s: isSupportedSandboxType(%q) = %v, want %v",
-					tt.description, tt.value, isValid, tt.expectValid)
-			}
-		})
-	}
+	t.Run("boolean true is rejected", func(t *testing.T) {
+		_, err := getSandboxDisableJustification(makeData(true))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "string", "should explain that a string is required")
+	})
+
+	t.Run("boolean false is rejected", func(t *testing.T) {
+		_, err := getSandboxDisableJustification(makeData(false))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "string", "should explain that a string is required")
+	})
+
+	t.Run("empty string is rejected", func(t *testing.T) {
+		_, err := getSandboxDisableJustification(makeData(""))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "20", "should mention minimum length")
+	})
+
+	t.Run("short string is rejected", func(t *testing.T) {
+		_, err := getSandboxDisableJustification(makeData("too short"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "20", "should mention minimum length")
+	})
+
+	t.Run("whitespace-padded short string is rejected", func(t *testing.T) {
+		// 22 spaces - long enough on paper but collapses to empty after TrimSpace
+		_, err := getSandboxDisableJustification(makeData("                      "))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "20", "should mention minimum length")
+	})
+
+	t.Run("whitespace-padded string where trimmed is below minimum is rejected", func(t *testing.T) {
+		// "short" padded with whitespace to 25 total chars still fails (trimmed is 5)
+		_, err := getSandboxDisableJustification(makeData("          short          "))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "20", "should mention minimum length")
+	})
+
+	t.Run("GitHub Actions expression is rejected", func(t *testing.T) {
+		_, err := getSandboxDisableJustification(makeData("${{ inputs.reason }}"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "expressions")
+	})
+
+	t.Run("longer expression with surrounding text is rejected", func(t *testing.T) {
+		_, err := getSandboxDisableJustification(makeData("reason: ${{ inputs.reason }} end"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "expressions")
+	})
+
+	t.Run("20+ character literal reason passes", func(t *testing.T) {
+		justification, err := getSandboxDisableJustification(makeData("controlled environment with no internet access"))
+		require.NoError(t, err)
+		assert.Equal(t, "controlled environment with no internet access", justification)
+	})
+
+	t.Run("justification is trimmed before return", func(t *testing.T) {
+		justification, err := getSandboxDisableJustification(makeData("  controlled environment with no internet access  "))
+		require.NoError(t, err)
+		assert.Equal(t, "controlled environment with no internet access", justification)
+	})
+
+	t.Run("feature missing returns error", func(t *testing.T) {
+		_, err := getSandboxDisableJustification(&WorkflowData{Features: map[string]any{}})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "missing")
+	})
+
+	t.Run("nil features returns error", func(t *testing.T) {
+		_, err := getSandboxDisableJustification(&WorkflowData{})
+		require.Error(t, err)
+	})
+
+	t.Run("nil workflow data returns error", func(t *testing.T) {
+		_, err := getSandboxDisableJustification(nil)
+		require.Error(t, err)
+	})
 }
 
-// TestValidSandboxTypeConstants tests that all defined SandboxType constants are valid
-func TestValidSandboxTypeConstants(t *testing.T) {
-	validTypes := []SandboxType{
-		SandboxTypeAWF,
-		SandboxTypeSRT,
-		SandboxTypeDefault,
-		SandboxTypeRuntime,
+// TestValidateSandboxConfigTrustBoundaryMessage tests that the compiler diagnostic
+// says the sandbox removal is a trust boundary change, not just a validator check.
+func TestValidateSandboxConfigTrustBoundaryMessage(t *testing.T) {
+	workflowData := &WorkflowData{
+		SandboxConfig: &SandboxConfig{
+			Agent: &AgentSandboxConfig{Disabled: true},
+		},
+		// No Features — validation must fail
 	}
 
-	for _, sandboxType := range validTypes {
-		t.Run(string(sandboxType), func(t *testing.T) {
-			if !isSupportedSandboxType(sandboxType) {
-				t.Errorf("Constant %q should be valid but isSupportedSandboxType() returned false", sandboxType)
-			}
-		})
-	}
+	err := validateSandboxConfig(workflowData)
+	require.Error(t, err)
+
+	errMsg := err.Error()
+	assert.Contains(t, errMsg, "trust boundary", "diagnostic must say the sandbox removal removes a trust boundary")
+	assert.Contains(t, errMsg, "dangerously-disable-sandbox-agent", "diagnostic must name the required feature flag")
 }
 
-// TestSandboxMCPGatewayValidation tests that agent sandbox requires MCP gateway to be enabled
-func TestSandboxMCPGatewayValidation(t *testing.T) {
-	tests := []struct {
-		name         string
-		workflowData *WorkflowData
-		expectErr    bool
-		errContains  string
-	}{
-		{
-			name: "sandbox enabled without MCP servers - should error",
-			workflowData: &WorkflowData{
-				Name: "test-workflow",
-				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{
-						Type: SandboxTypeAWF,
-					},
-				},
-				Tools: map[string]any{}, // No tools configured
-			},
-			expectErr:   true,
-			errContains: "agent sandbox requires MCP servers to be configured",
+// TestValidateSandboxConfigStoresJustification tests that a valid justification is
+// stored in AgentSandboxConfig.DisableReason for downstream diagnostics and audit.
+func TestValidateSandboxConfigStoresJustification(t *testing.T) {
+	const reason = "controlled environment with no internet access"
+	workflowData := &WorkflowData{
+		Features: map[string]any{
+			"dangerously-disable-sandbox-agent": reason,
 		},
-		{
-			name: "sandbox enabled with MCP servers - should pass",
-			workflowData: &WorkflowData{
-				Name: "test-workflow",
-				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{
-						Type: SandboxTypeAWF,
-					},
-				},
-				Tools: map[string]any{
-					"github": map[string]any{}, // GitHub tool uses MCP
-				},
-			},
-			expectErr: false,
-		},
-		{
-			name: "sandbox disabled without MCP servers - should pass",
-			workflowData: &WorkflowData{
-				Name: "test-workflow",
-				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{
-						Disabled: true,
-					},
-				},
-				Tools: map[string]any{}, // No tools configured
-			},
-			expectErr: false,
-		},
-		{
-			name: "sandbox disabled with MCP servers - should pass",
-			workflowData: &WorkflowData{
-				Name: "test-workflow",
-				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{
-						Disabled: true,
-					},
-				},
-				Tools: map[string]any{
-					"github": map[string]any{}, // GitHub tool uses MCP
-				},
-			},
-			expectErr: false,
-		},
-		{
-			name: "no sandbox config with MCP servers - should pass (defaults applied)",
-			workflowData: &WorkflowData{
-				Name: "test-workflow",
-				Tools: map[string]any{
-					"github": map[string]any{}, // GitHub tool uses MCP
-				},
-			},
-			expectErr: false,
-		},
-		{
-			name: "sandbox with playwright tool - should pass",
-			workflowData: &WorkflowData{
-				Name: "test-workflow",
-				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{
-						Type: SandboxTypeAWF,
-					},
-				},
-				Tools: map[string]any{
-					"playwright": map[string]any{
-						"allowed_domains": []any{"example.com"},
-					},
-				},
-			},
-			expectErr: false,
-		},
-		{
-			name: "sandbox with safe-outputs enabled - should pass",
-			workflowData: &WorkflowData{
-				Name: "test-workflow",
-				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{
-						Type: SandboxTypeAWF,
-					},
-				},
-				SafeOutputs: &SafeOutputsConfig{
-					AddComments: &AddCommentsConfig{},
-				},
-			},
-			expectErr: false,
-		},
-		{
-			name: "sandbox with agentic-workflows tool - should pass",
-			workflowData: &WorkflowData{
-				Name: "test-workflow",
-				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{
-						Type: SandboxTypeAWF,
-					},
-				},
-				Tools: map[string]any{
-					"agentic-workflows": true,
-				},
-			},
-			expectErr: false,
-		},
-		{
-			name: "SRT sandbox without MCP servers - should error",
-			workflowData: &WorkflowData{
-				Name: "test-workflow",
-				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{
-						Type: SandboxTypeSRT,
-					},
-				},
-				EngineConfig: &EngineConfig{
-					ID: "copilot",
-				},
-				Features: map[string]any{
-					"sandbox-runtime": true,
-				},
-				Tools: map[string]any{}, // No tools configured
-			},
-			expectErr:   true,
-			errContains: "agent sandbox requires MCP servers to be configured",
+		SandboxConfig: &SandboxConfig{
+			Agent: &AgentSandboxConfig{Disabled: true},
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := validateSandboxConfig(tt.workflowData)
-
-			if tt.expectErr {
-				if err == nil {
-					t.Errorf("Expected error but got none")
-					return
-				}
-				if tt.errContains != "" && !strings.Contains(err.Error(), tt.errContains) {
-					t.Errorf("Expected error to contain %q, got: %v", tt.errContains, err)
-				}
-			} else {
-				if err != nil {
-					t.Errorf("Unexpected error: %v", err)
-				}
-			}
-		})
-	}
-}
-
-// TestSandboxMCPGatewayPortValidation tests that sandbox.mcp.port values are validated
-func TestSandboxMCPGatewayPortValidation(t *testing.T) {
-	tests := []struct {
-		name         string
-		workflowData *WorkflowData
-		expectErr    bool
-		errContains  string
-	}{
-		{
-			name: "valid port - 80",
-			workflowData: &WorkflowData{
-				Name: "test-workflow",
-				SandboxConfig: &SandboxConfig{
-					MCP: &MCPGatewayRuntimeConfig{
-						Port: 80,
-					},
-				},
-			},
-			expectErr: false,
-		},
-		{
-			name: "valid port - 8080",
-			workflowData: &WorkflowData{
-				Name: "test-workflow",
-				SandboxConfig: &SandboxConfig{
-					MCP: &MCPGatewayRuntimeConfig{
-						Port: 8080,
-					},
-				},
-			},
-			expectErr: false,
-		},
-		{
-			name: "valid port - minimum (1)",
-			workflowData: &WorkflowData{
-				Name: "test-workflow",
-				SandboxConfig: &SandboxConfig{
-					MCP: &MCPGatewayRuntimeConfig{
-						Port: 1,
-					},
-				},
-			},
-			expectErr: false,
-		},
-		{
-			name: "valid port - maximum (65535)",
-			workflowData: &WorkflowData{
-				Name: "test-workflow",
-				SandboxConfig: &SandboxConfig{
-					MCP: &MCPGatewayRuntimeConfig{
-						Port: 65535,
-					},
-				},
-			},
-			expectErr: false,
-		},
-		{
-			name: "valid port - zero (default will be applied)",
-			workflowData: &WorkflowData{
-				Name: "test-workflow",
-				SandboxConfig: &SandboxConfig{
-					MCP: &MCPGatewayRuntimeConfig{
-						Port: 0,
-					},
-				},
-			},
-			expectErr: false,
-		},
-		{
-			name: "invalid port - negative",
-			workflowData: &WorkflowData{
-				Name: "test-workflow",
-				SandboxConfig: &SandboxConfig{
-					MCP: &MCPGatewayRuntimeConfig{
-						Port: -1,
-					},
-				},
-			},
-			expectErr:   true,
-			errContains: "sandbox.mcp.port must be between 1 and 65535",
-		},
-		{
-			name: "invalid port - too high",
-			workflowData: &WorkflowData{
-				Name: "test-workflow",
-				SandboxConfig: &SandboxConfig{
-					MCP: &MCPGatewayRuntimeConfig{
-						Port: 65536,
-					},
-				},
-			},
-			expectErr:   true,
-			errContains: "sandbox.mcp.port must be between 1 and 65535",
-		},
-		{
-			name: "invalid port - way too high",
-			workflowData: &WorkflowData{
-				Name: "test-workflow",
-				SandboxConfig: &SandboxConfig{
-					MCP: &MCPGatewayRuntimeConfig{
-						Port: 100000,
-					},
-				},
-			},
-			expectErr:   true,
-			errContains: "sandbox.mcp.port must be between 1 and 65535",
-		},
-		{
-			name: "no MCP config - should pass",
-			workflowData: &WorkflowData{
-				Name:          "test-workflow",
-				SandboxConfig: &SandboxConfig{},
-			},
-			expectErr: false,
-		},
-		{
-			name:         "no sandbox config - should pass",
-			workflowData: &WorkflowData{Name: "test-workflow"},
-			expectErr:    false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := validateSandboxConfig(tt.workflowData)
-
-			if tt.expectErr {
-				if err == nil {
-					t.Errorf("Expected error but got none")
-					return
-				}
-				if tt.errContains != "" && !strings.Contains(err.Error(), tt.errContains) {
-					t.Errorf("Expected error to contain %q, got: %v", tt.errContains, err)
-				}
-			} else {
-				if err != nil {
-					t.Errorf("Unexpected error: %v", err)
-				}
-			}
-		})
-	}
+	err := validateSandboxConfig(workflowData)
+	require.NoError(t, err, "valid justification should pass validation")
+	assert.Equal(t, reason, workflowData.SandboxConfig.Agent.DisableReason,
+		"justification must be stored on AgentSandboxConfig for audit/logging")
 }

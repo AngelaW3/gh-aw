@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "⚖️"
 description: Daily regulatory workflow that monitors and cross-checks other daily report agents' outputs for data consistency and anomalies
 on:
   schedule: daily
@@ -11,28 +13,27 @@ permissions:
   discussions: read
 strict: true
 tracker-id: daily-regulatory
+max-ai-credits: 1000
 tools:
+  cli-proxy: true
   github:
     toolsets: [default, discussions]
   bash:
     - "*"
   edit:
 safe-outputs:
-  create-discussion:
-    expires: 3d
-    category: "general"
-    title-prefix: "[daily regulatory] "
-    max: 1
-    close-older-discussions: true
   close-discussion:
-    max: 10
+    required-title-prefix: "[daily regulatory] "
 timeout-minutes: 30
 imports:
-  - shared/mood.md
-  - shared/github-queries-safe-input.md
-  - shared/reporting.md
----
+  - uses: shared/daily-audit-base.md
+    with:
+      title-prefix: "[daily regulatory] "
+  - shared/github-queries-mcp-script.md
 
+
+  - shared/otlp.md
+---
 {{#runtime-import? .github/shared-instructions.md}}
 
 # Daily Regulatory Report Generator
@@ -49,51 +50,6 @@ Review all daily report discussions from the last 24 hours and:
 
 **Important**: Use the metrics glossary at scratchpad/metrics-glossary.md to understand metric definitions and scopes before flagging discrepancies.
 
-## Report Formatting Guidelines
-
-### Header Levels
-
-**Use h3 (###) or lower for all headers in your report to maintain proper document hierarchy.**
-
-The discussion title serves as h1, so all content headers should start at h3:
-- Use `###` for main sections (e.g., "### Regulatory Summary", "### Cross-Report Consistency Check")
-- Use `####` for subsections (e.g., "#### Metric Discrepancies", "#### Anomalies Detected")
-- Never use `##` (h2) or `#` (h1) in the report body
-
-### Progressive Disclosure
-
-**Wrap detailed sections in `<details><summary><b>Section Name</b></summary>` tags to improve readability and reduce scrolling.**
-
-Use collapsible sections for:
-- Detailed metric comparison tables across all reports
-- Per-report analysis breakdowns
-- Historical anomaly logs
-- Full data validation results
-
-Example:
-```markdown
-<details>
-<summary><b>Detailed Metric Comparison</b></summary>
-
-### Issues Report vs Code Metrics Report
-
-| Metric | Issues Report | Code Metrics | Difference | Status |
-|--------|--------------|--------------|------------|--------|
-| Open Issues | 245 | 248 | +3 | ⚠️ Minor discrepancy |
-| ... | ... | ... | ... | ... |
-
-</details>
-```
-
-### Report Structure
-
-Structure your report for optimal readability:
-
-1. **Regulatory Overview** (always visible): Brief summary of compliance status, critical issues
-2. **Critical Findings** (always visible): Anomalies, discrepancies, or concerns requiring immediate attention
-3. **Detailed Analysis** (in `<details>` tags): Complete metric comparisons, validation results
-4. **Recommendations** (always visible): Actionable next steps to address issues
-
 ## Current Context
 
 - **Repository**: ${{ github.repository }}
@@ -106,7 +62,7 @@ Structure your report for optimal readability:
 
 ### Step 0.1: Verify GitHub Discussions Access
 
-1. Test the `github-discussion-query` safe-input tool by running a simple query:
+1. Test the `github-discussion-query` mcp-script tool by running a simple query:
    ```
    github-discussion-query with limit: 1, jq: "."
    ```
@@ -148,7 +104,7 @@ Structure your report for optimal readability:
 
 ### Step 1.1: Query Recent Discussions
 
-Use the `github-discussion-query` safe-input tool to find all daily report discussions created in the last 24-48 hours. Call the tool with appropriate parameters:
+Use the `github-discussion-query` mcp-script tool to find all daily report discussions created in the last 24-48 hours. Call the tool with appropriate parameters:
 
 ```
 github-discussion-query with limit: 100, jq: "."
@@ -239,9 +195,9 @@ Example parsing approach (for each discussion in your data):
 # For each discussion body extracted from the query results, parse metrics
 
 # Extract numeric patterns from discussion body content
-grep -oE '[0-9,]+\s+(issues|PRs|tokens|runs)' /tmp/report.md
-grep -oE '\$[0-9]+\.[0-9]+' /tmp/report.md  # Cost values
-grep -oE '[0-9]+%' /tmp/report.md  # Percentages
+grep -oE '[0-9,]+\s+(issues|PRs|tokens|runs)' /tmp/gh-aw/agent/report.md
+grep -oE '\$[0-9]+\.[0-9]+' /tmp/gh-aw/agent/report.md  # Cost values
+grep -oE '[0-9]+%' /tmp/gh-aw/agent/report.md  # Percentages
 ```
 
 ## Phase 3: Cross-Check Data Consistency
@@ -308,6 +264,8 @@ Create a comprehensive discussion report with findings.
 
 ### Discussion Format
 
+- **Report Formatting**: Use h3 (###) or lower for all headers in your report to maintain proper document hierarchy. Wrap long sections in `<details><summary>Section Name</summary>` tags to improve readability and reduce scrolling.
+
 **Title**: `[daily regulatory] Regulatory Report - YYYY-MM-DD`
 
 **Body**:
@@ -319,9 +277,9 @@ Brief 2-3 paragraph executive summary highlighting:
 - Key findings and any critical issues
 
 <details>
-<summary><b>📋 Full Regulatory Report</b></summary>
+<summary>📋 Full Regulatory Report</summary>
 
-## 📊 Reports Reviewed
+### 📊 Reports Reviewed
 
 | Report | Title | Created | Status |
 |--------|-------|---------|--------|
@@ -329,7 +287,7 @@ Brief 2-3 paragraph executive summary highlighting:
 | [Report 2] | [Title] | [Timestamp] | ✅ Valid / ⚠️ Issues / ❌ Failed |
 | ... | ... | ... | ... |
 
-## 🔍 Data Consistency Analysis
+### 🔍 Data Consistency Analysis
 
 ### Cross-Report Metrics Comparison
 
@@ -353,7 +311,7 @@ Reference scratchpad/metrics-glossary.md for metric definitions and scopes.
 - **Critical Discrepancies**: [COUNT]
 - **Minor Discrepancies**: [COUNT]
 
-## ⚠️ Issues and Anomalies
+### ⚠️ Issues and Anomalies
 
 ### Critical Issues
 
@@ -379,7 +337,7 @@ Reference scratchpad/metrics-glossary.md for metric definitions and scopes.
 - [Note about incomplete reports]
 - [Note about data freshness]
 
-## 📈 Trend Analysis
+### 📈 Trend Analysis
 
 ### Week-over-Week Comparison
 
@@ -394,7 +352,7 @@ Reference scratchpad/metrics-glossary.md for metric definitions and scopes.
 - [Pattern identified across reports]
 - [Concerning or positive trend]
 
-## 📝 Per-Report Analysis
+### 📝 Per-Report Analysis
 
 ### [Report 1 Name]
 
@@ -413,7 +371,7 @@ Reference scratchpad/metrics-glossary.md for metric definitions and scopes.
 
 [Same structure as above]
 
-## 💡 Recommendations
+### 💡 Recommendations
 
 ### Process Improvements
 
@@ -429,7 +387,7 @@ Reference scratchpad/metrics-glossary.md for metric definitions and scopes.
 
 1. **[Suggestion]**: [For improving consistency across reports]
 
-## 📊 Regulatory Metrics
+### 📊 Regulatory Metrics
 
 | Metric | Value |
 |--------|-------|
@@ -498,3 +456,5 @@ A successful regulatory run will:
 - ✅ Provide actionable recommendations for data quality improvement
 
 Begin your regulatory analysis now. First verify prerequisites, then find the daily reports, extract metrics, cross-check for consistency, and create the regulatory report.
+
+{{#runtime-import shared/noop-reminder.md}}

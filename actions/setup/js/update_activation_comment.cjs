@@ -1,8 +1,17 @@
 // @ts-check
 /// <reference types="@actions/github-script" />
+// @safe-outputs-exempt SEC-005: targetRepo is supplied by trusted orchestration code (callers validate the repo via resolveAndValidateRepo before passing it in); never derived from agent safe-output content
 
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { getMessages } = require("./messages_core.cjs");
+const { sanitizeContent } = require("./sanitize_content.cjs");
+const { getPullRequestCreatedMessage, getIssueCreatedMessage, getCommitPushedMessage } = require("./messages_run_status.cjs");
+const { parseBoolTemplatable } = require("./templatable.cjs");
+const { generateXMLMarker } = require("./generate_footer.cjs");
+const { getFooterMessage, getDetectionCautionAlert } = require("./messages_footer.cjs");
+const { buildWorkflowRunUrl } = require("./workflow_metadata_helpers.cjs");
+const { resolveTopLevelDiscussionCommentId } = require("./github_api_helpers.cjs");
+const { resolveInvocationContext } = require("./invocation_context_helpers.cjs");
 
 /**
  * Update the activation comment with a link to the created pull request or issue
@@ -15,8 +24,15 @@ const { getMessages } = require("./messages_core.cjs");
  */
 async function updateActivationComment(github, context, core, itemUrl, itemNumber, itemType = "pull_request") {
   const itemLabel = itemType === "issue" ? "issue" : "pull request";
-  const linkMessage = itemType === "issue" ? `\n\n✅ Issue created: [#${itemNumber}](${itemUrl})` : `\n\n✅ Pull request created: [#${itemNumber}](${itemUrl})`;
-  await updateActivationCommentWithMessage(github, context, core, linkMessage, itemLabel);
+  const workflowName = process.env.GH_AW_WORKFLOW_NAME || "Workflow";
+  const invocationContext = resolveInvocationContext(context);
+  const runUrl = buildWorkflowRunUrl(context, invocationContext.workflowRepo);
+  const body = itemType === "issue" ? getIssueCreatedMessage({ itemNumber, itemUrl }) : getPullRequestCreatedMessage({ itemNumber, itemUrl });
+  const footerMessage = getFooterMessage({ workflowName, runUrl });
+  const detectionCaution = getDetectionCautionAlert(workflowName, runUrl);
+  const cautionSection = detectionCaution ? `${detectionCaution}\n\n` : "";
+  const linkMessage = `\n\n${cautionSection}${body}\n\n${footerMessage}\n\n${generateXMLMarker(workflowName, runUrl)}`;
+  await updateActivationCommentWithMessage(github, context, core, linkMessage, itemLabel, {});
 }
 
 /**
@@ -26,11 +42,21 @@ async function updateActivationComment(github, context, core, itemUrl, itemNumbe
  * @param {any} core - GitHub Actions core
  * @param {string} commitSha - SHA of the commit
  * @param {string} commitUrl - URL of the commit
+ * @param {object} [options] - Optional configuration
+ * @param {number} [options.targetIssueNumber] - PR/issue number to post a new comment on if no activation comment exists
+ * @param {string} [options.targetRepo] - Target repo "owner/repo" for fallback comment (cross-repo scenarios)
+ * @param {any} [options.targetGithubClient] - Authenticated GitHub client for the target repo (cross-repo scenarios)
  */
-async function updateActivationCommentWithCommit(github, context, core, commitSha, commitUrl) {
+async function updateActivationCommentWithCommit(github, context, core, commitSha, commitUrl, options = {}) {
   const shortSha = commitSha.substring(0, 7);
-  const message = `\n\n✅ Commit pushed: [\`${shortSha}\`](${commitUrl})`;
-  await updateActivationCommentWithMessage(github, context, core, message, "commit");
+  const workflowName = process.env.GH_AW_WORKFLOW_NAME || "Workflow";
+  const invocationContext = resolveInvocationContext(context);
+  const runUrl = buildWorkflowRunUrl(context, invocationContext.workflowRepo);
+  const footerMessage = getFooterMessage({ workflowName, runUrl });
+  const detectionCaution = getDetectionCautionAlert(workflowName, runUrl);
+  const cautionSection = detectionCaution ? `${detectionCaution}\n\n` : "";
+  const message = `\n\n${cautionSection}${getCommitPushedMessage({ commitSha, shortSha, commitUrl })}\n\n${footerMessage}\n\n${generateXMLMarker(workflowName, runUrl)}`;
+  await updateActivationCommentWithMessage(github, context, core, message, "commit", options);
 }
 
 /**
@@ -40,14 +66,24 @@ async function updateActivationCommentWithCommit(github, context, core, commitSh
  * @param {any} core - GitHub Actions core
  * @param {string} message - Message to append to the comment
  * @param {string} label - Optional label for log messages (e.g., "pull request", "issue", "commit")
+ * @param {object} [options] - Optional configuration
+ * @param {number} [options.targetIssueNumber] - PR/issue number to post a new comment on if no activation comment exists
+ * @param {string} [options.targetRepo] - Target repo "owner/repo" for fallback comment (cross-repo scenarios)
+ * @param {any} [options.targetGithubClient] - Authenticated GitHub client for the target repo (cross-repo scenarios)
  */
-async function updateActivationCommentWithMessage(github, context, core, message, label = "") {
+async function updateActivationCommentWithMessage(github, context, core, message, label = "", options = {}) {
   const commentId = process.env.GH_AW_COMMENT_ID;
   const commentRepo = process.env.GH_AW_COMMENT_REPO;
 
   // Check if append-only-comments is enabled
   const messagesConfig = getMessages();
   const appendOnlyComments = messagesConfig?.appendOnlyComments === true;
+
+  // Check if activation comments are disabled entirely
+  if (!parseBoolTemplatable(messagesConfig?.activationComments, true)) {
+    core.info("activation-comments is disabled: skipping activation comment update");
+    return;
+  }
 
   // Parse comment repo (format: "owner/repo") with validation
   let repoOwner = context.repo.owner;
@@ -94,7 +130,9 @@ async function updateActivationCommentWithMessage(github, context, core, message
           return;
         }
 
-        const replyToId = eventName === "discussion_comment" ? context.payload?.comment?.node_id : null;
+        // GitHub Discussions only supports two nesting levels, so if the triggering comment is
+        // itself a reply, we resolve the top-level parent's node ID.
+        const replyToId = eventName === "discussion_comment" ? await resolveTopLevelDiscussionCommentId(github, context.payload?.comment?.node_id) : null;
         const mutation = replyToId
           ? `mutation($dId: ID!, $body: String!, $replyToId: ID!) {
               addDiscussionComment(input: { discussionId: $dId, body: $body, replyToId: $replyToId }) {
@@ -107,7 +145,8 @@ async function updateActivationCommentWithMessage(github, context, core, message
               }
             }`;
 
-        const variables = replyToId ? { dId: discussionId, body: message, replyToId } : { dId: discussionId, body: message };
+        const sanitizedMessage = sanitizeContent(message);
+        const variables = replyToId ? { dId: discussionId, body: sanitizedMessage, replyToId } : { dId: discussionId, body: sanitizedMessage };
         const result = await github.graphql(mutation, variables);
         const created = result?.addDiscussionComment?.comment;
         const successMessage = label ? `Successfully created append-only discussion comment with ${label} link` : "Successfully created append-only discussion comment";
@@ -124,11 +163,12 @@ async function updateActivationCommentWithMessage(github, context, core, message
         return;
       }
 
+      const sanitizedMessage = sanitizeContent(message);
       const response = await github.request("POST /repos/{owner}/{repo}/issues/{issue_number}/comments", {
         owner: repoOwner,
         repo: repoName,
         issue_number: issueNumber,
-        body: message,
+        body: sanitizedMessage,
         headers: {
           Accept: "application/vnd.github+json",
         },
@@ -147,9 +187,47 @@ async function updateActivationCommentWithMessage(github, context, core, message
   }
 
   // Standard mode: update the existing activation comment
-  // If no comment was created in activation, skip updating
+  // If no comment was created in activation, try to create a new comment on the target PR/issue
   if (!commentId) {
-    core.info("No activation comment to update (GH_AW_COMMENT_ID not set)");
+    // Determine target issue/PR number: explicit option, or from event payload
+    const targetNumber = options.targetIssueNumber || context.payload?.issue?.number || context.payload?.pull_request?.number;
+    if (targetNumber) {
+      // For cross-repo scenarios, use the explicitly provided target repo and client
+      // so the fallback comment is created in the correct repository
+      let fallbackOwner = repoOwner;
+      let fallbackRepo = repoName;
+      if (options.targetRepo) {
+        const parts = options.targetRepo.split("/");
+        if (parts.length === 2) {
+          fallbackOwner = parts[0];
+          fallbackRepo = parts[1];
+        }
+      }
+      const fallbackClient = options.targetGithubClient || github;
+
+      core.info(`No activation comment to update (GH_AW_COMMENT_ID not set), creating new comment on ${fallbackOwner}/${fallbackRepo}#${targetNumber}`);
+      try {
+        const sanitizedMessage = sanitizeContent(message);
+        const response = await fallbackClient.request("POST /repos/{owner}/{repo}/issues/{issue_number}/comments", {
+          owner: fallbackOwner,
+          repo: fallbackRepo,
+          issue_number: targetNumber,
+          body: sanitizedMessage,
+          headers: {
+            Accept: "application/vnd.github+json",
+          },
+        });
+
+        const successMessage = label ? `Successfully created comment with ${label} link on #${targetNumber}` : `Successfully created comment on #${targetNumber}`;
+        core.info(successMessage);
+        if (response?.data?.id) core.info(`Comment ID: ${response.data.id}`);
+        if (response?.data?.html_url) core.info(`Comment URL: ${response.data.html_url}`);
+      } catch (error) {
+        core.warning(`Failed to create comment on ${fallbackOwner}/${fallbackRepo}#${targetNumber}: ${getErrorMessage(error)}`);
+      }
+    } else {
+      core.info("No activation comment to update (GH_AW_COMMENT_ID not set)");
+    }
     return;
   }
 
@@ -216,7 +294,7 @@ async function updateActivationCommentWithMessage(github, context, core, message
         return;
       }
       const currentBody = currentComment.data.body;
-      const updatedBody = currentBody + message;
+      const updatedBody = sanitizeContent(currentBody + message);
 
       // Update issue/PR comment using REST API
       const response = await github.request("PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}", {

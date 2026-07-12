@@ -3,6 +3,7 @@
 package workflow
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -11,6 +12,7 @@ func TestValidateDangerousPermissions(t *testing.T) {
 	tests := []struct {
 		name          string
 		permissions   string
+		safeOutputs   *SafeOutputsConfig
 		features      map[string]any
 		shouldError   bool
 		errorContains string
@@ -26,33 +28,25 @@ func TestValidateDangerousPermissions(t *testing.T) {
 			shouldError: false,
 		},
 		{
-			name:          "write permission without feature flag - should error",
+			name:          "write permission - should error",
 			permissions:   "permissions:\n  contents: write",
 			shouldError:   true,
-			errorContains: "Write permissions are not allowed",
+			errorContains: "agent job must not have write permissions",
 		},
 		{
-			name:          "multiple write permissions without feature flag - should error",
+			name:          "multiple write permissions - should error",
 			permissions:   "permissions:\n  contents: write\n  issues: write",
 			shouldError:   true,
-			errorContains: "Write permissions are not allowed",
+			errorContains: "agent job must not have write permissions",
 		},
 		{
-			name:        "write permission with feature flag enabled - should pass",
+			name:        "write permission with feature flag is still an error",
 			permissions: "permissions:\n  contents: write",
 			features: map[string]any{
 				"dangerous-permissions-write": true,
 			},
-			shouldError: false,
-		},
-		{
-			name:        "write permission with feature flag disabled - should error",
-			permissions: "permissions:\n  contents: write",
-			features: map[string]any{
-				"dangerous-permissions-write": false,
-			},
 			shouldError:   true,
-			errorContains: "Write permissions are not allowed",
+			errorContains: "agent job must not have write permissions",
 		},
 		{
 			name:        "shorthand read-all - should pass",
@@ -60,35 +54,19 @@ func TestValidateDangerousPermissions(t *testing.T) {
 			shouldError: false,
 		},
 		{
-			name:          "shorthand write-all without feature flag - should error",
+			name:          "shorthand write-all - should error",
 			permissions:   "permissions: write-all",
 			shouldError:   true,
-			errorContains: "Write permissions are not allowed",
+			errorContains: "agent job must not have write permissions",
 		},
 		{
-			name:        "shorthand write-all with feature flag - should pass",
-			permissions: "permissions: write-all",
-			features: map[string]any{
-				"dangerous-permissions-write": true,
-			},
-			shouldError: false,
-		},
-		{
-			name:        "mixed read and write with feature flag - should pass",
-			permissions: "permissions:\n  contents: read\n  issues: write\n  pull-requests: read",
-			features: map[string]any{
-				"dangerous-permissions-write": true,
-			},
-			shouldError: false,
-		},
-		{
-			name:          "mixed read and write without feature flag - should error",
+			name:          "mixed read and write - should error",
 			permissions:   "permissions:\n  contents: read\n  issues: write\n  pull-requests: read",
 			shouldError:   true,
 			errorContains: "issues: write",
 		},
 		{
-			name:        "id-token write without feature flag - should pass (id-token is safe)",
+			name:        "id-token write - should pass (id-token is safe)",
 			permissions: "permissions:\n  id-token: write",
 			shouldError: false,
 		},
@@ -103,6 +81,15 @@ func TestValidateDangerousPermissions(t *testing.T) {
 			shouldError:   true,
 			errorContains: "contents: write",
 		},
+		{
+			// Configuring safe-outputs does not exempt the agent job from the write-permission rule;
+			// all writes must go through the safe-outputs job, not the agent job directly.
+			name:          "agent job with write permission and safe-outputs configured - should still error",
+			permissions:   "permissions:\n  issues: write",
+			safeOutputs:   &SafeOutputsConfig{AddComments: &AddCommentsConfig{}},
+			shouldError:   true,
+			errorContains: "safe-outputs",
+		},
 	}
 
 	for _, tt := range tests {
@@ -110,9 +97,10 @@ func TestValidateDangerousPermissions(t *testing.T) {
 			workflowData := &WorkflowData{
 				Permissions: tt.permissions,
 				Features:    tt.features,
+				SafeOutputs: tt.safeOutputs,
 			}
 
-			err := validateDangerousPermissions(workflowData)
+			err := validateDangerousPermissions(workflowData, NewPermissionsParser(workflowData.Permissions).ToPermissions())
 
 			if tt.shouldError {
 				if err == nil {
@@ -165,7 +153,7 @@ func TestFindWritePermissions(t *testing.T) {
 		{
 			name:               "write-all shorthand",
 			permissions:        NewPermissionsWriteAll(),
-			expectedWriteCount: 15,  // All permission scopes except id-token (which is excluded)
+			expectedWriteCount: 15,  // All GitHub Actions permission scopes except id-token and metadata (which are excluded)
 			expectedScopes:     nil, // Don't check specific scopes for shorthand
 		},
 		{
@@ -208,13 +196,7 @@ func TestFindWritePermissions(t *testing.T) {
 			if tt.expectedScopes != nil {
 				// Check that all expected scopes are present
 				for _, expectedScope := range tt.expectedScopes {
-					found := false
-					for _, scope := range writePerms {
-						if scope == expectedScope {
-							found = true
-							break
-						}
-					}
+					found := slices.Contains(writePerms, expectedScope)
 					if !found {
 						t.Errorf("Expected to find scope %s in write permissions", expectedScope)
 					}
@@ -237,7 +219,8 @@ func TestFormatDangerousPermissionsError(t *testing.T) {
 				PermissionContents,
 			},
 			expectedContains: []string{
-				"Write permissions are not allowed",
+				"agent job must not have write permissions",
+				"safe-outputs",
 				"contents: write",
 				"contents: read",
 			},
@@ -253,7 +236,8 @@ func TestFormatDangerousPermissionsError(t *testing.T) {
 				PermissionIssues,
 			},
 			expectedContains: []string{
-				"Write permissions are not allowed",
+				"agent job must not have write permissions",
+				"safe-outputs",
 				"contents: write",
 				"issues: write",
 				"contents: read",

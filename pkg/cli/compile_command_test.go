@@ -7,15 +7,26 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/gitutil"
 	"github.com/github/gh-aw/pkg/stringutil"
 
 	"github.com/github/gh-aw/pkg/testutil"
 
 	"github.com/github/gh-aw/pkg/workflow"
 )
+
+// absoluteTestPath returns a path that filepath.IsAbs reports as absolute on
+// the current OS.
+func absoluteTestPath() string {
+	if runtime.GOOS == "windows" {
+		return `C:\absolute\path`
+	}
+	return "/absolute/path"
+}
 
 // TestCompileConfig tests the CompileConfig structure
 func TestCompileConfig(t *testing.T) {
@@ -141,7 +152,7 @@ func TestPrintCompilationSummary(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// printCompilationSummary writes to stderr, we just verify it doesn't panic
-			printCompilationSummary(tt.stats)
+			printCompilationSummary(tt.stats, false)
 		})
 	}
 }
@@ -152,24 +163,29 @@ func TestTrackWorkflowFailure(t *testing.T) {
 		name            string
 		workflowPath    string
 		errorCount      int
+		errorMessages   []string
 		expectedDetails WorkflowFailure
 	}{
 		{
-			name:         "single error",
-			workflowPath: ".github/workflows/test.md",
-			errorCount:   1,
+			name:          "single error",
+			workflowPath:  ".github/workflows/test.md",
+			errorCount:    1,
+			errorMessages: []string{"test error message"},
 			expectedDetails: WorkflowFailure{
-				Path:       ".github/workflows/test.md",
-				ErrorCount: 1,
+				Path:          ".github/workflows/test.md",
+				ErrorCount:    1,
+				ErrorMessages: []string{"test error message"},
 			},
 		},
 		{
-			name:         "multiple errors",
-			workflowPath: ".github/workflows/complex.md",
-			errorCount:   5,
+			name:          "multiple errors",
+			workflowPath:  ".github/workflows/complex.md",
+			errorCount:    5,
+			errorMessages: []string{"error 1", "error 2"},
 			expectedDetails: WorkflowFailure{
-				Path:       ".github/workflows/complex.md",
-				ErrorCount: 5,
+				Path:          ".github/workflows/complex.md",
+				ErrorCount:    5,
+				ErrorMessages: []string{"error 1", "error 2"},
 			},
 		},
 	}
@@ -177,7 +193,7 @@ func TestTrackWorkflowFailure(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			stats := &CompilationStats{}
-			trackWorkflowFailure(stats, tt.workflowPath, tt.errorCount)
+			trackWorkflowFailure(stats, tt.workflowPath, tt.errorCount, tt.errorMessages)
 
 			// Check that FailedWorkflows was updated
 			if len(stats.FailedWorkflows) != 1 {
@@ -196,6 +212,14 @@ func TestTrackWorkflowFailure(t *testing.T) {
 			if detail.ErrorCount != tt.expectedDetails.ErrorCount {
 				t.Errorf("Expected error count %d, got %d", tt.expectedDetails.ErrorCount, detail.ErrorCount)
 			}
+			if len(detail.ErrorMessages) != len(tt.expectedDetails.ErrorMessages) {
+				t.Errorf("Expected %d error messages, got %d", len(tt.expectedDetails.ErrorMessages), len(detail.ErrorMessages))
+			}
+			for i, msg := range detail.ErrorMessages {
+				if i < len(tt.expectedDetails.ErrorMessages) && msg != tt.expectedDetails.ErrorMessages[i] {
+					t.Errorf("Expected error message %q, got %q", tt.expectedDetails.ErrorMessages[i], msg)
+				}
+			}
 		})
 	}
 }
@@ -208,14 +232,10 @@ func TestCompileWorkflowWithValidation_InvalidFile(t *testing.T) {
 
 	// Try to compile a non-existent file
 	err := CompileWorkflowWithValidation(
+		context.Background(),
 		compiler,
 		"/nonexistent/file.md",
-		false, // verbose
-		false, // zizmor
-		false, // poutine
-		false, // actionlint
-		false, // strict
-		false, // validateActionSHAs
+		CompileValidationOptions{},
 	)
 
 	if err == nil {
@@ -309,7 +329,7 @@ func TestCompileWorkflows_WorkflowDirValidation(t *testing.T) {
 	}{
 		{
 			name:        "absolute path not allowed",
-			workflowDir: "/absolute/path",
+			workflowDir: absoluteTestPath(),
 			expectError: true,
 			errorMsg:    "must be a relative path",
 		},
@@ -370,7 +390,6 @@ This is a test workflow.
 
 	// Create compiler with noEmit flag
 	compiler := workflow.NewCompiler(
-		workflow.WithVersion("test"),
 		workflow.WithNoEmit(true),
 	)
 
@@ -382,15 +401,11 @@ This is a test workflow.
 
 	// Compile without emitting
 	err = CompileWorkflowDataWithValidation(
+		context.Background(),
 		compiler,
 		workflowData,
 		testFile,
-		false, // verbose
-		false, // zizmor
-		false, // poutine
-		false, // actionlint
-		false, // strict
-		false, // validateActionSHAs
+		CompileValidationOptions{},
 	)
 
 	// Should complete without error
@@ -432,14 +447,10 @@ This is a test workflow.
 
 	// Compile the workflow
 	err := CompileWorkflowWithValidation(
+		context.Background(),
 		compiler,
 		testFile,
-		false, // verbose
-		false, // zizmor
-		false, // poutine
-		false, // actionlint
-		false, // strict
-		false, // validateActionSHAs
+		CompileValidationOptions{},
 	)
 
 	// Should complete without error
@@ -522,7 +533,7 @@ func TestCompilationStats_DefaultValues(t *testing.T) {
 func TestCompileWorkflows_EmptyMarkdownFiles(t *testing.T) {
 	// This test requires being in a git repository
 	// We'll skip if not in a git repo
-	_, err := findGitRoot()
+	_, err := gitutil.FindGitRoot()
 	if err != nil {
 		t.Skip("Not in a git repository, skipping test")
 	}
@@ -779,15 +790,13 @@ This is a test workflow.
 			// require Docker, but this test verifies the API contract that
 			// security tools are independent of the validate flag.
 			err = CompileWorkflowDataWithValidation(
+				context.Background(),
 				compiler,
 				workflowData,
 				testFile,
-				false,       // verbose
-				false,       // runZizmor - disabled for unit test (no Docker)
-				false,       // runPoutine - disabled for unit test (no Docker)
-				false,       // runActionlint - disabled for unit test (no Docker)
-				false,       // strict
-				tt.validate, // validateActionSHAs - independent of security tools
+				CompileValidationOptions{
+					ValidateActionSHAs: tt.validate, // independent of security tools
+				},
 			)
 
 			// Even without running security tools, the compilation should succeed

@@ -10,7 +10,7 @@ import (
 )
 
 func TestSandboxAgentMandatory(t *testing.T) {
-	t.Run("sandbox.agent: false is rejected", func(t *testing.T) {
+	t.Run("sandbox.agent: false with feature flag is accepted and disables agent sandbox", func(t *testing.T) {
 		// Create temp directory for test workflows
 		workflowsDir := t.TempDir()
 
@@ -20,12 +20,15 @@ network:
   allowed:
     - defaults
     - github.com
+features:
+  dangerously-disable-sandbox-agent: "controlled environment with no internet access"
 sandbox:
   agent: false
+strict: false
 on: workflow_dispatch
 ---
 
-Test workflow to verify sandbox.agent: false is rejected.
+Test workflow to verify sandbox.agent: false is accepted when the feature flag is set.
 `
 
 		workflowPath := filepath.Join(workflowsDir, "test-agent-false.md")
@@ -34,17 +37,32 @@ Test workflow to verify sandbox.agent: false is rejected.
 			t.Fatalf("Failed to write workflow file: %v", err)
 		}
 
-		// Compile the workflow
+		// Compile the workflow (validation runs unconditionally; validateSandboxConfig
+		// is not gated by skipValidation, so this exercises the feature-flag check)
 		compiler := NewCompiler()
 
-		// Should fail due to schema validation error
-		if err := compiler.CompileWorkflow(workflowPath); err == nil {
-			t.Fatal("Expected compilation to fail with sandbox.agent: false, but it succeeded")
-		} else {
-			// Verify error message mentions that boolean is not allowed
-			if !strings.Contains(err.Error(), "got boolean") || !strings.Contains(err.Error(), "/sandbox/agent") {
-				t.Errorf("Expected error message to mention boolean value not allowed for sandbox.agent, got: %v", err)
-			}
+		// Should succeed when the feature flag is set
+		if err := compiler.CompileWorkflow(workflowPath); err != nil {
+			t.Fatalf("Expected compilation to succeed with sandbox.agent: false and feature flag, but got error: %v", err)
+		}
+
+		// Read the compiled workflow
+		lockPath := filepath.Join(workflowsDir, "test-agent-false.lock.yml")
+		lockContent, err := os.ReadFile(lockPath)
+		if err != nil {
+			t.Fatalf("Failed to read compiled workflow: %v", err)
+		}
+
+		lockStr := string(lockContent)
+
+		// Verify that AWF firewall is NOT present (agent sandbox disabled)
+		if strings.Contains(lockStr, "sudo -E awf") {
+			t.Error("Expected AWF firewall to be disabled, but found 'sudo -E awf' command in lock file")
+		}
+
+		// Verify that MCP gateway IS present (gateway always enabled)
+		if !strings.Contains(lockStr, "Start MCP Gateway") {
+			t.Error("Expected MCP gateway to be enabled, but did not find 'Start MCP Gateway' in lock file")
 		}
 	})
 
@@ -100,6 +118,7 @@ Test workflow to verify sandbox.agent: awf enables firewall.
 
 		markdown := `---
 engine: copilot
+strict: false
 network:
   allowed:
     - defaults
@@ -140,8 +159,117 @@ Test workflow to verify default sandbox.agent behavior (awf).
 	})
 }
 
-func TestNetworkFirewallDeprecationWarning(t *testing.T) {
-	t.Run("network.firewall compiles successfully (deprecated)", func(t *testing.T) {
+func TestSandboxAgentFalseRequiresFeatureFlag(t *testing.T) {
+	t.Run("sandbox.agent: false without feature flag is rejected", func(t *testing.T) {
+		workflowsDir := t.TempDir()
+
+		markdown := `---
+engine: copilot
+network:
+  allowed:
+    - defaults
+    - github.com
+sandbox:
+  agent: false
+strict: false
+on: workflow_dispatch
+---
+
+Test workflow to verify sandbox.agent: false is rejected without the feature flag.
+`
+
+		workflowPath := filepath.Join(workflowsDir, "test-agent-false-no-flag.md")
+		err := os.WriteFile(workflowPath, []byte(markdown), 0644)
+		if err != nil {
+			t.Fatalf("Failed to write workflow file: %v", err)
+		}
+
+		compiler := NewCompiler()
+
+		err = compiler.CompileWorkflow(workflowPath)
+		if err == nil {
+			t.Fatal("Expected compilation to fail when sandbox.agent: false without feature flag, but got nil error")
+		}
+		if !strings.Contains(err.Error(), "dangerously-disable-sandbox-agent") {
+			t.Fatalf("Expected error to reference 'dangerously-disable-sandbox-agent', got: %v", err)
+		}
+	})
+
+	t.Run("sandbox.agent: false with short justification is rejected", func(t *testing.T) {
+		workflowsDir := t.TempDir()
+
+		markdown := `---
+engine: copilot
+network:
+  allowed:
+    - defaults
+    - github.com
+features:
+  dangerously-disable-sandbox-agent: "too short"
+sandbox:
+  agent: false
+strict: false
+on: workflow_dispatch
+---
+
+Test workflow to verify sandbox.agent: false is rejected when feature justification is too short.
+`
+
+		workflowPath := filepath.Join(workflowsDir, "test-agent-false-short-flag.md")
+		err := os.WriteFile(workflowPath, []byte(markdown), 0644)
+		if err != nil {
+			t.Fatalf("Failed to write workflow file: %v", err)
+		}
+
+		compiler := NewCompiler()
+		err = compiler.CompileWorkflow(workflowPath)
+		if err == nil {
+			t.Fatal("Expected compilation to fail when justification is too short, but got nil error")
+		}
+		if !strings.Contains(err.Error(), "at least 20 characters") {
+			t.Fatalf("Expected error to mention minimum length, got: %v", err)
+		}
+	})
+
+	t.Run("sandbox.agent: false with expression justification is rejected", func(t *testing.T) {
+		workflowsDir := t.TempDir()
+
+		markdown := `---
+engine: copilot
+network:
+  allowed:
+    - defaults
+    - github.com
+features:
+  dangerously-disable-sandbox-agent: "${{ inputs.reason }}"
+sandbox:
+  agent: false
+strict: false
+on: workflow_dispatch
+---
+
+Test workflow to verify sandbox.agent: false is rejected when feature uses an expression.
+`
+
+		workflowPath := filepath.Join(workflowsDir, "test-agent-false-expression-flag.md")
+		err := os.WriteFile(workflowPath, []byte(markdown), 0644)
+		if err != nil {
+			t.Fatalf("Failed to write workflow file: %v", err)
+		}
+
+		compiler := NewCompiler()
+		err = compiler.CompileWorkflow(workflowPath)
+		if err == nil {
+			t.Fatal("Expected compilation to fail when justification uses an expression, but got nil error")
+		}
+		if !strings.Contains(err.Error(), "expressions") {
+			t.Fatalf("Expected error to mention expressions are not allowed, got: %v", err)
+		}
+	})
+}
+
+func TestNetworkFirewallFrontmatterRejected(t *testing.T) {
+	t.Run("network.firewall is rejected by schema", func(t *testing.T) {
 		// Create temp directory for test workflows
 		workflowsDir := t.TempDir()
 
@@ -155,7 +283,7 @@ strict: false
 on: workflow_dispatch
 ---
 
-Test workflow to verify network.firewall still works (deprecated).
+		Test workflow to verify network.firewall is rejected.
 `
 
 		workflowPath := filepath.Join(workflowsDir, "test-firewall-deprecated.md")
@@ -164,35 +292,39 @@ Test workflow to verify network.firewall still works (deprecated).
 			t.Fatalf("Failed to write workflow file: %v", err)
 		}
 
-		// Compile the workflow
 		compiler := NewCompiler()
-		compiler.SetSkipValidation(true)
 
-		// The compilation should succeed (deprecated fields should still work)
-		if err := compiler.CompileWorkflow(workflowPath); err != nil {
-			t.Fatalf("Compilation failed: %v", err)
+		err = compiler.CompileWorkflow(workflowPath)
+		if err == nil {
+			t.Fatal("Expected compilation to fail for deprecated network.firewall frontmatter, but got nil error")
+		}
+		if !strings.Contains(err.Error(), "firewall") {
+			t.Fatalf("Expected error to reference firewall field, got: %v", err)
 		}
 	})
 }
 
 func TestSandboxAgentFalseExtraction(t *testing.T) {
-	t.Run("extractAgentSandboxConfig rejects false", func(t *testing.T) {
+	t.Run("extractAgentSandboxConfig accepts false", func(t *testing.T) {
 		compiler := NewCompiler()
 
-		// Test with false value - should return nil now (invalid)
+		// Test with false value - should return config with Disabled=true
 		agentConfig := compiler.extractAgentSandboxConfig(false)
-		if agentConfig != nil {
-			t.Error("Expected agentConfig to be nil for false value (no longer supported)")
+		if agentConfig == nil {
+			t.Fatal("Expected agentConfig to be non-nil for false value")
+		}
+		if !agentConfig.Disabled {
+			t.Error("Expected agentConfig.Disabled to be true for false value")
 		}
 	})
 
-	t.Run("extractAgentSandboxConfig rejects true (invalid)", func(t *testing.T) {
+	t.Run("extractAgentSandboxConfig rejects true (meaningless)", func(t *testing.T) {
 		compiler := NewCompiler()
 
-		// Test with true value (should be invalid)
+		// Test with true value (should return nil as it's meaningless)
 		agentConfig := compiler.extractAgentSandboxConfig(true)
 		if agentConfig != nil {
-			t.Error("Expected agentConfig to be nil for true value (invalid)")
+			t.Error("Expected agentConfig to be nil for true value (meaningless)")
 		}
 	})
 

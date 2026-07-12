@@ -52,7 +52,10 @@
         { "$ref": "#/$defs/LinkSubIssueOutput" },
         { "$ref": "#/$defs/HideCommentOutput" },
         { "$ref": "#/$defs/DispatchWorkflowOutput" },
-        { "$ref": "#/$defs/AutofixCodeScanningAlertOutput" }
+        { "$ref": "#/$defs/AutofixCodeScanningAlertOutput" },
+        { "$ref": "#/$defs/SubmitPullRequestReviewOutput" },
+        { "$ref": "#/$defs/ReplyToPullRequestReviewCommentOutput" },
+        { "$ref": "#/$defs/ResolvePullRequestReviewThreadOutput" }
       ]
     },
     "CreateIssueOutput": {
@@ -74,10 +77,29 @@
           "minLength": 1
         },
         "labels": {
-          "type": "array",
-          "description": "Optional labels to add to the issue",
+          "type": ["array", "string"],
+          "description": "Optional labels to add to the issue. Accepts an array of strings or a comma-separated string (e.g. \"bug, reliability\") that is normalized into an array.",
           "items": {
             "type": "string"
+          }
+        },
+        "fields": {
+          "type": "array",
+          "description": "Optional issue fields to set after creating the issue",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Issue field name"
+              },
+              "value": {
+                "oneOf": [{ "type": "string" }, { "type": "number" }],
+                "description": "Issue field value"
+              }
+            },
+            "required": ["name", "value"],
+            "additionalProperties": false
           }
         }
       },
@@ -96,6 +118,15 @@
           "type": "string",
           "description": "Comment body content",
           "minLength": 1
+        },
+        "comment_id": {
+          "oneOf": [{ "type": "number" }, { "type": "string" }],
+          "description": "Optional existing issue/PR comment ID to update in place."
+        },
+        "target": {
+          "type": "string",
+          "enum": ["status"],
+          "description": "When set to 'status', update the activation status comment for this run (if available) instead of creating a new comment."
         }
       },
       "required": ["type", "body"],
@@ -295,6 +326,97 @@
         }
       },
       "required": ["type", "path", "line", "body"],
+      "additionalProperties": false
+    },
+    "SubmitPullRequestReviewOutput": {
+      "title": "Submit Pull Request Review Output",
+      "description": "Output for submitting a PR review with a status (APPROVE, REQUEST_CHANGES, COMMENT). All create_pull_request_review_comment outputs are collected and submitted as part of this review. If omitted, comments are submitted as a COMMENT review.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "submit_pull_request_review"
+        },
+        "body": {
+          "type": "string",
+          "description": "Review body text summarizing the review. Required for REQUEST_CHANGES; optional for APPROVE and COMMENT."
+        },
+        "event": {
+          "type": "string",
+          "description": "Review decision: APPROVE to approve the PR, REQUEST_CHANGES to request changes, or COMMENT for general feedback. Defaults to COMMENT when omitted.",
+          "enum": ["APPROVE", "REQUEST_CHANGES", "COMMENT"],
+          "default": "COMMENT"
+        },
+        "pull_request_number": {
+          "type": ["number", "string"],
+          "description": "Pull request number to submit the review on (optional - uses triggering PR if not provided). Required when the workflow target is '*' (any PR)."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Target repository in 'owner/repo' format (optional - uses configured target repository if not provided)."
+        }
+      },
+      "required": ["type"],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "event": { "const": "REQUEST_CHANGES" }
+            },
+            "required": ["event"]
+          },
+          "then": {
+            "required": ["type", "event", "body"],
+            "properties": {
+              "body": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ReplyToPullRequestReviewCommentOutput": {
+      "title": "Reply to Pull Request Review Comment Output",
+      "description": "Output for replying to an existing review comment on a pull request",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "reply_to_pull_request_review_comment"
+        },
+        "comment_id": {
+          "type": ["number", "string"],
+          "description": "The numeric ID of the review comment to reply to"
+        },
+        "body": {
+          "type": "string",
+          "description": "The reply body text",
+          "minLength": 1
+        },
+        "pull_request_number": {
+          "type": ["number", "string"],
+          "description": "Pull request number (optional - uses triggering PR if not provided)"
+        }
+      },
+      "required": ["type", "comment_id", "body"],
+      "additionalProperties": false
+    },
+    "ResolvePullRequestReviewThreadOutput": {
+      "title": "Resolve Pull Request Review Thread Output",
+      "description": "Output for resolving a review thread on a pull request. Marks a review conversation as resolved after the feedback has been addressed.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "resolve_pull_request_review_thread"
+        },
+        "thread_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The node ID of the review thread to resolve (e.g., 'PRRT_kwDOABCD...'). This is the GraphQL node ID, not a numeric ID."
+        }
+      },
+      "required": ["type", "thread_id"],
       "additionalProperties": false
     },
     "CreateDiscussionOutput": {
@@ -585,7 +707,7 @@
     },
     "AssignToAgentOutput": {
       "title": "Assign to Agent Output",
-      "description": "Output for assigning a GitHub Copilot agent to an issue or pull request",
+      "description": "Output for assigning a GitHub Copilot coding agent to an issue or pull request",
       "type": "object",
       "oneOf": [
         {

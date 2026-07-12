@@ -28,11 +28,9 @@ on:
     types: [opened, edited]
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 ---
 
@@ -56,10 +54,10 @@ You are analyzing PR #${{ github.event.pull_request.number }} in repository ${{ 
 The PR was created by ${{ github.actor }}.
 {{/if}}
 
-{{#if needs.activation.outputs.text}}
+{{#if steps.sanitized.outputs.text}}
 ## Content
 
-${{ needs.activation.outputs.text }}
+${{ steps.sanitized.outputs.text }}
 {{/if}}
 
 ## Instructions
@@ -95,22 +93,19 @@ ${{ needs.activation.outputs.text }}
 		t.Error("Compiled workflow should contain interpolation and template rendering step")
 	}
 
-	// Verify GitHub expressions are properly replaced with placeholders in template conditionals
-	// The GitHub context section (built-in) should have placeholders
-	// User markdown content is loaded via runtime-import and processed at runtime
-	expectedPlaceholderExpressions := []string{
-		"{{#if __GH_AW_GITHUB_EVENT_ISSUE_NUMBER__ }}",
-		"{{#if __GH_AW_GITHUB_EVENT_PULL_REQUEST_NUMBER__ }}",
+	// Verify GitHub context section contains issue/PR number conditionals.
+	// Per ADR-31820, these use compound fallback expressions of the form
+	// "github.event.* || aw_context fallback" (not wrapped in GitHub's ${{ }} syntax).
+	// User markdown content is loaded via runtime-import and processed at runtime.
+	if !strings.Contains(compiledStr, "{{#if github.event.issue.number ||") {
+		t.Error("Compiled workflow should contain issue number conditional with aw_context fallback in GitHub context")
 	}
-
-	for _, expectedExpr := range expectedPlaceholderExpressions {
-		if !strings.Contains(compiledStr, expectedExpr) {
-			t.Errorf("Compiled workflow should contain placeholder expression in GitHub context: %s", expectedExpr)
-		}
+	if !strings.Contains(compiledStr, "{{#if github.event.pull_request.number ||") {
+		t.Error("Compiled workflow should contain PR number conditional with aw_context fallback in GitHub context")
 	}
 
 	// Verify that the main workflow content is loaded via runtime-import
-	// Template conditionals in the user's markdown (like needs.activation.outputs.text)
+	// Template conditionals in the user's markdown (like steps.sanitized.outputs.text)
 	// are processed at runtime by the JavaScript runtime_import helper
 	if !strings.Contains(compiledStr, "{{#runtime-import") {
 		t.Error("Compiled workflow should contain runtime-import macro for main workflow content")
@@ -123,21 +118,9 @@ ${{ needs.activation.outputs.text }}
 	}
 
 	// Verify that GitHub expressions in content have been replaced with environment variable references
-	// in the heredoc, but they can still appear in the comment header
-	heredocStart := strings.Index(compiledStr, "cat << 'PROMPT_EOF' > \"$GH_AW_PROMPT\"")
-	if heredocStart == -1 {
-		t.Error("Could not find prompt heredoc section")
-	} else {
-		heredocEnd := strings.Index(compiledStr[heredocStart:], "\n          PROMPT_EOF\n")
-		if heredocEnd == -1 {
-			t.Error("Could not find end of prompt heredoc")
-		} else {
-			heredocContent := compiledStr[heredocStart : heredocStart+heredocEnd]
-			// Verify original expressions are NOT in the heredoc content
-			if strings.Contains(heredocContent, "issue #${{ github.event.issue.number }}") {
-				t.Error("GitHub expressions in heredoc content should be replaced with environment variable references for security")
-			}
-		}
+	// With grouped redirects, heredocs inside the group have no individual redirects
+	if strings.Contains(compiledStr, "issue #${{ github.event.issue.number }}") {
+		t.Error("GitHub expressions in heredoc content should be replaced with environment variable references for security")
 	}
 
 	// Verify that environment variables are defined for the expressions
@@ -196,17 +179,20 @@ This expression needs wrapping.
 	// After compilation, GitHub expressions are extracted and replaced with placeholders
 	// for security. The original ${{ ... }} expressions are not preserved in the compiled output.
 	// Instead, we verify that:
-	// 1. Placeholders are created for the expressions
-	// 2. Placeholders are not double-wrapped
-	// 3. Both expressions result in placeholder-based conditionals
+	// 1. GitHub context conditionals exist in the compiled output
+	// 2. Expressions are not double-wrapped
+	// 3. The original already-wrapped ${{ }} syntax is handled correctly
 
-	// Verify that placeholder conditionals exist (not the original expressions)
-	if !strings.Contains(compiledStr, "{{#if __GH_AW_GITHUB_EVENT_ISSUE_NUMBER__ }}") {
-		t.Error("Expected placeholder conditional for github.event.issue.number")
+	// Verify the GitHub context section contains the issue number conditional.
+	// Per ADR-31820, the condition uses a compound fallback expression of the form
+	// "github.event.* || aw_context fallback" (not a ${{ }}-wrapped placeholder).
+	if !strings.Contains(compiledStr, "{{#if github.event.issue.number ||") {
+		t.Error("Expected issue number conditional with aw_context fallback in GitHub context")
 	}
 
-	if !strings.Contains(compiledStr, "{{#if __GH_AW_GITHUB_ACTOR__ }}") {
-		t.Error("Expected placeholder conditional for github.actor")
+	// Verify the GitHub context section contains the actor conditional (bare expression).
+	if !strings.Contains(compiledStr, "{{#if github.actor}}") {
+		t.Error("Expected actor conditional in GitHub context")
 	}
 
 	// Verify that expressions are not double-wrapped with ${{ ${{ ... }}
@@ -278,10 +264,11 @@ Steps expression - will be wrapped.
 
 	compiledStr := string(compiledYAML)
 
-	// Verify GitHub expressions in the GitHub context section are replaced with placeholders
+	// Verify the GitHub context section contains the issue number conditional.
+	// Per ADR-31820, the condition uses a compound fallback expression (not a simple placeholder).
 	// (These are in the built-in context, not the user's markdown)
-	if !strings.Contains(compiledStr, "{{#if __GH_AW_GITHUB_EVENT_ISSUE_NUMBER__ }}") {
-		t.Error("GitHub context should contain placeholder for github.event.issue.number")
+	if !strings.Contains(compiledStr, "{{#if github.event.issue.number ||") {
+		t.Error("GitHub context should contain issue number conditional with aw_context fallback")
 	}
 
 	// Verify that the main workflow content is loaded via runtime-import

@@ -5,9 +5,15 @@
  * @typedef {import('./types/handler-factory').HandlerFactoryFunction} HandlerFactoryFunction
  */
 
-const { generateFooter } = require("./generate_footer.cjs");
+const { generateFooterWithMessages, getDetectionCautionAlert } = require("./messages_footer.cjs");
 const { sanitizeContent } = require("./sanitize_content.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
+const { logStagedPreviewInfo } = require("./staged_preview.cjs");
+const { isStagedMode, checkRequiredFilter } = require("./safe_output_helpers.cjs");
+const { ERR_NOT_FOUND } = require("./error_codes.cjs");
+const { createAuthenticatedGitHubClient } = require("./handler_auth.cjs");
+const { buildWorkflowRunUrl } = require("./workflow_metadata_helpers.cjs");
+const { resolveTargetRepoConfig, resolveAndValidateRepo } = require("./repo_helpers.cjs");
 
 /** @type {string} Safe output type handled by this module */
 const HANDLER_TYPE = "mark_pull_request_as_ready_for_review";
@@ -18,7 +24,7 @@ const HANDLER_TYPE = "mark_pull_request_as_ready_for_review";
  * @param {string} owner - Repository owner
  * @param {string} repo - Repository name
  * @param {number} prNumber - Pull request number
- * @returns {Promise<{number: number, title: string, html_url: string, draft: boolean}>} Pull request details
+ * @returns {Promise<{number: number, title: string, html_url: string, draft: boolean, node_id: string}>} Pull request details
  */
 async function getPullRequestDetails(github, owner, repo, prNumber) {
   const { data: pr } = await github.rest.pulls.get({
@@ -28,7 +34,7 @@ async function getPullRequestDetails(github, owner, repo, prNumber) {
   });
 
   if (!pr) {
-    throw new Error(`Pull request #${prNumber} not found in ${owner}/${repo}`);
+    throw new Error(`${ERR_NOT_FOUND}: Pull request #${prNumber} not found in ${owner}/${repo}`);
   }
 
   return pr;
@@ -54,23 +60,38 @@ async function addPullRequestComment(github, owner, repo, prNumber, commentBody)
   return comment;
 }
 
-/**
- * Mark a pull request as ready for review using REST API
- * @param {any} github - GitHub REST API instance
- * @param {string} owner - Repository owner
- * @param {string} repo - Repository name
- * @param {number} prNumber - Pull request number
- * @returns {Promise<{number: number, html_url: string, title: string}>} Pull request details
- */
-async function markPullRequestAsReadyForReview(github, owner, repo, prNumber) {
-  const { data: pr } = await github.rest.pulls.update({
-    owner,
-    repo,
-    pull_number: prNumber,
-    draft: false,
-  });
+/** @type {string} GraphQL mutation to mark a pull request as ready for review */
+const MARK_PR_READY_MUTATION = /* GraphQL */ `
+  mutation ($pullRequestId: ID!) {
+    markPullRequestReadyForReview(input: { pullRequestId: $pullRequestId }) {
+      pullRequest {
+        number
+        isDraft
+        url
+        title
+      }
+    }
+  }
+`;
 
-  return pr;
+/**
+ * Mark a pull request as ready for review using the GraphQL API.
+ * The REST API `pulls.update` silently ignores `draft: false`, so the GraphQL
+ * mutation `markPullRequestReadyForReview` must be used instead.
+ * @param {any} github - GitHub GraphQL instance
+ * @param {string} pullRequestNodeId - The PR's GraphQL node ID (e.g., 'PR_kwDO...')
+ * @returns {Promise<{number: number, html_url: string, title: string, isDraft: boolean}>} Pull request details
+ */
+async function markPullRequestAsReadyForReview(github, pullRequestNodeId) {
+  const result = await github.graphql(MARK_PR_READY_MUTATION, { pullRequestId: pullRequestNodeId });
+
+  const pr = result.markPullRequestReadyForReview.pullRequest;
+  return {
+    number: pr.number,
+    html_url: pr.url,
+    title: pr.title,
+    isDraft: pr.isDraft,
+  };
 }
 
 /**
@@ -81,8 +102,21 @@ async function markPullRequestAsReadyForReview(github, owner, repo, prNumber) {
 async function main(config = {}) {
   // Extract configuration
   const maxCount = config.max || 10;
+  const githubClient = await createAuthenticatedGitHubClient(config);
+
+  // Check if we're in staged mode
+  const isStaged = isStagedMode(config);
+
+  const requiredLabels = Array.isArray(config.required_labels) ? config.required_labels : [];
+  const requiredTitlePrefix = config.required_title_prefix || "";
+  if (requiredLabels.length > 0) core.info(`Required labels (all): ${requiredLabels.join(", ")}`);
+  if (requiredTitlePrefix) core.info(`Required title prefix: ${requiredTitlePrefix}`);
 
   core.info(`Mark pull request as ready for review configuration: max=${maxCount}`);
+
+  const { defaultTargetRepo, allowedRepos } = resolveTargetRepoConfig(config);
+  if (defaultTargetRepo) core.info(`Target repository: ${defaultTargetRepo}`);
+  if (allowedRepos.size > 0) core.info(`Allowed repositories: ${Array.from(allowedRepos).join(", ")}`);
 
   // Track how many items we've processed for max limit
   let processedCount = 0;
@@ -106,6 +140,15 @@ async function main(config = {}) {
     processedCount++;
 
     const item = message;
+
+    // Determine PR number and target repo
+    const repoResult = resolveAndValidateRepo(item, defaultTargetRepo, allowedRepos, "pull request");
+    if (!repoResult.success) {
+      core.warning(`mark_pull_request_as_ready_for_review: ${repoResult.error}`);
+      return { success: false, error: repoResult.error };
+    }
+    const prOwner = repoResult.repoParts.owner;
+    const prRepo = repoResult.repoParts.repo;
 
     // Determine PR number
     let prNumber;
@@ -131,6 +174,10 @@ async function main(config = {}) {
       prNumber = contextPR;
     }
 
+    const repoParts = { owner: prOwner, repo: prRepo };
+    const filterResult = await checkRequiredFilter(githubClient, repoParts, prNumber, requiredLabels, requiredTitlePrefix, "mark_pull_request_as_ready_for_review");
+    if (filterResult) return filterResult;
+
     // Validate reason
     if (!item.reason || typeof item.reason !== "string" || item.reason.trim().length === 0) {
       core.warning(`Item has empty or invalid reason, skipping`);
@@ -142,7 +189,7 @@ async function main(config = {}) {
 
     try {
       // First, get the current PR to check if it's a draft
-      const currentPR = await getPullRequestDetails(github, context.repo.owner, context.repo.repo, prNumber);
+      const currentPR = await getPullRequestDetails(githubClient, prOwner, prRepo, prNumber);
 
       // Check if it's already not a draft
       if (!currentPR.draft) {
@@ -156,12 +203,34 @@ async function main(config = {}) {
         };
       }
 
-      // Update the PR to mark as ready for review
-      const pr = await markPullRequestAsReadyForReview(github, context.repo.owner, context.repo.repo, prNumber);
+      // If in staged mode, preview without executing
+      if (isStaged) {
+        logStagedPreviewInfo(`Would mark PR #${prNumber} as ready for review`);
+        return {
+          success: true,
+          staged: true,
+          previewInfo: {
+            number: prNumber,
+            isDraft: currentPR.draft,
+            hasReason: !!item.reason,
+          },
+        };
+      }
+
+      // Update the PR to mark as ready for review using GraphQL mutation
+      const pr = await markPullRequestAsReadyForReview(githubClient, currentPR.node_id);
+
+      if (pr.isDraft) {
+        core.error(`GraphQL mutation reported success but PR #${prNumber} is still a draft`);
+        return {
+          success: false,
+          error: `Failed to mark PR #${prNumber} as ready for review: PR is still in draft state`,
+        };
+      }
 
       // Add comment with reason
       const workflowName = process.env.GH_AW_WORKFLOW_NAME || "GitHub Agentic Workflow";
-      const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+      const runUrl = buildWorkflowRunUrl(context, context.repo);
       const workflowSource = process.env.GH_AW_WORKFLOW_SOURCE || "";
       const workflowSourceURL = process.env.GH_AW_WORKFLOW_SOURCE_URL || "";
 
@@ -171,10 +240,15 @@ async function main(config = {}) {
       const triggeringDiscussionNumber = context.payload?.discussion?.number;
 
       const sanitizedReason = sanitizeContent(item.reason);
-      const footer = generateFooter(workflowName, runUrl, workflowSource, workflowSourceURL, triggeringIssueNumber, triggeringPRNumber, triggeringDiscussionNumber);
-      const commentBody = `${sanitizedReason}\n\n${footer}`;
 
-      await addPullRequestComment(github, context.repo.owner, context.repo.repo, prNumber, commentBody);
+      // Inject CAUTION at top of body if threat detection warning was raised
+      const detectionCaution = getDetectionCautionAlert(workflowName, runUrl);
+      const cautionPrefix = detectionCaution ? detectionCaution + "\n\n" : "";
+
+      const footer = generateFooterWithMessages(workflowName, runUrl, workflowSource, workflowSourceURL, triggeringIssueNumber, triggeringPRNumber, triggeringDiscussionNumber, undefined, { skipDetectionCaution: true });
+      const commentBody = `${cautionPrefix}${sanitizedReason}\n\n${footer}`;
+
+      await addPullRequestComment(githubClient, prOwner, prRepo, prNumber, commentBody);
 
       core.info(`✓ Marked PR #${prNumber} as ready for review and added comment: ${pr.html_url}`);
 

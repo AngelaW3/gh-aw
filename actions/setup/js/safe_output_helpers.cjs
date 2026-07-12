@@ -6,6 +6,11 @@
  * Provides common validation and target resolution logic
  */
 
+const { getErrorMessage } = require("./error_helpers.cjs");
+const { matchesSimpleGlob } = require("./glob_pattern_helpers.cjs");
+const { logStagedPreviewInfo } = require("./staged_preview.cjs");
+const { resolveInvocationContext } = require("./invocation_context_helpers.cjs");
+
 /**
  * Parse a comma-separated list of allowed items from environment variable
  * @param {string|undefined} envValue - Environment variable value
@@ -60,16 +65,30 @@ function parseMaxCount(envValue, defaultValue = 3) {
  * @param {string} params.itemType - Type of item being processed (for error messages)
  * @param {boolean} params.supportsPR - When true, handler supports BOTH issues and PRs (e.g., add_labels)
  *                                       When false, handler supports PRs ONLY (e.g., add_reviewers)
- * @param {boolean} params.supportsIssue - When true, handler supports issues ONLY (e.g., update_issue)
- *                                          Mutually exclusive with supportsPR=false
+ * @param {boolean} [params.supportsIssue] - When true, handler supports issues ONLY (e.g., update_issue)
+ *                                           Optional; defaults to false.
  * @returns {{success: true, number: number, contextType: string} | {success: false, error: string, shouldFail: boolean}} Resolution result
  */
 function resolveTarget(params) {
   const { targetConfig, item, context, itemType, supportsPR = false, supportsIssue = false } = params;
+  let invocationContext;
+  try {
+    invocationContext = resolveInvocationContext(context);
+  } catch (err) {
+    return {
+      success: false,
+      error: `Failed to resolve invocation context for ${itemType}: ${getErrorMessage(err)}`,
+      shouldFail: true,
+    };
+  }
+  const effectiveEventName = invocationContext?.eventName || context.eventName;
+  const effectivePayload = invocationContext?.eventPayload || context.payload;
 
   // Check context type
-  const isIssueContext = context.eventName === "issues" || context.eventName === "issue_comment";
-  const isPRContext = context.eventName === "pull_request" || context.eventName === "pull_request_review" || context.eventName === "pull_request_review_comment";
+  const prEventNames = new Set(["pull_request", "pull_request_target", "pull_request_review", "pull_request_review_comment"]);
+  const isIssueCommentOnPR = effectiveEventName === "issue_comment" && Boolean(effectivePayload?.issue?.pull_request);
+  const isIssueContext = effectiveEventName === "issues" || (effectiveEventName === "issue_comment" && !isIssueCommentOnPR);
+  const isPRContext = prEventNames.has(effectiveEventName) || isIssueCommentOnPR;
 
   // Default target is "triggering"
   const target = targetConfig || "triggering";
@@ -111,23 +130,32 @@ function resolveTarget(params) {
   let contextType;
 
   if (target === "*") {
-    // Use item_number, issue_number, or pull_request_number from item
+    // Use item_number, issue_number, or pull_request_number (aliases: pr_number, pr, pull_number) from item
     let numberField;
+    const pullRequestNumberField = item.pull_request_number || item.pr_number || item.pr || item.pull_number;
     if (supportsPR) {
       // Supports both issues and PRs: check all fields
-      numberField = item.item_number || item.issue_number || item.pull_request_number;
+      numberField = item.item_number || item.issue_number || pullRequestNumberField;
     } else if (supportsIssue) {
       // Supports issues only: check issue-related fields
       numberField = item.item_number || item.issue_number;
     } else {
       // Supports PRs only: check PR field
-      numberField = item.pull_request_number;
+      numberField = pullRequestNumberField;
+    }
+
+    let fieldNames;
+    if (supportsPR) {
+      fieldNames = "item_number/issue_number/pull_request_number/pr_number/pr/pull_number";
+    } else if (supportsIssue) {
+      fieldNames = "item_number/issue_number";
+    } else {
+      fieldNames = "pull_request_number/pr_number/pr/pull_number";
     }
 
     if (numberField) {
       itemNumber = typeof numberField === "number" ? numberField : parseInt(String(numberField), 10);
       if (isNaN(itemNumber) || itemNumber <= 0) {
-        const fieldNames = supportsPR ? "item_number/issue_number/pull_request_number" : supportsIssue ? "item_number/issue_number" : "pull_request_number";
         return {
           success: false,
           error: `Invalid ${fieldNames} specified: ${numberField}`,
@@ -140,7 +168,6 @@ function resolveTarget(params) {
         contextType = "pull request";
       }
     } else {
-      const fieldNames = supportsPR ? "item_number/issue_number" : supportsIssue ? "item_number/issue_number" : "pull_request_number";
       return {
         success: false,
         error: `Target is "*" but no ${fieldNames} specified in ${itemType} item`,
@@ -188,8 +215,8 @@ function resolveTarget(params) {
   } else {
     // Use triggering context
     if (isIssueContext) {
-      if (context.payload.issue) {
-        itemNumber = context.payload.issue.number;
+      if (effectivePayload.issue) {
+        itemNumber = effectivePayload.issue.number;
         contextType = "issue";
       } else {
         return {
@@ -199,8 +226,11 @@ function resolveTarget(params) {
         };
       }
     } else if (isPRContext) {
-      if (context.payload.pull_request) {
-        itemNumber = context.payload.pull_request.number;
+      if (effectivePayload.pull_request) {
+        itemNumber = effectivePayload.pull_request.number;
+        contextType = "pull request";
+      } else if (isIssueCommentOnPR) {
+        itemNumber = effectivePayload.issue.number;
         contextType = "pull request";
       } else {
         return {
@@ -250,11 +280,194 @@ function loadCustomSafeOutputJobTypes() {
     return new Set(jobTypes);
   } catch (error) {
     if (typeof core !== "undefined") {
-      const { getErrorMessage } = require("./error_helpers.cjs");
       core.warning(`Failed to parse GH_AW_SAFE_OUTPUT_JOBS: ${getErrorMessage(error)}`);
     }
     return new Set();
   }
+}
+
+/**
+ * Determine issue number from message or context
+ * @param {Object} message - Message object that may contain issue_number
+ * @returns {{success: true, issueNumber: number} | {success: false, error: string}}
+ */
+function resolveIssueNumber(message) {
+  // Determine issue number
+  let issueNumber;
+  if (message.issue_number !== undefined) {
+    issueNumber = parseInt(String(message.issue_number), 10);
+    if (isNaN(issueNumber)) {
+      return {
+        success: false,
+        error: `Invalid issue_number: ${message.issue_number}`,
+      };
+    }
+  } else {
+    // Use context issue if available (guard against context being undefined in
+    // non-github-script environments such as schedule events or the MCP server)
+    const ctx = typeof context !== "undefined" ? context : null;
+    const contextIssue = ctx?.payload?.issue?.number;
+    if (!contextIssue) {
+      return {
+        success: false,
+        error: "No issue number available",
+      };
+    }
+    issueNumber = contextIssue;
+  }
+
+  return {
+    success: true,
+    issueNumber: issueNumber,
+  };
+}
+
+/**
+ * Extract assignees from message supporting both singular and plural forms
+ * @param {Object} message - Message object that may contain assignee or assignees
+ * @returns {string[]} Array of assignee usernames
+ */
+function extractAssignees(message) {
+  // Support both singular "assignee" and plural "assignees" for flexibility
+  let requestedAssignees = [];
+  if (message.assignees && Array.isArray(message.assignees)) {
+    requestedAssignees = message.assignees;
+  } else if (message.assignee) {
+    requestedAssignees = [message.assignee];
+  }
+  return requestedAssignees;
+}
+
+/**
+ * Check if a username matches a blocked pattern
+ * Supports exact matching and glob-style patterns (e.g., "*[bot]")
+ * @param {string} username - The username to check
+ * @param {string} pattern - The pattern to match against (e.g., "copilot", "*[bot]")
+ * @returns {boolean} True if username matches the blocked pattern
+ */
+function matchesBlockedPattern(username, pattern) {
+  return matchesSimpleGlob(username, pattern);
+}
+
+/**
+ * Check if a username is blocked by any pattern in the blocked list
+ * @param {string} username - The username to check
+ * @param {string[]|undefined} blockedPatterns - Array of blocked patterns (e.g., ["copilot", "*[bot]"])
+ * @returns {boolean} True if username is blocked
+ */
+function isUsernameBlocked(username, blockedPatterns) {
+  if (!blockedPatterns || blockedPatterns.length === 0) {
+    return false;
+  }
+
+  return blockedPatterns.some(pattern => matchesBlockedPattern(username, pattern));
+}
+
+/**
+ * Load custom safe output script handlers from environment variable
+ * These are inline scripts defined in safe-outputs.scripts that run in the handler loop
+ * @returns {Map<string, string>} Map of script type names to their .cjs filenames
+ */
+function loadCustomSafeOutputScriptHandlers() {
+  const safeOutputScriptsEnv = process.env.GH_AW_SAFE_OUTPUT_SCRIPTS;
+  if (!safeOutputScriptsEnv) {
+    return new Map();
+  }
+
+  try {
+    const safeOutputScripts = JSON.parse(safeOutputScriptsEnv);
+    // The environment variable is a map of normalized script names to .cjs filenames
+    const scriptHandlers = new Map(Object.entries(safeOutputScripts));
+    if (typeof core !== "undefined") {
+      core.debug(`Loaded ${scriptHandlers.size} custom safe output script handler(s): ${[...scriptHandlers.keys()].join(", ")}`);
+    }
+    return scriptHandlers;
+  } catch (error) {
+    if (typeof core !== "undefined") {
+      core.warning(`Failed to parse GH_AW_SAFE_OUTPUT_SCRIPTS: ${getErrorMessage(error)}`);
+    }
+    return new Map();
+  }
+}
+
+/**
+ * Load custom safe output action handlers from environment variable.
+ * These are GitHub Actions configured in safe-outputs.actions that are processed
+ * by compiler-injected `uses:` steps after the handler manager exports their payloads.
+ * The handler manager processes the tool call, applies temporary ID substitutions,
+ * and exports `action_<name>_payload` outputs that the injected steps consume.
+ * @returns {Map<string, string>} Map of normalized action type name to action name (for handler config)
+ */
+function loadCustomSafeOutputActionHandlers() {
+  const safeOutputActionsEnv = process.env.GH_AW_SAFE_OUTPUT_ACTIONS;
+  if (!safeOutputActionsEnv) {
+    return new Map();
+  }
+
+  try {
+    const safeOutputActions = JSON.parse(safeOutputActionsEnv);
+    // The environment variable is a map of normalized action names to themselves
+    const actionHandlers = new Map(Object.entries(safeOutputActions));
+    if (typeof core !== "undefined") {
+      core.debug(`Loaded ${actionHandlers.size} custom safe output action handler(s): ${[...actionHandlers.keys()].join(", ")}`);
+    }
+    return actionHandlers;
+  } catch (error) {
+    if (typeof core !== "undefined") {
+      core.warning(`Failed to parse GH_AW_SAFE_OUTPUT_ACTIONS: ${getErrorMessage(error)}`);
+    }
+    return new Map();
+  }
+}
+
+/**
+ * Returns true when the current execution is in staged mode.
+ * Staged mode is active when either the global GH_AW_SAFE_OUTPUTS_STAGED
+ * environment variable is "true" or when the per-handler config has staged: true.
+ * Use this helper in all handlers to ensure consistent staged mode detection.
+ * @param {Object} [config] - Handler configuration object (may have staged: true)
+ * @returns {boolean}
+ */
+function isStagedMode(config) {
+  return process.env.GH_AW_SAFE_OUTPUTS_STAGED === "true" || (config != null && config.staged === true);
+}
+
+/**
+ * Checks required-labels and required-title-prefix precondition filters.
+ * Returns a skip result if the item does not pass, or null if it passes.
+ * Fetches the issue/PR from GitHub to check its labels and title.
+ *
+ * @param {Object} githubClient - Authenticated GitHub client (Octokit)
+ * @param {{owner: string, repo: string}} repoParts - Repository owner and name
+ * @param {number} itemNumber - Issue or PR number to check
+ * @param {string[]} requiredLabels - Labels that must ALL be present on the item
+ * @param {string} requiredTitlePrefix - Title prefix the item must start with
+ * @param {string} handlerType - Handler type name used in log messages
+ * @returns {Promise<{success: false, skipped: true, error: string}|null>}
+ */
+async function checkRequiredFilter(githubClient, repoParts, itemNumber, requiredLabels, requiredTitlePrefix, handlerType) {
+  if (!requiredLabels.length && !requiredTitlePrefix) return null;
+
+  const { data: item } = await githubClient.rest.issues.get({
+    owner: repoParts.owner,
+    repo: repoParts.repo,
+    issue_number: itemNumber,
+  });
+
+  if (requiredLabels.length > 0) {
+    const itemLabels = (item.labels || []).map(/** @param {any} l */ l => (typeof l === "string" ? l : l.name || ""));
+    if (!requiredLabels.every(r => itemLabels.includes(r))) {
+      core.info(`Skipping ${handlerType} for #${itemNumber}: does not match required-labels filter (${requiredLabels.join(", ")})`);
+      return { success: false, skipped: true, error: `Item does not match required-labels filter` };
+    }
+  }
+
+  if (requiredTitlePrefix && !item.title?.startsWith(requiredTitlePrefix)) {
+    core.info(`Skipping ${handlerType} for #${itemNumber}: title does not start with required prefix "${requiredTitlePrefix}"`);
+    return { success: false, skipped: true, error: `Item title does not start with required prefix` };
+  }
+
+  return null;
 }
 
 module.exports = {
@@ -262,4 +475,13 @@ module.exports = {
   parseMaxCount,
   resolveTarget,
   loadCustomSafeOutputJobTypes,
+  loadCustomSafeOutputScriptHandlers,
+  loadCustomSafeOutputActionHandlers,
+  resolveIssueNumber,
+  extractAssignees,
+  matchesBlockedPattern,
+  isUsernameBlocked,
+  isStagedMode,
+  logStagedPreviewInfo,
+  checkRequiredFilter,
 };

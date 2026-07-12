@@ -1,15 +1,21 @@
 ---
-on: issues
+private: true
+emoji: "🧪"
+on:
+  workflow_dispatch:
+timeout-minutes: 10
 permissions:
   contents: read
   issues: read
+imports:
+  - shared/otlp.md
 safe-outputs:
   dispatch-workflow:
     workflows:
       - test-workflow
     max: 1
-imports:
-  - shared/mood.md
+features:
+  gh-aw-detection: true
 ---
 
 # Test Dispatcher Workflow
@@ -68,3 +74,5 @@ Or in the agent's output format:
   }
 }
 ```
+
+{{#runtime-import shared/noop-reminder.md}}

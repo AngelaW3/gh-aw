@@ -1,47 +1,51 @@
 ---
-name: Daily File Diet
-description: Analyzes the largest Go source file daily and creates an issue to refactor it into smaller files if it exceeds the healthy size threshold
+private: true
 on:
-  workflow_dispatch:
   schedule:
-    - cron: "0 13 * * 1-5"  # Weekdays at 1 PM UTC
-  skip-if-match: 'is:issue is:open in:title "[file-diet]"'
-
+  - cron: daily around 13:00 on weekdays
+  workflow_dispatch: null
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   issues: read
   pull-requests: read
-
-tracker-id: daily-file-diet
-engine: copilot
-
+  copilot-requests: write
 imports:
-  - shared/mood.md
-  - shared/reporting.md
-  - shared/safe-output-app.md
-
-safe-outputs:
-  create-issue:
+- uses: shared/skip-if-issue-open.md
+  with:
+    title-prefix: "[file-diet]"
+- uses: shared/daily-issue-base.md
+  with:
     expires: 2d
+    labels:
+    - refactoring
+    - code-health
+    - automated-analysis
+    - cookie
     title-prefix: "[file-diet] "
-    labels: [refactoring, code-health, automated-analysis, cookie]
-    max: 1
-
-tools:
-  serena: ["go"]
-  github:
-    toolsets: [default]
-  edit:
-  bash:
-    - "find pkg -name '*.go' ! -name '*_test.go' -type f -exec wc -l {} \\; | sort -rn"
-    - "wc -l pkg/**/*.go"
-    - "cat pkg/**/*.go"
-    - "head -n * pkg/**/*.go"
-    - "grep -r 'func ' pkg --include='*.go'"
-    - "find pkg/ -maxdepth 1 -ls"
-
-timeout-minutes: 20
+- shared/go-source-analysis.md
+- shared/safe-output-app.md
+- shared/otlp.md
+description: Analyzes the largest Go source file daily and creates an issue to refactor it into smaller files if it exceeds the healthy size threshold
+emoji: 🧹
+engine:
+  agent: developer.instructions
+  id: copilot
+name: Daily File Diet
 strict: true
+timeout-minutes: 20
+tools:
+  bash:
+  - "find pkg -name \"*.go\" ! -name \"*_test.go\" -type f -exec wc -l {} \\; | sort -rn"
+  cli-proxy: true
+  edit: null
+  github:
+    mode: gh-proxy
+    toolsets:
+    - default
+tracker-id: daily-file-diet
+features:
+  gh-aw-detection: true
 ---
 
 {{#runtime-import? .github/shared-instructions.md}}
@@ -127,7 +131,7 @@ If refactoring is needed (file ≥ 800 lines), create an issue with this structu
 
 1. **Header Levels**: Use h3 (###) or lower for all headers in your issue report to maintain proper document hierarchy. The issue title serves as h1, so start section headers at h3.
 
-2. **Progressive Disclosure**: Wrap detailed file analysis, code snippets, and lengthy explanations in `<details><summary><b>Section Name</b></summary>` tags to improve readability and reduce overwhelm. This keeps the most important information immediately visible while allowing readers to expand sections as needed.
+2. **Progressive Disclosure**: Wrap detailed file analysis, code snippets, and lengthy explanations in `<details><summary>Section Name</summary>` tags to improve readability and reduce overwhelm. This keeps the most important information immediately visible while allowing readers to expand sections as needed.
 
 3. **Issue Structure**: Follow this pattern for optimal clarity:
    - **Brief summary** of the file size issue (always visible)
@@ -152,7 +156,7 @@ The file `[FILE_PATH]` has grown to [LINE_COUNT] lines, making it difficult to m
 - **Complexity**: [Brief assessment from Serena analysis]
 
 <details>
-<summary><b>Full File Analysis</b></summary>
+<summary>Full File Analysis</summary>
 
 #### Detailed Breakdown
 
@@ -197,7 +201,7 @@ Consider introducing interfaces to reduce coupling:
 - [Interface suggestions]
 
 <details>
-<summary><b>Test Coverage Plan</b></summary>
+<summary>Test Coverage Plan</summary>
 
 Add comprehensive tests for each new file:
 
@@ -236,7 +240,7 @@ Add comprehensive tests for each new file:
 - [ ] Build succeeds (`make build`)
 
 <details>
-<summary><b>Additional Context</b></summary>
+<summary>Additional Context</summary>
 
 - **Repository Guidelines**: Follow patterns in `.github/agents/developer.instructions.agent.md`
 - **Code Organization**: Prefer many small files grouped by functionality
@@ -286,3 +290,5 @@ Use Serena to:
 - Detect complexity hotspots
 
 Begin your analysis now. Find the largest Go source file, assess if it needs refactoring, and create an issue only if necessary.
+
+{{#runtime-import shared/noop-reminder.md}}

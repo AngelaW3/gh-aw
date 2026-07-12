@@ -44,22 +44,147 @@ func TestExpressionExtractor_ExtractExpressions(t *testing.T) {
 			wantExpressions: []string{"github.event.issue.number || github.event.pull_request.number"},
 		},
 		{
+			name:     "compound || with steps.* and inputs.* emits sub-expression env vars",
+			markdown: `Instructions: ${{ steps.sanitized.outputs.text || inputs.command }}`,
+			// compound mapping + two deterministic sub-expression mappings
+			wantCount: 3,
+			wantExpressions: []string{
+				"steps.sanitized.outputs.text || inputs.command",
+				"steps.sanitized.outputs.text",
+				"inputs.command",
+			},
+		},
+		{
+			name:     "compound || with only github.* sub-expressions emits no extra mappings",
+			markdown: `Issue: ${{ github.event.issue.number || github.event.pull_request.number }}`,
+			// github.* sub-expressions are resolved via context, not env vars, so no extras
+			wantCount:       1,
+			wantExpressions: []string{"github.event.issue.number || github.event.pull_request.number"},
+		},
+		{
+			name:     "compound || with needs.* and string literal emits sub-expression env var",
+			markdown: `Data: ${{ needs.activation.outputs.text || 'fallback' }}`,
+			// needs.activation.outputs.text transforms to steps.sanitized.outputs.text
+			// compound mapping + one deterministic sub-expression mapping
+			wantCount: 2,
+			wantExpressions: []string{
+				"steps.sanitized.outputs.text || 'fallback'",
+				"steps.sanitized.outputs.text",
+			},
+		},
+		{
+			name:     "standalone sub-expression present in markdown takes precedence over synthesized mapping",
+			markdown: `A: ${{ steps.sanitized.outputs.text || inputs.command }}, B: ${{ steps.sanitized.outputs.text }}`,
+			// compound + inputs.command sub (steps.sanitized.outputs.text already registered from standalone)
+			wantCount: 3,
+			wantExpressions: []string{
+				"steps.sanitized.outputs.text || inputs.command",
+				"steps.sanitized.outputs.text",
+				"inputs.command",
+			},
+		},
+		{
 			name:            "expression in URL",
 			markdown:        "Link: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
 			wantCount:       3,
 			wantExpressions: []string{"github.server_url", "github.repository", "github.run_id"},
 		},
 		{
-			name:            "needs.activation.outputs.text",
+			name:            "needs.activation.outputs.text gets transformed",
 			markdown:        "Content: ${{ needs.activation.outputs.text }}",
 			wantCount:       1,
-			wantExpressions: []string{"needs.activation.outputs.text"},
+			wantExpressions: []string{"steps.sanitized.outputs.text"},
+		},
+		{
+			name:            "experiments.name gets transformed to step output",
+			markdown:        "Value: ${{ experiments.caveman }}",
+			wantCount:       1,
+			wantExpressions: []string{"steps.pick-experiment.outputs.caveman"},
+		},
+		{
+			name:            "experiments.name == value comparison form gets transformed to step output",
+			markdown:        `{{#if ${{ experiments.prompt_style == "concise" }} }}foo{{/if}}`,
+			wantCount:       1,
+			wantExpressions: []string{`steps.pick-experiment.outputs.prompt_style == 'concise'`},
+		},
+		{
+			name:            "experiments.name === value strict-equality form gets transformed to step output",
+			markdown:        `{{#if ${{ experiments.prompt_style === "concise" }} }}foo{{/if}}`,
+			wantCount:       1,
+			wantExpressions: []string{`steps.pick-experiment.outputs.prompt_style === 'concise'`},
+		},
+		{
+			name:            "experiments.name != value inequality form gets transformed to step output",
+			markdown:        `{{#if ${{ experiments.reasoning_depth != "multi_candidate" }} }}foo{{/if}}`,
+			wantCount:       1,
+			wantExpressions: []string{`steps.pick-experiment.outputs.reasoning_depth != 'multi_candidate'`},
+		},
+		{
+			name:            "experiments.name !== value strict-inequality form gets transformed to step output",
+			markdown:        `{{#if ${{ experiments.reasoning_depth !== "multi_candidate" }} }}foo{{/if}}`,
+			wantCount:       1,
+			wantExpressions: []string{`steps.pick-experiment.outputs.reasoning_depth !== 'multi_candidate'`},
+		},
+		{
+			name:            "experiments.name == value with single quotes gets transformed to step output",
+			markdown:        `{{#if ${{ experiments.prompt_style == 'concise' }} }}foo{{/if}}`,
+			wantCount:       1,
+			wantExpressions: []string{`steps.pick-experiment.outputs.prompt_style == 'concise'`},
 		},
 		{
 			name:            "expression with whitespace",
 			markdown:        "Value: ${{  github.actor  }}",
 			wantCount:       1,
 			wantExpressions: []string{"github.actor"},
+		},
+		{
+			name:            "aw context syntax sugar gets transformed",
+			markdown:        "Issue: ${{ github.event.issue.number || (github.aw.context.item_type == 'issue' && github.aw.context.item_number) }}",
+			wantCount:       1,
+			wantExpressions: []string{"github.event.issue.number || (fromJSON(github.event.inputs.aw_context || github.event.client_payload.aw_context || '{}').item_type == 'issue' && fromJSON(github.event.inputs.aw_context || github.event.client_payload.aw_context || '{}').item_number)"},
+		},
+		{
+			name:            "aw context syntax sugar with hyphenated field does not transform",
+			markdown:        "Issue: ${{ github.aw.context.item-number }}",
+			wantCount:       1,
+			wantExpressions: []string{"github.aw.context.item-number"},
+		},
+		// Parenthesised compound expressions
+		{
+			name:     "paren-wrapped compound || emits sub-expression env vars",
+			markdown: `Instructions: ${{ (steps.sanitized.outputs.text || inputs.command) }}`,
+			// outer parens are part of the compound expression content; sub-expressions are still extracted
+			wantCount: 3,
+			wantExpressions: []string{
+				"(steps.sanitized.outputs.text || inputs.command)",
+				"steps.sanitized.outputs.text",
+				"inputs.command",
+			},
+		},
+		{
+			name:     "AND of two paren groups emits all sub-expression env vars",
+			markdown: `Data: ${{ (steps.a.outputs.x || inputs.y) && (steps.b.outputs.z || inputs.w) }}`,
+			// compound + four sub-expressions
+			wantCount: 5,
+			wantExpressions: []string{
+				"(steps.a.outputs.x || inputs.y) && (steps.b.outputs.z || inputs.w)",
+				"steps.a.outputs.x",
+				"inputs.y",
+				"steps.b.outputs.z",
+				"inputs.w",
+			},
+		},
+		{
+			name:     "paren group on right of OR emits nested sub-expression env vars",
+			markdown: `Data: ${{ steps.a.outputs.x || (inputs.y && inputs.z) }}`,
+			// compound + three sub-expressions
+			wantCount: 4,
+			wantExpressions: []string{
+				"steps.a.outputs.x || (inputs.y && inputs.z)",
+				"steps.a.outputs.x",
+				"inputs.y",
+				"inputs.z",
+			},
 		},
 	}
 
@@ -162,83 +287,6 @@ func TestExpressionExtractor_GenerateEnvVarName(t *testing.T) {
 	}
 }
 
-func TestExpressionExtractor_ReplaceExpressionsWithEnvVars(t *testing.T) {
-	tests := []struct {
-		name     string
-		markdown string
-		want     string
-	}{
-		{
-			name:     "no expressions",
-			markdown: "This is plain text",
-			want:     "This is plain text",
-		},
-		{
-			name:     "single expression",
-			markdown: "Repository: ${{ github.repository }}",
-			want:     "", // Will be replaced with env var, we check structure below
-		},
-		{
-			name:     "multiple expressions",
-			markdown: "Repo: ${{ github.repository }}, Actor: ${{ github.actor }}",
-			want:     "", // Will be replaced with env vars
-		},
-		{
-			name:     "duplicate expressions use same env var",
-			markdown: "First: ${{ github.repository }}, Second: ${{ github.repository }}",
-			want:     "", // Both should be replaced with same env var
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			extractor := NewExpressionExtractor()
-			_, err := extractor.ExtractExpressions(tt.markdown)
-			if err != nil {
-				t.Errorf("ExtractExpressions() error = %v", err)
-				return
-			}
-
-			result := extractor.ReplaceExpressionsWithEnvVars(tt.markdown)
-
-			// Verify that original expressions are gone
-			if strings.Contains(result, "${{") {
-				t.Errorf("ReplaceExpressionsWithEnvVars() still contains ${{ expressions: %s", result)
-			}
-
-			// Verify that we have env var references if there were expressions
-			mappings := extractor.GetMappings()
-			if len(mappings) > 0 {
-				// Check that at least one env var reference is present
-				hasEnvVarRef := false
-				for _, mapping := range mappings {
-					if strings.Contains(result, "__"+mapping.EnvVar+"__") {
-						hasEnvVarRef = true
-						break
-					}
-				}
-				if !hasEnvVarRef {
-					t.Errorf("ReplaceExpressionsWithEnvVars() missing env var placeholder references: %s", result)
-				}
-			}
-
-			// Special case: check that duplicate expressions use the same env var
-			if tt.name == "duplicate expressions use same env var" {
-				mappings := extractor.GetMappings()
-				if len(mappings) != 1 {
-					t.Errorf("Expected 1 mapping for duplicate expressions, got %d", len(mappings))
-				}
-				// Count occurrences of the env var in the result
-				envVarRef := "__" + mappings[0].EnvVar + "__"
-				count := strings.Count(result, envVarRef)
-				if count != 2 {
-					t.Errorf("Expected env var to appear 2 times, got %d: %s", count, result)
-				}
-			}
-		})
-	}
-}
-
 func TestExpressionExtractor_CompleteWorkflow(t *testing.T) {
 	markdown := `# Test Workflow
 
@@ -314,5 +362,454 @@ func TestExpressionExtractor_NoCollisions(t *testing.T) {
 	// Verify we have as many unique env vars as expressions
 	if len(envVars) != len(expressions) {
 		t.Errorf("Expected %d unique env vars, got %d", len(expressions), len(envVars))
+	}
+}
+
+func TestTransformActivationOutputs(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		expected string
+	}{
+		{
+			name:     "transform text output",
+			input:    "needs.activation.outputs.text",
+			expected: "steps.sanitized.outputs.text",
+		},
+		{
+			name:     "transform title output",
+			input:    "needs.activation.outputs.title",
+			expected: "steps.sanitized.outputs.title",
+		},
+		{
+			name:     "transform body output",
+			input:    "needs.activation.outputs.body",
+			expected: "steps.sanitized.outputs.body",
+		},
+		{
+			name:     "no transformation for other outputs",
+			input:    "needs.activation.outputs.comment_id",
+			expected: "needs.activation.outputs.comment_id",
+		},
+		{
+			name:     "no transformation for other jobs",
+			input:    "needs.pre_activation.outputs.activated",
+			expected: "needs.pre_activation.outputs.activated",
+		},
+		{
+			name:     "expression with operators",
+			input:    "needs.activation.outputs.text || 'default'",
+			expected: "steps.sanitized.outputs.text || 'default'",
+		},
+		{
+			name:     "multiple transformations in same expression",
+			input:    "needs.activation.outputs.title && needs.activation.outputs.body",
+			expected: "steps.sanitized.outputs.title && steps.sanitized.outputs.body",
+		},
+		{
+			name:     "no transformation needed",
+			input:    "github.repository",
+			expected: "github.repository",
+		},
+		{
+			name:     "no transformation for partial match",
+			input:    "needs.activation.outputs.text_custom",
+			expected: "needs.activation.outputs.text_custom",
+		},
+		{
+			name:     "transform with trailing operator",
+			input:    "needs.activation.outputs.text && true",
+			expected: "steps.sanitized.outputs.text && true",
+		},
+		{
+			name:     "transform with trailing parenthesis",
+			input:    "func(needs.activation.outputs.text)",
+			expected: "func(steps.sanitized.outputs.text)",
+		},
+		{
+			name:     "partial match followed by valid match",
+			input:    "needs.activation.outputs.text_custom || needs.activation.outputs.text",
+			expected: "needs.activation.outputs.text_custom || steps.sanitized.outputs.text",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := transformActivationOutputs(tt.input)
+			if result != tt.expected {
+				t.Errorf("transformActivationOutputs() = %q, want %q", result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestExpressionExtractor_ActivationOutputTransformation(t *testing.T) {
+	// Test that the extraction process applies the transformation
+	markdown := `# Test
+
+Triggering content: ${{ needs.activation.outputs.text }}
+Title: ${{ needs.activation.outputs.title }}
+Body: ${{ needs.activation.outputs.body }}
+Other: ${{ needs.activation.outputs.comment_id }}
+`
+
+	extractor := NewExpressionExtractor()
+	mappings, err := extractor.ExtractExpressions(markdown)
+
+	if err != nil {
+		t.Fatalf("ExtractExpressions() error = %v", err)
+	}
+
+	// Build a map for lookup
+	contentMap := make(map[string]*ExpressionMapping)
+	for _, mapping := range mappings {
+		contentMap[mapping.Content] = mapping
+	}
+
+	// Verify transformations were applied
+	tests := []struct {
+		original    string
+		transformed string
+		shouldExist bool
+	}{
+		{
+			original:    "needs.activation.outputs.text",
+			transformed: "steps.sanitized.outputs.text",
+			shouldExist: true,
+		},
+		{
+			original:    "needs.activation.outputs.title",
+			transformed: "steps.sanitized.outputs.title",
+			shouldExist: true,
+		},
+		{
+			original:    "needs.activation.outputs.body",
+			transformed: "steps.sanitized.outputs.body",
+			shouldExist: true,
+		},
+		{
+			original:    "needs.activation.outputs.comment_id",
+			transformed: "needs.activation.outputs.comment_id",
+			shouldExist: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.transformed, func(t *testing.T) {
+			// The original expression should NOT be in the content map
+			if _, found := contentMap[tt.original]; found && tt.original != tt.transformed {
+				t.Errorf("Found untransformed expression %q in mappings (should be %q)", tt.original, tt.transformed)
+			}
+
+			// The transformed expression should be in the content map
+			if tt.shouldExist {
+				if _, found := contentMap[tt.transformed]; !found {
+					t.Errorf("Expected transformed expression %q in mappings", tt.transformed)
+				}
+			}
+		})
+	}
+}
+
+func TestApplyWorkflowDispatchFallbacks(t *testing.T) {
+	tests := []struct {
+		name          string
+		hasItemNumber bool
+		inputMappings []*ExpressionMapping
+		wantContents  map[string]string // envVar -> expected Content after applying fallbacks
+	}{
+		{
+			name:          "PR number expression gets fallback when hasItemNumber is true",
+			hasItemNumber: true,
+			inputMappings: []*ExpressionMapping{
+				{Original: "${{ github.event.pull_request.number }}", EnvVar: "GH_AW_GITHUB_EVENT_PULL_REQUEST_NUMBER", Content: "github.event.pull_request.number"},
+			},
+			wantContents: map[string]string{
+				"GH_AW_GITHUB_EVENT_PULL_REQUEST_NUMBER": "github.event.pull_request.number || inputs.item_number",
+			},
+		},
+		{
+			name:          "issue number expression gets fallback",
+			hasItemNumber: true,
+			inputMappings: []*ExpressionMapping{
+				{Original: "${{ github.event.issue.number }}", EnvVar: "GH_AW_GITHUB_EVENT_ISSUE_NUMBER", Content: "github.event.issue.number"},
+			},
+			wantContents: map[string]string{
+				"GH_AW_GITHUB_EVENT_ISSUE_NUMBER": "github.event.issue.number || inputs.item_number",
+			},
+		},
+		{
+			name:          "discussion number expression gets fallback",
+			hasItemNumber: true,
+			inputMappings: []*ExpressionMapping{
+				{Original: "${{ github.event.discussion.number }}", EnvVar: "GH_AW_GITHUB_EVENT_DISCUSSION_NUMBER", Content: "github.event.discussion.number"},
+			},
+			wantContents: map[string]string{
+				"GH_AW_GITHUB_EVENT_DISCUSSION_NUMBER": "github.event.discussion.number || inputs.item_number",
+			},
+		},
+		{
+			name:          "no fallback applied when hasItemNumber is false",
+			hasItemNumber: false,
+			inputMappings: []*ExpressionMapping{
+				{Original: "${{ github.event.pull_request.number }}", EnvVar: "GH_AW_GITHUB_EVENT_PULL_REQUEST_NUMBER", Content: "github.event.pull_request.number"},
+			},
+			wantContents: map[string]string{
+				"GH_AW_GITHUB_EVENT_PULL_REQUEST_NUMBER": "github.event.pull_request.number",
+			},
+		},
+		{
+			name:          "unrelated expressions are not modified",
+			hasItemNumber: true,
+			inputMappings: []*ExpressionMapping{
+				{Original: "${{ github.repository }}", EnvVar: "GH_AW_GITHUB_REPOSITORY", Content: "github.repository"},
+				{Original: "${{ github.event.pull_request.number }}", EnvVar: "GH_AW_GITHUB_EVENT_PULL_REQUEST_NUMBER", Content: "github.event.pull_request.number"},
+			},
+			wantContents: map[string]string{
+				"GH_AW_GITHUB_REPOSITORY":                "github.repository",
+				"GH_AW_GITHUB_EVENT_PULL_REQUEST_NUMBER": "github.event.pull_request.number || inputs.item_number",
+			},
+		},
+		{
+			name:          "EnvVar name is preserved after fallback is applied",
+			hasItemNumber: true,
+			inputMappings: []*ExpressionMapping{
+				{Original: "${{ github.event.pull_request.number }}", EnvVar: "GH_AW_GITHUB_EVENT_PULL_REQUEST_NUMBER", Content: "github.event.pull_request.number"},
+			},
+			wantContents: map[string]string{
+				"GH_AW_GITHUB_EVENT_PULL_REQUEST_NUMBER": "github.event.pull_request.number || inputs.item_number",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			applyWorkflowDispatchFallbacks(tt.inputMappings, tt.hasItemNumber)
+
+			for _, mapping := range tt.inputMappings {
+				wantContent, ok := tt.wantContents[mapping.EnvVar]
+				if !ok {
+					t.Errorf("unexpected mapping with EnvVar %q", mapping.EnvVar)
+					continue
+				}
+				if mapping.Content != wantContent {
+					t.Errorf("mapping %q Content = %q, want %q", mapping.EnvVar, mapping.Content, wantContent)
+				}
+				// Verify the EnvVar name itself was not changed by the fallback
+				if !strings.HasPrefix(mapping.EnvVar, "GH_AW_") {
+					t.Errorf("mapping EnvVar %q lost GH_AW_ prefix after fallback", mapping.EnvVar)
+				}
+			}
+		})
+	}
+}
+
+func TestExtractTerminalSubExpressions(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    []string
+	}{
+		{
+			name:    "steps and inputs sub-expressions are returned",
+			content: "steps.sanitized.outputs.text || inputs.command",
+			want:    []string{"steps.sanitized.outputs.text", "inputs.command"},
+		},
+		{
+			name:    "needs sub-expression is returned",
+			content: "needs.build.outputs.version || inputs.override",
+			want:    []string{"needs.build.outputs.version", "inputs.override"},
+		},
+		{
+			name:    "github.* sub-expressions are excluded (resolved via context)",
+			content: "github.event.issue.number || github.event.pull_request.number",
+			want:    []string{},
+		},
+		{
+			name:    "github.* left side excluded, inputs.* right side included",
+			content: "github.event.issue.number || inputs.item_number",
+			want:    []string{"inputs.item_number"},
+		},
+		{
+			name:    "string literal on right side is excluded",
+			content: "steps.sanitized.outputs.text || 'fallback'",
+			want:    []string{"steps.sanitized.outputs.text"},
+		},
+		{
+			name:    "hyphenated identifier is excluded (not a simpleIdentifier)",
+			content: "steps.pick-experiment.outputs.name || inputs.command",
+			want:    []string{"inputs.command"},
+		},
+		{
+			name:    "three-way OR returns all matching sub-expressions",
+			content: "steps.a.outputs.x || steps.b.outputs.y || inputs.z",
+			want:    []string{"steps.a.outputs.x", "steps.b.outputs.y", "inputs.z"},
+		},
+		{
+			name:    "deduplicates repeated sub-expressions",
+			content: "steps.foo.outputs.bar || steps.foo.outputs.bar",
+			want:    []string{"steps.foo.outputs.bar"},
+		},
+		{
+			name: "simple expression (no operators) — single qualifying token is returned",
+			// Note: ExtractExpressions guards the call with !simpleIdentifierRegex,
+			// so this case never arises in production; but the function is correct regardless.
+			content: "steps.sanitized.outputs.text",
+			want:    []string{"steps.sanitized.outputs.text"},
+		},
+		{
+			name:    "function call expression returns empty",
+			content: "fromJSON(github.event.inputs.aw_context || '{}').item_number",
+			want:    []string{},
+		},
+		{
+			name:    "AND operator is also split",
+			content: "needs.check.outputs.passed && inputs.override",
+			want:    []string{"needs.check.outputs.passed", "inputs.override"},
+		},
+		// Parenthesised groups
+		{
+			name:    "outer parens wrapping the whole expression are stripped",
+			content: "(steps.sanitized.outputs.text || inputs.command)",
+			want:    []string{"steps.sanitized.outputs.text", "inputs.command"},
+		},
+		{
+			name:    "AND of two paren groups",
+			content: "(steps.a.outputs.x || inputs.y) && (steps.b.outputs.z || inputs.w)",
+			want:    []string{"steps.a.outputs.x", "inputs.y", "steps.b.outputs.z", "inputs.w"},
+		},
+		{
+			name:    "paren group on the right of OR",
+			content: "steps.a.outputs.x || (inputs.y && inputs.z)",
+			want:    []string{"steps.a.outputs.x", "inputs.y", "inputs.z"},
+		},
+		{
+			name:    "paren group on the left of AND",
+			content: "(steps.a.outputs.x || inputs.y) && inputs.z",
+			want:    []string{"steps.a.outputs.x", "inputs.y", "inputs.z"},
+		},
+		{
+			name:    "nested parens with github.* excluded",
+			content: "(github.event.issue.number || inputs.item_number) && steps.a.outputs.x",
+			want:    []string{"inputs.item_number", "steps.a.outputs.x"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := extractTerminalSubExpressions(tt.content)
+			if len(got) != len(tt.want) {
+				t.Errorf("extractTerminalSubExpressions(%q) = %v, want %v", tt.content, got, tt.want)
+				return
+			}
+			for i, want := range tt.want {
+				if got[i] != want {
+					t.Errorf("extractTerminalSubExpressions(%q)[%d] = %q, want %q", tt.content, i, got[i], want)
+				}
+			}
+		})
+	}
+}
+
+func TestCompoundExpressionEnvVarNames(t *testing.T) {
+	// Verify that the sub-expression mappings have the expected env var names
+	extractor := NewExpressionExtractor()
+	mappings, err := extractor.ExtractExpressions(
+		`Instructions: ${{ steps.sanitized.outputs.text || inputs.command }}`,
+	)
+	if err != nil {
+		t.Fatalf("ExtractExpressions() error = %v", err)
+	}
+
+	envVarsByContent := make(map[string]string)
+	for _, m := range mappings {
+		envVarsByContent[m.Content] = m.EnvVar
+	}
+
+	wantEnvVars := map[string]string{
+		"steps.sanitized.outputs.text": "GH_AW_STEPS_SANITIZED_OUTPUTS_TEXT",
+		"inputs.command":               "GH_AW_INPUTS_COMMAND",
+	}
+	for content, wantEnvVar := range wantEnvVars {
+		if got, ok := envVarsByContent[content]; !ok {
+			t.Errorf("missing mapping for sub-expression %q", content)
+		} else if got != wantEnvVar {
+			t.Errorf("sub-expression %q: EnvVar = %q, want %q", content, got, wantEnvVar)
+		}
+	}
+
+	// The compound expression itself must still have a hash-based env var
+	compoundContent := "steps.sanitized.outputs.text || inputs.command"
+	if envVar, ok := envVarsByContent[compoundContent]; !ok {
+		t.Errorf("missing mapping for compound expression %q", compoundContent)
+	} else if !strings.HasPrefix(envVar, "GH_AW_EXPR_") {
+		t.Errorf("compound expression %q: EnvVar = %q, want GH_AW_EXPR_* prefix", compoundContent, envVar)
+	}
+}
+
+// TestMarshalImportInputValue tests the marshalImportInputValue helper for correct
+// JSON serialization of array and map types, including typed slices produced by
+// goccy/go-yaml (e.g. []string instead of []any).
+func TestMarshalImportInputValue(t *testing.T) {
+	tests := []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{
+			name:  "string scalar",
+			value: "hello",
+			want:  "hello",
+		},
+		{
+			name:  "int scalar",
+			value: 42,
+			want:  "42",
+		},
+		{
+			name:  "bool scalar",
+			value: true,
+			want:  "true",
+		},
+		{
+			name:  "[]any slice",
+			value: []any{"a", "b", "c"},
+			want:  `["a","b","c"]`,
+		},
+		{
+			// goccy/go-yaml produces []string instead of []any for string arrays
+			name:  "[]string typed slice (goccy/go-yaml output)",
+			value: []string{"microsoft/apm#main", "github/awesome-copilot/skills/foo"},
+			want:  `["microsoft/apm#main","github/awesome-copilot/skills/foo"]`,
+		},
+		{
+			name:  "[]int typed slice",
+			value: []int{1, 2, 3},
+			want:  `[1,2,3]`,
+		},
+		{
+			name:  "map[string]any",
+			value: map[string]any{"key": "val"},
+			want:  `{"key":"val"}`,
+		},
+		{
+			name:  "empty []string",
+			value: []string{},
+			want:  `[]`,
+		},
+		{
+			name:  "nil value",
+			value: nil,
+			want:  "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := marshalImportInputValue(tt.value)
+			if got != tt.want {
+				t.Errorf("marshalImportInputValue(%v) = %q, want %q", tt.value, got, tt.want)
+			}
+		})
 	}
 }

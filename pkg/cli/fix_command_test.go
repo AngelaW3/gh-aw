@@ -3,11 +3,15 @@
 package cli
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // getCodemodByID is a helper function to find a codemod by ID
@@ -19,6 +23,37 @@ func getCodemodByID(id string) *Codemod {
 		}
 	}
 	return nil
+}
+
+func TestProcessWorkflowFileWithInfo_WriteOutputUsesSingleCheckmark(t *testing.T) {
+	tmpDir := t.TempDir()
+	workflowFile := filepath.Join(tmpDir, "test-workflow.md")
+
+	content := `---
+timeout_minutes: 30
+---`
+	require.NoError(t, os.WriteFile(workflowFile, []byte(content), 0644))
+
+	timeoutCodemod := getCodemodByID("timeout-minutes-migration")
+	require.NotNil(t, timeoutCodemod)
+
+	originalStderr := os.Stderr
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stderr = w
+	t.Cleanup(func() { os.Stderr = originalStderr })
+
+	fixed, _, err := processWorkflowFileWithInfo(workflowFile, []Codemod{*timeoutCodemod}, true, false)
+	require.NoError(t, err)
+	require.True(t, fixed)
+
+	require.NoError(t, w.Close())
+	outputBytes, err := io.ReadAll(r)
+	require.NoError(t, err)
+	output := string(outputBytes)
+
+	assert.Contains(t, output, "✓ test-workflow.md")
+	assert.NotContains(t, output, "✓ ✓ test-workflow.md")
 }
 
 func TestFixCommand_TimeoutMinutesMigration(t *testing.T) {
@@ -53,7 +88,7 @@ This is a test workflow.
 	}
 
 	// Process the file
-	fixed, err := processWorkflowFile(workflowFile, []Codemod{*timeoutCodemod}, true, false)
+	fixed, _, err := processWorkflowFileWithInfo(workflowFile, []Codemod{*timeoutCodemod}, true, false)
 	if err != nil {
 		t.Fatalf("Failed to process workflow file: %v", err)
 	}
@@ -109,7 +144,7 @@ This is a test workflow.
 	codemods := GetAllCodemods()
 
 	// Process the file
-	fixed, err := processWorkflowFile(workflowFile, codemods, false, false)
+	fixed, _, err := processWorkflowFileWithInfo(workflowFile, codemods, false, false)
 	if err != nil {
 		t.Fatalf("Failed to process workflow file: %v", err)
 	}
@@ -164,7 +199,7 @@ This is a test workflow.
 	}
 
 	// Process the file
-	fixed, err := processWorkflowFile(workflowFile, []Codemod{*firewallCodemod}, true, false)
+	fixed, _, err := processWorkflowFileWithInfo(workflowFile, []Codemod{*firewallCodemod}, true, false)
 	if err != nil {
 		t.Fatalf("Failed to process workflow file: %v", err)
 	}
@@ -186,9 +221,11 @@ This is a test workflow.
 		t.Error("Expected firewall field to be removed, but it still exists")
 	}
 
-	// firewall: null should NOT add sandbox.agent (only true values do)
-	if strings.Contains(updatedStr, "sandbox:") {
-		t.Errorf("Expected sandbox field NOT to be added for null firewall, got:\n%s", updatedStr)
+	if !strings.Contains(updatedStr, "sandbox:") {
+		t.Errorf("Expected sandbox field to be added for null firewall, got:\n%s", updatedStr)
+	}
+	if !strings.Contains(updatedStr, "agent: awf") {
+		t.Errorf("Expected sandbox.agent: awf to be added for null firewall, got:\n%s", updatedStr)
 	}
 }
 
@@ -231,7 +268,7 @@ This is a test workflow.
 	}
 
 	// Process the file
-	fixed, err := processWorkflowFile(workflowFile, []Codemod{*firewallCodemod}, true, false)
+	fixed, _, err := processWorkflowFileWithInfo(workflowFile, []Codemod{*firewallCodemod}, true, false)
 	if err != nil {
 		t.Fatalf("Failed to process workflow file: %v", err)
 	}
@@ -261,9 +298,14 @@ This is a test workflow.
 		t.Error("Expected version field to be removed, but it still exists")
 	}
 
-	// firewall with nested properties (non-boolean) should NOT add sandbox.agent
-	if strings.Contains(updatedStr, "sandbox:") {
-		t.Errorf("Expected sandbox field NOT to be added for nested firewall, got:\n%s", updatedStr)
+	if !strings.Contains(updatedStr, "sandbox:") {
+		t.Errorf("Expected sandbox field to be added for nested firewall, got:\n%s", updatedStr)
+	}
+	if !strings.Contains(updatedStr, "agent:") {
+		t.Errorf("Expected sandbox.agent object to be added for nested firewall, got:\n%s", updatedStr)
+	}
+	if !strings.Contains(updatedStr, `version: "v1.0.0"`) {
+		t.Errorf("Expected firewall version to be migrated to sandbox.agent.version, got:\n%s", updatedStr)
 	}
 
 	// Verify compilation works
@@ -319,7 +361,7 @@ This workflow tests comment and empty line handling.
 	}
 
 	// Process the file
-	fixed, err := processWorkflowFile(workflowFile, []Codemod{*firewallCodemod}, true, false)
+	fixed, _, err := processWorkflowFileWithInfo(workflowFile, []Codemod{*firewallCodemod}, true, false)
 	if err != nil {
 		t.Fatalf("Failed to process workflow file: %v", err)
 	}
@@ -358,9 +400,8 @@ This workflow tests comment and empty line handling.
 		t.Error("Expected comment within firewall block to be removed, but it still exists")
 	}
 
-	// firewall with nested properties should NOT add sandbox.agent
-	if strings.Contains(updatedStr, "sandbox:") {
-		t.Errorf("Expected sandbox field NOT to be added for nested firewall, got:\n%s", updatedStr)
+	if !strings.Contains(updatedStr, "sandbox:") {
+		t.Errorf("Expected sandbox field to be added for nested firewall, got:\n%s", updatedStr)
 	}
 
 	// Verify other network fields are preserved
@@ -402,7 +443,7 @@ This is a test workflow.
 	}
 
 	// Process the file
-	fixed, err := processWorkflowFile(workflowFile, []Codemod{*timeoutCodemod}, true, false)
+	fixed, _, err := processWorkflowFileWithInfo(workflowFile, []Codemod{*timeoutCodemod}, true, false)
 	if err != nil {
 		t.Fatalf("Failed to process workflow file: %v", err)
 	}
@@ -441,13 +482,12 @@ func TestGetAllCodemods(t *testing.T) {
 	if len(codemods) == 0 {
 		t.Fatal("Expected at least one codemod, got none")
 	}
-
 	// Check for required codemods
 	expectedIDs := []string{
 		"timeout-minutes-migration",
 		"network-firewall-migration",
 		"command-to-slash-command-migration",
-		"safe-inputs-mode-removal",
+		"mcp-scripts-mode-removal",
 	}
 
 	foundIDs := make(map[string]bool)
@@ -474,6 +514,41 @@ func TestGetAllCodemods(t *testing.T) {
 			t.Errorf("Expected codemod with ID %s not found", expectedID)
 		}
 	}
+}
+
+func TestNewFixCommand_HasDisableCodemodFlag(t *testing.T) {
+	cmd := NewFixCommand()
+	require.NotNil(t, cmd)
+
+	flag := cmd.Flags().Lookup("disable-codemod")
+	require.NotNil(t, flag, "fix command should register --disable-codemod")
+	assert.Equal(t, "stringSlice", flag.Value.Type())
+	assert.Contains(t, flag.Usage, "Disable specific codemod IDs")
+}
+
+func TestRunFix_DisabledCodemodSkipsMatchingFix(t *testing.T) {
+	tmpDir := t.TempDir()
+	workflowFile := filepath.Join(tmpDir, "test.md")
+
+	content := `---
+on: workflow_dispatch
+timeout_minutes: 30
+---
+# Test Workflow
+`
+	require.NoError(t, os.WriteFile(workflowFile, []byte(content), 0644))
+
+	err := RunFix(FixConfig{
+		Write:              true,
+		WorkflowDir:        tmpDir,
+		DisabledCodemodIDs: []string{"timeout-minutes-migration"},
+	})
+	require.NoError(t, err)
+
+	updatedContent, err := os.ReadFile(workflowFile)
+	require.NoError(t, err)
+	assert.Contains(t, string(updatedContent), "timeout_minutes: 30")
+	assert.NotContains(t, string(updatedContent), "timeout-minutes: 30")
 }
 
 func TestFixCommand_CommandToSlashCommandMigration(t *testing.T) {
@@ -506,7 +581,7 @@ This is a test workflow with slash command.
 	}
 
 	// Process the file
-	fixed, err := processWorkflowFile(workflowFile, []Codemod{*commandCodemod}, true, false)
+	fixed, _, err := processWorkflowFileWithInfo(workflowFile, []Codemod{*commandCodemod}, true, false)
 	if err != nil {
 		t.Fatalf("Failed to process workflow file: %v", err)
 	}
@@ -532,8 +607,8 @@ This is a test workflow with slash command.
 	}
 
 	// Check that standalone "command" field was replaced (not part of slash_command)
-	lines := strings.Split(updatedStr, "\n")
-	for _, line := range lines {
+	lines := strings.SplitSeq(updatedStr, "\n")
+	for line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "command:") && !strings.Contains(line, "slash_command") {
 			t.Errorf("Found unreplaced 'command:' field: %s", line)
@@ -545,16 +620,16 @@ This is a test workflow with slash command.
 	}
 }
 
-func TestFixCommand_SafeInputsModeRemoval(t *testing.T) {
+func TestFixCommand_MCPScriptsModeRemoval(t *testing.T) {
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
 	workflowFile := filepath.Join(tmpDir, "test-workflow.md")
 
-	// Create a workflow with deprecated safe-inputs.mode field
+	// Create a workflow with deprecated mcp-scripts.mode field
 	content := `---
 on: workflow_dispatch
 engine: copilot
-safe-inputs:
+mcp-scripts:
   mode: http
   test-tool:
     description: Test tool
@@ -564,21 +639,21 @@ safe-inputs:
 
 # Test Workflow
 
-This is a test workflow with safe-inputs mode field.
+This is a test workflow with mcp-scripts mode field.
 `
 
 	if err := os.WriteFile(workflowFile, []byte(content), 0644); err != nil {
 		t.Fatalf("Failed to create test file: %v", err)
 	}
 
-	// Get the safe-inputs mode removal codemod
-	modeCodemod := getCodemodByID("safe-inputs-mode-removal")
+	// Get the mcp-scripts mode removal codemod
+	modeCodemod := getCodemodByID("mcp-scripts-mode-removal")
 	if modeCodemod == nil {
-		t.Fatal("safe-inputs-mode-removal codemod not found")
+		t.Fatal("mcp-scripts-mode-removal codemod not found")
 	}
 
 	// Process the file
-	fixed, err := processWorkflowFile(workflowFile, []Codemod{*modeCodemod}, true, false)
+	fixed, _, err := processWorkflowFileWithInfo(workflowFile, []Codemod{*modeCodemod}, true, false)
 	if err != nil {
 		t.Fatalf("Failed to process workflow file: %v", err)
 	}
@@ -602,9 +677,9 @@ This is a test workflow with safe-inputs mode field.
 		t.Errorf("Expected mode field to be removed, but it still exists:\n%s", updatedStr)
 	}
 
-	// Verify safe-inputs block and test-tool are preserved
-	if !strings.Contains(updatedStr, "safe-inputs:") {
-		t.Error("Expected safe-inputs block to be preserved")
+	// Verify mcp-scripts block and test-tool are preserved
+	if !strings.Contains(updatedStr, "mcp-scripts:") {
+		t.Error("Expected mcp-scripts block to be preserved")
 	}
 
 	if !strings.Contains(updatedStr, "test-tool:") {
@@ -617,31 +692,32 @@ This is a test workflow with safe-inputs mode field.
 }
 
 func TestFixCommand_UpdatesPromptAndAgentFiles(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		// Skip when git isn't available in the test environment.
+		t.Skip("Git not available")
+	}
+
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
 	workflowFile := filepath.Join(tmpDir, "test-workflow.md")
 
 	// Save and restore original directory
 	originalDir, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("Failed to get current directory: %v", err)
-	}
-	defer func() {
-		_ = os.Chdir(originalDir)
-	}()
+	require.NoError(t, err, "Failed to get current directory")
+	t.Cleanup(func() {
+		if chdirErr := os.Chdir(originalDir); chdirErr != nil {
+			t.Errorf("Failed to restore current directory: %v", chdirErr)
+		}
+	})
 
-	if err := os.Chdir(tmpDir); err != nil {
-		t.Fatalf("Failed to change to temp directory: %v", err)
-	}
+	require.NoError(t, os.Chdir(tmpDir), "Failed to change to temp directory")
 
 	// Initialize git repo (required for ensure functions)
-	if err := exec.Command("git", "init").Run(); err != nil {
-		t.Skip("Git not available")
-	}
+	require.NoError(t, exec.Command("git", "init").Run(), "Failed to initialize git repo")
 
 	// Configure git
-	exec.Command("git", "config", "user.name", "Test User").Run()
-	exec.Command("git", "config", "user.email", "test@example.com").Run()
+	require.NoError(t, exec.Command("git", "config", "user.name", "Test User").Run(), "Failed to configure git user.name")
+	require.NoError(t, exec.Command("git", "config", "user.email", "test@example.com").Run(), "Failed to configure git user.email")
 
 	// Create a simple workflow file (no fixes needed)
 	content := `---
@@ -657,11 +733,9 @@ permissions:
 This is a test workflow.
 `
 
-	if err := os.WriteFile(workflowFile, []byte(content), 0644); err != nil {
-		t.Fatalf("Failed to create test file: %v", err)
-	}
+	require.NoError(t, os.WriteFile(workflowFile, []byte(content), 0644), "Failed to create test file")
 
-	// Run fix command (which checks prompt and agent files exist)
+	// Run fix command (which refreshes the generated skill and agent files)
 	config := FixConfig{
 		WorkflowIDs: []string{"test-workflow"},
 		Write:       false,
@@ -669,15 +743,15 @@ This is a test workflow.
 		WorkflowDir: tmpDir,
 	}
 
-	err = RunFix(config)
-	if err != nil {
-		t.Fatalf("RunFix failed: %v", err)
-	}
+	require.NoError(t, RunFix(config), "RunFix failed")
 
-	// Note: The ensure functions no longer create files from templates.
-	// They just check if files exist. Since we're in a temp directory,
-	// the files won't exist, but that's expected behavior.
-	// This test now just verifies that RunFix completes without error.
+	_, err = os.Stat(filepath.Join(tmpDir, ".github", "skills", "agentic-workflows", "SKILL.md"))
+	require.NoError(t, err, "Expected generated skill file to exist after RunFix")
+
+	agentContent, err := os.ReadFile(filepath.Join(tmpDir, ".github", "agents", "agentic-workflows.md"))
+	require.NoError(t, err, "Expected generated agent file to exist after RunFix")
+	assert.Contains(t, string(agentContent), ".github/aw/create-agentic-workflow.md")
+	assert.NotContains(t, string(agentContent), ".github/skills/agentic-workflows/SKILL.md")
 }
 
 func TestFixCommand_GrepToolRemoval(t *testing.T) {
@@ -715,7 +789,7 @@ This workflow uses the deprecated grep tool.
 	}
 
 	// Process the file
-	fixed, err := processWorkflowFile(workflowFile, []Codemod{*grepCodemod}, true, false)
+	fixed, _, err := processWorkflowFileWithInfo(workflowFile, []Codemod{*grepCodemod}, true, false)
 	if err != nil {
 		t.Fatalf("Failed to process workflow file: %v", err)
 	}
@@ -781,12 +855,190 @@ This workflow doesn't have grep.
 	}
 
 	// Process the file
-	fixed, err := processWorkflowFile(workflowFile, []Codemod{*grepCodemod}, true, false)
+	fixed, _, err := processWorkflowFileWithInfo(workflowFile, []Codemod{*grepCodemod}, true, false)
 	if err != nil {
 		t.Fatalf("Failed to process workflow file: %v", err)
 	}
 
 	if fixed {
 		t.Error("Expected file to not be modified when grep is not present")
+	}
+}
+
+func TestFixCommand_SandboxFalseToAgentFalseMigration(t *testing.T) {
+	// Create a temporary directory for test files
+	tmpDir := t.TempDir()
+	workflowFile := filepath.Join(tmpDir, "test-workflow.md")
+
+	// Create a workflow with top-level sandbox: false
+	content := `---
+on:
+  workflow_dispatch:
+
+engine: copilot
+sandbox: false
+strict: false
+
+network:
+  allowed:
+    - defaults
+
+permissions:
+  contents: read
+---
+
+# Test Workflow
+
+This workflow has sandbox disabled.
+`
+
+	if err := os.WriteFile(workflowFile, []byte(content), 0644); err != nil {
+		t.Fatalf("Failed to create test file: %v", err)
+	}
+
+	// Get the sandbox migration codemod
+	sandboxCodemod := getCodemodByID("sandbox-false-to-agent-false")
+	if sandboxCodemod == nil {
+		t.Fatal("sandbox-false-to-agent-false codemod not found")
+	}
+
+	// Process the file
+	fixed, _, err := processWorkflowFileWithInfo(workflowFile, []Codemod{*sandboxCodemod}, true, false)
+	if err != nil {
+		t.Fatalf("Failed to process workflow file: %v", err)
+	}
+
+	if !fixed {
+		t.Error("Expected file to be modified")
+	}
+
+	// Read the updated file
+	updated, err := os.ReadFile(workflowFile)
+	if err != nil {
+		t.Fatalf("Failed to read updated file: %v", err)
+	}
+	updatedStr := string(updated)
+
+	// Verify that sandbox: false was converted to sandbox.agent: false
+	if strings.Contains(updatedStr, "sandbox: false") {
+		t.Error("Expected 'sandbox: false' to be removed")
+	}
+
+	if !strings.Contains(updatedStr, "sandbox:") {
+		t.Error("Expected 'sandbox:' block to exist")
+	}
+
+	if !strings.Contains(updatedStr, "agent: false") {
+		t.Error("Expected 'agent: false' to be added")
+	}
+
+	// Verify markdown is preserved
+	if !strings.Contains(updatedStr, "# Test Workflow") {
+		t.Error("Expected markdown heading to be preserved")
+	}
+
+	if !strings.Contains(updatedStr, "This workflow has sandbox disabled.") {
+		t.Error("Expected markdown body to be preserved")
+	}
+}
+
+func TestFixCommand_SandboxFalseToAgentFalseMigration_NoSandbox(t *testing.T) {
+	// Create a temporary directory for test files
+	tmpDir := t.TempDir()
+	workflowFile := filepath.Join(tmpDir, "test-workflow.md")
+
+	// Create a workflow without sandbox field
+	content := `---
+on:
+  workflow_dispatch:
+
+engine: copilot
+
+permissions:
+  contents: read
+---
+
+# Test Workflow
+`
+
+	if err := os.WriteFile(workflowFile, []byte(content), 0644); err != nil {
+		t.Fatalf("Failed to create test file: %v", err)
+	}
+
+	// Get the sandbox migration codemod
+	sandboxCodemod := getCodemodByID("sandbox-false-to-agent-false")
+	if sandboxCodemod == nil {
+		t.Fatal("sandbox-false-to-agent-false codemod not found")
+	}
+
+	// Process the file
+	fixed, _, err := processWorkflowFileWithInfo(workflowFile, []Codemod{*sandboxCodemod}, true, false)
+	if err != nil {
+		t.Fatalf("Failed to process workflow file: %v", err)
+	}
+
+	if fixed {
+		t.Error("Expected file to not be modified when sandbox is not present")
+	}
+}
+
+func TestFixCommand_ScaffoldsSerenaSharedWorkflow(t *testing.T) {
+	tmpDir := t.TempDir()
+	workflowDir := filepath.Join(tmpDir, ".github", "workflows")
+	workflowFile := filepath.Join(workflowDir, "test-workflow.md")
+	if err := os.MkdirAll(workflowDir, 0755); err != nil {
+		t.Fatalf("Failed to create workflow directory: %v", err)
+	}
+
+	content := `---
+engine: copilot
+tools:
+  serena: ["typescript"]
+---
+
+# Test Workflow
+`
+	if err := os.WriteFile(workflowFile, []byte(content), 0644); err != nil {
+		t.Fatalf("Failed to create workflow file: %v", err)
+	}
+
+	serenaCodemod := getCodemodByID("serena-tools-to-shared-import")
+	if serenaCodemod == nil {
+		t.Fatal("serena-tools-to-shared-import codemod not found")
+	}
+
+	fixed, _, err := processWorkflowFileWithInfo(workflowFile, []Codemod{*serenaCodemod}, true, false)
+	if err != nil {
+		t.Fatalf("Failed to process workflow file: %v", err)
+	}
+	if !fixed {
+		t.Fatal("Expected workflow file to be modified")
+	}
+
+	scaffoldedPath := filepath.Join(workflowDir, "shared", "mcp", "serena.md")
+	scaffoldedContent, err := os.ReadFile(scaffoldedPath)
+	if err != nil {
+		t.Fatalf("Expected scaffolded Serena workflow to exist: %v", err)
+	}
+
+	scaffolded := string(scaffoldedContent)
+	if !strings.Contains(scaffolded, "github/gh-aw/.github/workflows/shared/mcp/serena.md@main") {
+		t.Errorf("Expected scaffolded Serena workflow to import upstream shared workflow, got:\n%s", scaffolded)
+	}
+
+	// The scaffolded file must declare import-schema so that the caller's
+	// "languages" input is accepted and can be forwarded to the upstream.
+	if !strings.Contains(scaffolded, "import-schema:") {
+		t.Errorf("Expected scaffolded Serena workflow to declare import-schema, got:\n%s", scaffolded)
+	}
+	if !strings.Contains(scaffolded, "languages:") {
+		t.Errorf("Expected scaffolded Serena workflow to declare 'languages' in import-schema, got:\n%s", scaffolded)
+	}
+
+	// The scaffolded file must forward the languages input to the upstream import via
+	// ${{ github.aw.import-inputs.languages }}, otherwise compilation fails with:
+	// "required 'with' input 'languages' is missing (declared in import-schema)".
+	if !strings.Contains(scaffolded, "github.aw.import-inputs.languages") {
+		t.Errorf("Expected scaffolded Serena workflow to pass languages through to upstream import, got:\n%s", scaffolded)
 	}
 }

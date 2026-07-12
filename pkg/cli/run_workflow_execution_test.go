@@ -4,6 +4,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -69,17 +70,9 @@ func TestRunWorkflowOnGitHub_InputValidation(t *testing.T) {
 			err := RunWorkflowOnGitHub(
 				ctx,
 				tt.workflowName,
-				false, // enable
-				"",    // engineOverride
-				"",    // repoOverride
-				"",    // refOverride
-				false, // autoMergePRs
-				false, // pushSecrets
-				false, // push
-				false, // waitForCompletion
-				tt.inputs,
-				false, // verbose
-				false, // dryRun
+				RunOptions{
+					Inputs: tt.inputs,
+				},
 			)
 
 			if tt.expectError {
@@ -106,17 +99,7 @@ func TestRunWorkflowOnGitHub_ContextCancellation(t *testing.T) {
 	err := RunWorkflowOnGitHub(
 		ctx,
 		"test-workflow",
-		false, // enable
-		"",    // engineOverride
-		"",    // repoOverride
-		"",    // refOverride
-		false, // autoMergePRs
-		false, // pushSecrets
-		false, // push
-		false, // waitForCompletion
-		[]string{},
-		false, // verbose
-		false, // dryRun
+		RunOptions{},
 	)
 
 	if err == nil {
@@ -124,7 +107,7 @@ func TestRunWorkflowOnGitHub_ContextCancellation(t *testing.T) {
 	}
 
 	// Check that it's a context cancellation error
-	if !strings.Contains(err.Error(), "context canceled") && err != context.Canceled {
+	if !strings.Contains(err.Error(), "context canceled") && !errors.Is(err, context.Canceled) {
 		t.Errorf("Expected context cancellation error, got: %v", err)
 	}
 }
@@ -164,17 +147,7 @@ func TestRunWorkflowsOnGitHub_InputValidation(t *testing.T) {
 			err := RunWorkflowsOnGitHub(
 				ctx,
 				tt.workflowNames,
-				0,     // repeatCount
-				false, // enable
-				"",    // engineOverride
-				"",    // repoOverride
-				"",    // refOverride
-				false, // autoMergePRs
-				false, // pushSecrets
-				false, // push
-				[]string{},
-				false, // verbose
-				false, // dryRun
+				RunOptions{},
 			)
 
 			if tt.expectError {
@@ -201,17 +174,7 @@ func TestRunWorkflowsOnGitHub_ContextCancellation(t *testing.T) {
 	err := RunWorkflowsOnGitHub(
 		ctx,
 		[]string{"test-workflow"},
-		0,     // repeatCount
-		false, // enable
-		"",    // engineOverride
-		"",    // repoOverride
-		"",    // refOverride
-		false, // autoMergePRs
-		false, // pushSecrets
-		false, // push
-		[]string{},
-		false, // verbose
-		false, // dryRun
+		RunOptions{},
 	)
 
 	if err == nil {
@@ -219,7 +182,7 @@ func TestRunWorkflowsOnGitHub_ContextCancellation(t *testing.T) {
 	}
 
 	// Check that it's a context cancellation error
-	if !strings.Contains(err.Error(), "context canceled") && err != context.Canceled {
+	if !strings.Contains(err.Error(), "context canceled") && !errors.Is(err, context.Canceled) {
 		t.Errorf("Expected context cancellation error, got: %v", err)
 	}
 }
@@ -240,11 +203,12 @@ func TestRunWorkflowOnGitHub_FlagCombinations(t *testing.T) {
 			push:         true,
 			repoOverride: "owner/repo",
 			expectError:  true,
-			// Accept either the expected validation error, GH_TOKEN error in CI, or HTTP 404 for non-existent repo
+			// Accept either the expected validation error, GH_TOKEN error in CI, HTTP 404 for non-existent repo, or HTTP 403 for auth issues
 			errorContains: []string{
 				"--push flag is only supported for local workflows",
 				"GH_TOKEN environment variable",
 				"HTTP 404",
+				"HTTP 403",
 			},
 		},
 	}
@@ -254,17 +218,10 @@ func TestRunWorkflowOnGitHub_FlagCombinations(t *testing.T) {
 			err := RunWorkflowOnGitHub(
 				ctx,
 				"test-workflow",
-				false, // enable
-				"",    // engineOverride
-				tt.repoOverride,
-				"",    // refOverride
-				false, // autoMergePRs
-				false, // pushSecrets
-				tt.push,
-				false, // waitForCompletion
-				[]string{},
-				false, // verbose
-				false, // dryRun
+				RunOptions{
+					RepoOverride: tt.repoOverride,
+					Push:         tt.push,
+				},
 			)
 
 			if tt.expectError {
@@ -293,3 +250,79 @@ func TestRunWorkflowOnGitHub_FlagCombinations(t *testing.T) {
 // focus on input validation and early error conditions that can be tested
 // without those dependencies. Full end-to-end tests should be in integration
 // test files (run_command_test.go with //go:build integration tag).
+
+// TestParseRunInfoFromOutput tests extracting run info from gh workflow run output
+func TestParseRunInfoFromOutput(t *testing.T) {
+	tests := []struct {
+		name        string
+		output      string
+		expectNil   bool
+		expectedID  int64
+		expectedURL string
+	}{
+		{
+			name: "gh v2.87+ output with run URL",
+			output: "Created workflow_dispatch event for test.lock.yml at refs/heads/main\n" +
+				"To see the workflow run, visit:\n" +
+				"  https://github.com/owner/repo/actions/runs/12345678\n" +
+				"Use `gh run view 12345678` to see the run logs",
+			expectNil:   false,
+			expectedID:  12345678,
+			expectedURL: "https://github.com/owner/repo/actions/runs/12345678",
+		},
+		{
+			name:      "old gh output without run URL",
+			output:    "Created workflow_dispatch event for test.lock.yml at refs/heads/main",
+			expectNil: true,
+		},
+		{
+			name:      "empty output",
+			output:    "",
+			expectNil: true,
+		},
+		{
+			name:        "URL with org and repo containing hyphens",
+			output:      "https://github.com/my-org/my-repo/actions/runs/9876543210",
+			expectNil:   false,
+			expectedID:  9876543210,
+			expectedURL: "https://github.com/my-org/my-repo/actions/runs/9876543210",
+		},
+		{
+			name:        "GitHub Enterprise Server URL",
+			output:      "https://github.mycompany.com/owner/repo/actions/runs/55554444",
+			expectNil:   false,
+			expectedID:  55554444,
+			expectedURL: "https://github.mycompany.com/owner/repo/actions/runs/55554444",
+		},
+		{
+			name: "GHES URL in multi-line output",
+			output: "Created workflow_dispatch event for test.lock.yml at refs/heads/main\n" +
+				"To see the workflow run, visit:\n" +
+				"  https://ghe.example.com/myorg/myrepo/actions/runs/99887766\n",
+			expectNil:   false,
+			expectedID:  99887766,
+			expectedURL: "https://ghe.example.com/myorg/myrepo/actions/runs/99887766",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := parseRunInfoFromOutput(tt.output)
+			if tt.expectNil {
+				if result != nil {
+					t.Errorf("Expected nil result but got: %+v", result)
+				}
+				return
+			}
+			if result == nil {
+				t.Fatalf("Expected non-nil result but got nil")
+			}
+			if result.DatabaseID != tt.expectedID {
+				t.Errorf("Expected DatabaseID %d, got %d", tt.expectedID, result.DatabaseID)
+			}
+			if result.URL != tt.expectedURL {
+				t.Errorf("Expected URL %q, got %q", tt.expectedURL, result.URL)
+			}
+		})
+	}
+}

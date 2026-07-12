@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/setutil"
 )
 
 var timeDeltaLog = logger.New("workflow:time_delta")
@@ -60,7 +62,7 @@ func parseTimeDeltaWithMinutes(deltaStr string, allowMinutes bool) (*TimeDelta, 
 	timeDeltaLog.Printf("Parsing time delta: input=%s, allowMinutes=%v", deltaStr, allowMinutes)
 
 	if deltaStr == "" {
-		return nil, fmt.Errorf("empty time delta")
+		return nil, errors.New("empty time delta")
 	}
 
 	// Must start with '+'
@@ -73,7 +75,7 @@ func parseTimeDeltaWithMinutes(deltaStr string, allowMinutes bool) (*TimeDelta, 
 	deltaStr = deltaStr[1:]
 
 	if deltaStr == "" {
-		return nil, fmt.Errorf("empty time delta after '+'")
+		return nil, errors.New("empty time delta after '+'")
 	}
 
 	// Parse components using regex
@@ -94,7 +96,8 @@ func parseTimeDeltaWithMinutes(deltaStr string, allowMinutes bool) (*TimeDelta, 
 	}
 
 	delta := &TimeDelta{}
-	seenUnits := make(map[string]bool)
+	seenUnits := make(map[string]struct {
+	})
 
 	for _, match := range matches {
 		if len(match) != 3 {
@@ -105,10 +108,11 @@ func parseTimeDeltaWithMinutes(deltaStr string, allowMinutes bool) (*TimeDelta, 
 		unit := match[2]
 
 		// Check for duplicate units
-		if seenUnits[unit] {
+		if setutil.Contains(seenUnits, unit) {
 			return nil, fmt.Errorf("duplicate unit '%s' in time delta: +%s", unit, deltaStr)
 		}
-		seenUnits[unit] = true
+		seenUnits[unit] = struct {
+		}{}
 
 		value, err := strconv.Atoi(valueStr)
 		if err != nil {
@@ -306,7 +310,7 @@ func isRelativeDate(dateStr string) bool {
 // - -2w3d (2 weeks and 3 days ago)
 func parseRelativeDate(dateStr string) (*TimeDelta, bool, error) {
 	if dateStr == "" {
-		return nil, false, fmt.Errorf("empty date string")
+		return nil, false, errors.New("empty date string")
 	}
 
 	// Check if it's a relative date
@@ -465,3 +469,34 @@ func parseRelativeTimeSpec(spec string) int {
 		return 0
 	}
 }
+
+// Time delta validation limits
+//
+// Policy: Maximum stop-after time is 1 year to prevent scheduling too far in the future.
+// These constants define the maximum allowed values for each time unit when parsing
+// time deltas in workflow schedules. The limits ensure workflows don't schedule actions
+// unreasonably far into the future, which could indicate configuration errors or create
+// operational challenges.
+//
+// All limits are equivalent to approximately 1 year:
+//   - 12 months = 1 year (exact)
+//   - 52 weeks = 364 days ≈ 1 year
+//   - 365 days = 1 year (non-leap year)
+//   - 8760 hours = 365 days * 24 hours
+//   - 525600 minutes = 365 days * 24 hours * 60 minutes
+const (
+	// MaxTimeDeltaMonths is the maximum allowed months in a time delta (1 year)
+	MaxTimeDeltaMonths = 12
+
+	// MaxTimeDeltaWeeks is the maximum allowed weeks in a time delta (approximately 1 year)
+	MaxTimeDeltaWeeks = 52
+
+	// MaxTimeDeltaDays is the maximum allowed days in a time delta (1 year, non-leap)
+	MaxTimeDeltaDays = 365
+
+	// MaxTimeDeltaHours is the maximum allowed hours in a time delta (365 days * 24 hours)
+	MaxTimeDeltaHours = 8760
+
+	// MaxTimeDeltaMinutes is the maximum allowed minutes in a time delta (365 days * 24 hours * 60 minutes)
+	MaxTimeDeltaMinutes = 525600
+)

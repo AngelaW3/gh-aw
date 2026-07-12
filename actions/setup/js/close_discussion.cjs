@@ -6,6 +6,14 @@
  */
 
 const { getErrorMessage } = require("./error_helpers.cjs");
+const { sanitizeContent } = require("./sanitize_content.cjs");
+const { logStagedPreviewInfo } = require("./staged_preview.cjs");
+const { isStagedMode } = require("./safe_output_helpers.cjs");
+const { createAuthenticatedGitHubClient } = require("./handler_auth.cjs");
+const { ERR_NOT_FOUND } = require("./error_codes.cjs");
+const { resolveNumberFromTemporaryId } = require("./temporary_id.cjs");
+const { resolveAllowedMentionsFromPayload } = require("./resolve_mentions_from_payload.cjs");
+const { resolveTargetRepoConfig, resolveAndValidateRepo } = require("./repo_helpers.cjs");
 
 /**
  * Get discussion details using GraphQL with pagination for labels
@@ -13,7 +21,7 @@ const { getErrorMessage } = require("./error_helpers.cjs");
  * @param {string} owner - Repository owner
  * @param {string} repo - Repository name
  * @param {number} discussionNumber - Discussion number
- * @returns {Promise<{id: string, title: string, category: {name: string}, labels: {nodes: Array<{name: string}>}, url: string}>} Discussion details
+ * @returns {Promise<{id: string, title: string, closed: boolean, category: {name: string}, labels: {nodes: Array<{name: string}>}, url: string}>} Discussion details
  */
 async function getDiscussionDetails(github, owner, repo, discussionNumber) {
   // Fetch all labels with pagination
@@ -30,6 +38,7 @@ async function getDiscussionDetails(github, owner, repo, discussionNumber) {
           discussion(number: $num) {
             id
             title
+            closed
             category {
               name
             }
@@ -50,7 +59,7 @@ async function getDiscussionDetails(github, owner, repo, discussionNumber) {
     );
 
     if (!query?.repository?.discussion) {
-      throw new Error(`Discussion #${discussionNumber} not found in ${owner}/${repo}`);
+      throw new Error(`${ERR_NOT_FOUND}: Discussion #${discussionNumber} not found in ${owner}/${repo}`);
     }
 
     // Store the discussion metadata from the first query
@@ -58,6 +67,7 @@ async function getDiscussionDetails(github, owner, repo, discussionNumber) {
       discussion = {
         id: query.repository.discussion.id,
         title: query.repository.discussion.title,
+        closed: query.repository.discussion.closed,
         category: query.repository.discussion.category,
         url: query.repository.discussion.url,
       };
@@ -71,12 +81,13 @@ async function getDiscussionDetails(github, owner, repo, discussionNumber) {
   }
 
   if (!discussion) {
-    throw new Error(`Failed to fetch discussion #${discussionNumber}`);
+    throw new Error(`${ERR_NOT_FOUND}: Failed to fetch discussion #${discussionNumber}`);
   }
 
   return {
     id: discussion.id,
     title: discussion.title,
+    closed: discussion.closed,
     category: discussion.category,
     url: discussion.url,
     labels: {
@@ -153,8 +164,25 @@ async function main(config = {}) {
   const requiredLabels = config.required_labels || [];
   const requiredTitlePrefix = config.required_title_prefix || "";
   const maxCount = config.max || 10;
+  const githubClient = await createAuthenticatedGitHubClient(config);
+  const allowBody = config.allow_body !== false; // default true; false only when explicitly set to false
+  let allowedMentionAliases = [];
+  if (Array.isArray(config.allowedMentionAliases)) {
+    allowedMentionAliases = config.allowedMentionAliases;
+  } else if (config.mentions != null) {
+    allowedMentionAliases = await resolveAllowedMentionsFromPayload(context, githubClient, core, config.mentions);
+  }
 
-  core.info(`Close discussion configuration: max=${maxCount}`);
+  const { defaultTargetRepo, allowedRepos } = resolveTargetRepoConfig(config);
+  if (defaultTargetRepo) {
+    core.info(`Target repository: ${defaultTargetRepo}`);
+  }
+  if (allowedRepos.size > 0) core.info(`Allowed repositories: ${Array.from(allowedRepos).join(", ")}`);
+
+  // Check if we're in staged mode
+  const isStaged = isStagedMode(config);
+
+  core.info(`Close discussion configuration: max=${maxCount}, allow_body=${allowBody}`);
   if (requiredLabels.length > 0) {
     core.info(`Required labels: ${requiredLabels.join(", ")}`);
   }
@@ -167,11 +195,11 @@ async function main(config = {}) {
 
   /**
    * Message handler function that processes a single close_discussion message
-   * @param {Object} message - The close_discussion message to process
+   * @param {Object} item - The close_discussion message to process
    * @param {Object} resolvedTemporaryIds - Map of temporary IDs to {repo, number}
    * @returns {Promise<Object>} Result with success/error status
    */
-  return async function handleCloseDiscussion(message, resolvedTemporaryIds) {
+  return async function handleCloseDiscussion(item, resolvedTemporaryIds) {
     // Check if we've hit the max limit
     if (processedCount >= maxCount) {
       core.warning(`Skipping close_discussion: max count of ${maxCount} reached`);
@@ -183,18 +211,30 @@ async function main(config = {}) {
 
     processedCount++;
 
-    const item = message;
+    // Resolve and validate target repository for this item
+    const repoResult = resolveAndValidateRepo(item, defaultTargetRepo, allowedRepos, "discussion");
+    if (!repoResult.success) {
+      core.warning(`Skipping close_discussion: ${repoResult.error}`);
+      return { success: false, error: repoResult.error };
+    }
+    const discussionOwner = repoResult.repoParts.owner;
+    const discussionRepo = repoResult.repoParts.repo;
 
     // Determine discussion number
     let discussionNumber;
     if (item.discussion_number !== undefined) {
-      discussionNumber = parseInt(String(item.discussion_number), 10);
-      if (isNaN(discussionNumber)) {
-        core.warning(`Invalid discussion number: ${item.discussion_number}`);
-        return {
-          success: false,
-          error: `Invalid discussion number: ${item.discussion_number}`,
-        };
+      const resolution = resolveNumberFromTemporaryId(item.discussion_number, resolvedTemporaryIds);
+      if (resolution.errorMessage) {
+        if (resolution.wasTemporaryId) {
+          core.warning(`Unresolved temporary ID for discussion_number: ${item.discussion_number}`);
+        } else {
+          core.warning(resolution.errorMessage);
+        }
+        return { success: false, error: resolution.errorMessage };
+      }
+      discussionNumber = /** @type {number} */ resolution.resolved;
+      if (resolution.wasTemporaryId) {
+        core.info(`Resolved temporary ID '${item.discussion_number}' to discussion #${discussionNumber}`);
       }
     } else {
       // Use context discussion if available
@@ -211,7 +251,7 @@ async function main(config = {}) {
 
     try {
       // Fetch discussion details
-      const discussion = await getDiscussionDetails(github, context.repo.owner, context.repo.repo, discussionNumber);
+      const discussion = await getDiscussionDetails(githubClient, discussionOwner, discussionRepo, discussionNumber);
 
       // Validate required labels if configured
       if (requiredLabels.length > 0) {
@@ -235,25 +275,58 @@ async function main(config = {}) {
         };
       }
 
-      // Add comment if body is provided
+      // Check if already closed - but still add comment
+      const wasAlreadyClosed = discussion.closed;
+      if (wasAlreadyClosed) {
+        core.info(`Discussion #${discussionNumber} is already closed, but will still add comment`);
+      }
+
+      // If in staged mode, preview the close without executing it
+      if (isStaged) {
+        logStagedPreviewInfo(`Would close discussion #${discussionNumber}`);
+        return {
+          success: true,
+          staged: true,
+          previewInfo: {
+            number: discussionNumber,
+            alreadyClosed: wasAlreadyClosed,
+            hasComment: !!item.body,
+          },
+        };
+      }
+
+      // Add comment if body is provided and allow-body is not false
       let commentUrl;
-      if (item.body) {
-        const comment = await addDiscussionComment(github, discussion.id, item.body);
+      if (!allowBody) {
+        // allow-body: false — drop any body the agent provided and close without a comment
+        if (item.body) {
+          core.warning(`close_discussion: allow-body is false — dropping non-empty body (length=${item.body.length}) and closing without a comment`);
+        } else {
+          core.info("close_discussion: allow-body is false — closing without a comment");
+        }
+      } else if (item.body) {
+        const sanitizedBody = sanitizeContent(item.body, { allowedAliases: allowedMentionAliases });
+        const comment = await addDiscussionComment(githubClient, discussion.id, sanitizedBody);
         core.info(`Added comment to discussion #${discussionNumber}: ${comment.url}`);
         commentUrl = comment.url;
       }
 
-      // Close the discussion
-      const reason = item.reason || undefined;
-      core.info(`Closing discussion #${discussionNumber} with reason: ${reason || "none"}`);
-      const closedDiscussion = await closeDiscussion(github, discussion.id, reason);
-      core.info(`Closed discussion #${discussionNumber}: ${closedDiscussion.url}`);
+      // Close the discussion if not already closed
+      if (wasAlreadyClosed) {
+        core.info(`Discussion #${discussionNumber} was already closed, comment added`);
+      } else {
+        const reason = item.reason || undefined;
+        core.info(`Closing discussion #${discussionNumber} with reason: ${reason || "none"}`);
+        const closedDiscussion = await closeDiscussion(githubClient, discussion.id, reason);
+        core.info(`Closed discussion #${discussionNumber}: ${closedDiscussion.url}`);
+      }
 
       return {
         success: true,
         number: discussionNumber,
         url: discussion.url,
         commentUrl: commentUrl,
+        alreadyClosed: wasAlreadyClosed,
       };
     } catch (error) {
       const errorMessage = getErrorMessage(error);

@@ -1,23 +1,33 @@
 package cli
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
+	"charm.land/lipgloss/v2/tree"
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/styles"
 	"github.com/github/gh-aw/pkg/workflow"
 	"github.com/spf13/cobra"
 )
 
 var mcpInspectLog = logger.New("cli:mcp_inspect")
 
+// mcpScriptsServerShutdownDelay gives the embedded mcp-scripts server a brief window to stop gracefully.
+const mcpScriptsServerShutdownDelay = 500 * time.Millisecond
+
 // InspectWorkflowMCP inspects MCP servers used by a workflow and lists available tools, resources, and roots
-func InspectWorkflowMCP(workflowFile string, serverFilter string, toolFilter string, verbose bool, useActionsSecrets bool) error {
+func InspectWorkflowMCP(ctx context.Context, workflowFile string, serverFilter string, toolFilter string, verbose bool, useActionsSecrets bool) error {
 	mcpInspectLog.Printf("Inspecting workflow MCP: workflow=%s, serverFilter=%s, toolFilter=%s",
 		workflowFile, serverFilter, toolFilter)
 
@@ -44,7 +54,7 @@ func InspectWorkflowMCP(workflowFile string, serverFilter string, toolFilter str
 	}
 
 	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Inspecting MCP servers in: %s", workflowPath)))
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Inspecting MCP servers in: "+workflowPath))
 	}
 
 	// Use the compiler to parse the workflow file
@@ -55,8 +65,14 @@ func InspectWorkflowMCP(workflowFile string, serverFilter string, toolFilter str
 	workflowData, err := compiler.ParseWorkflowFile(workflowPath)
 	if err != nil {
 		// Handle shared workflow error separately (not a fatal error for inspection)
-		if _, isSharedWorkflow := err.(*workflow.SharedWorkflowError); isSharedWorkflow {
+		if errors.As(err, new(*workflow.SharedWorkflowError)) {
 			fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Cannot inspect shared/imported workflows directly - they must be imported by a main workflow"))
+			return nil
+		}
+
+		// Handle redirect-only workflow error separately (not a fatal error for inspection)
+		if errors.As(err, new(*workflow.RedirectOnlyWorkflowError)) {
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Cannot inspect redirect-only workflows directly - run 'gh aw update' to follow the redirect and get the full workflow"))
 			return nil
 		}
 
@@ -64,6 +80,9 @@ func InspectWorkflowMCP(workflowFile string, serverFilter string, toolFilter str
 		fmt.Fprintln(os.Stderr, console.FormatErrorMessage(errMsg))
 		return fmt.Errorf("failed to parse workflow file: %w", err)
 	}
+
+	mcpInspectLog.Printf("Workflow parsed: name=%s, has_mcp_scripts=%t",
+		workflowData.Name, workflowData.MCPScripts != nil)
 
 	if verbose {
 		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Workflow parsed successfully"))
@@ -81,43 +100,48 @@ func InspectWorkflowMCP(workflowFile string, serverFilter string, toolFilter str
 		return fmt.Errorf("failed to extract MCP configurations: %w", err)
 	}
 
+	mcpInspectLog.Printf("Extracted %d MCP configs (server_filter=%q)", len(mcpConfigs), serverFilter)
+
 	// Filter out safe-outputs MCP servers for inspection
 	mcpConfigs = filterOutSafeOutputs(mcpConfigs)
+	mcpInspectLog.Printf("After filtering safe-outputs: %d MCP configs remain", len(mcpConfigs))
 
-	// Start safe-inputs server if present
-	var safeInputsServerCmd *exec.Cmd
-	var safeInputsTmpDir string
-	if workflowData != nil && workflowData.SafeInputs != nil && len(workflowData.SafeInputs.Tools) > 0 {
-		// Start safe-inputs server and add it to the list of MCP configs
-		config, serverCmd, tmpDir, err := startSafeInputsServer(workflowData.SafeInputs, verbose)
+	// Start mcp-scripts server if present
+	var mcpScriptsServerCmd *exec.Cmd
+	var mcpScriptsTmpDir string
+	if workflowData != nil && workflowData.MCPScripts != nil && len(workflowData.MCPScripts.Tools) > 0 {
+		// Start mcp-scripts server and add it to the list of MCP configs
+		config, serverCmd, tmpDir, err := startMCPScriptsServer(ctx, workflowData.MCPScripts, verbose)
 		if err != nil {
 			if verbose {
-				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to start safe-inputs server: %v", err)))
+				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to start mcp-scripts server: %v", err)))
 			}
+			mcpInspectLog.Printf("Failed to start mcp-scripts server: %v", err)
 		} else {
-			safeInputsServerCmd = serverCmd
-			safeInputsTmpDir = tmpDir
-			// Add safe-inputs config to the list of MCP servers to inspect
+			mcpScriptsServerCmd = serverCmd
+			mcpScriptsTmpDir = tmpDir
+			// Add mcp-scripts config to the list of MCP servers to inspect
 			mcpConfigs = append(mcpConfigs, *config)
+			mcpInspectLog.Print("MCP Scripts server started successfully")
 		}
 	}
 
-	// Cleanup safe-inputs server when done
-	if safeInputsServerCmd != nil {
+	// Cleanup mcp-scripts server when done
+	if mcpScriptsServerCmd != nil {
 		defer func() {
-			if safeInputsServerCmd.Process != nil {
+			if mcpScriptsServerCmd.Process != nil {
 				// Try graceful shutdown first
-				if err := safeInputsServerCmd.Process.Signal(os.Interrupt); err != nil && verbose {
+				if err := mcpScriptsServerCmd.Process.Signal(os.Interrupt); err != nil && verbose {
 					fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to send interrupt signal: %v", err)))
 				}
 				// Wait a moment for graceful shutdown
-				time.Sleep(500 * time.Millisecond)
+				time.Sleep(mcpScriptsServerShutdownDelay)
 				// Attempt force kill (may fail if process already exited gracefully, which is fine)
-				_ = safeInputsServerCmd.Process.Kill()
+				_ = mcpScriptsServerCmd.Process.Kill()
 			}
 			// Cleanup temporary directory
-			if safeInputsTmpDir != "" {
-				if err := os.RemoveAll(safeInputsTmpDir); err != nil && verbose {
+			if mcpScriptsTmpDir != "" {
+				if err := os.RemoveAll(mcpScriptsTmpDir); err != nil && verbose {
 					fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to cleanup temporary directory: %v", err)))
 				}
 			}
@@ -139,6 +163,13 @@ func InspectWorkflowMCP(workflowFile string, serverFilter string, toolFilter str
 	} else {
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Found %d MCP server(s) to inspect", len(mcpConfigs))))
 	}
+	if toolFilter == "" {
+		if hierarchy := renderMCPInspectionTree(workflowPath, workflowData, mcpConfigs); hierarchy != "" {
+			fmt.Fprintln(os.Stderr)
+			fmt.Fprintln(os.Stderr, console.FormatSectionHeader("MCP Server Hierarchy"))
+			fmt.Fprintln(os.Stderr, hierarchy)
+		}
+	}
 	fmt.Fprintln(os.Stderr)
 
 	for i, config := range mcpConfigs {
@@ -154,6 +185,46 @@ func InspectWorkflowMCP(workflowFile string, serverFilter string, toolFilter str
 	}
 
 	return nil
+}
+
+func renderMCPInspectionTree(workflowPath string, workflowData *workflow.WorkflowData, mcpConfigs []parser.RegistryMCPServerConfig) string {
+	if len(mcpConfigs) == 0 {
+		return ""
+	}
+
+	workflowLabel := workflowPath
+	if workflowData != nil && workflowData.WorkflowID != "" {
+		workflowLabel = workflowData.WorkflowID
+	} else if workflowPath != "" {
+		workflowLabel = filepath.Base(workflowPath)
+	}
+
+	serversTree := tree.Root("MCP Servers")
+	sortedConfigs := append([]parser.RegistryMCPServerConfig(nil), mcpConfigs...)
+	slices.SortFunc(sortedConfigs, func(a, b parser.RegistryMCPServerConfig) int {
+		if nameCmp := strings.Compare(a.Name, b.Name); nameCmp != 0 {
+			return nameCmp
+		}
+		return strings.Compare(a.Type, b.Type)
+	})
+
+	for _, config := range sortedConfigs {
+		serversTree.Child(fmt.Sprintf("%s (%s)", config.Name, config.Type))
+	}
+
+	engineID := workflow.ResolveEngineID(workflowData)
+	if engineID == "" {
+		engineID = "unknown"
+	}
+
+	return tree.
+		Root("Workflow: " + workflowLabel).
+		Child("Engine: " + engineID).
+		Child(serversTree).
+		Enumerator(tree.RoundedEnumerator).
+		EnumeratorStyle(styles.TreeEnumerator).
+		ItemStyle(styles.TreeNode).
+		String()
 }
 
 // NewMCPInspectSubcommand creates the mcp inspect subcommand
@@ -172,28 +243,30 @@ func NewMCPInspectSubcommand() *cobra.Command {
 This command starts each MCP server configured in the workflow, queries its capabilities,
 and displays the results in a formatted table. It supports stdio, Docker, and HTTP MCP servers.
 
-Safe-inputs servers are automatically detected and inspected when present in the workflow.
+MCP Scripts servers are automatically detected and inspected when present in the workflow.
 
 The workflow-id-or-file can be:
 - A workflow ID (basename without .md extension, e.g., "weekly-research")
 - A file path (e.g., "weekly-research.md" or ".github/workflows/weekly-research.md")
 
-Examples:
-  gh aw mcp inspect                    # List workflows with MCP servers
+When no workflow is provided, this command lists workflows that have MCP server configurations
+(equivalent to 'gh aw mcp list'). To inspect tools/resources/roots, pass a specific workflow.
+
+The command will:
+- Parse the workflow file to extract MCP server configurations
+- Start each MCP server (stdio, docker, http)
+- Automatically start and inspect mcp-scripts server if present
+- Query available tools, resources, and roots
+- Validate required secrets are available
+- Display results in formatted tables with error details`,
+		Example: `  gh aw mcp inspect                    # List workflows with MCP servers
   gh aw mcp inspect weekly-research    # Inspect MCP servers in weekly-research.md
   gh aw mcp inspect daily-news --server tavily  # Inspect only the tavily server
   gh aw mcp inspect weekly-research --server github --tool create_issue  # Show details for a specific tool
   gh aw mcp inspect weekly-research -v # Verbose output with detailed connection info
   gh aw mcp inspect weekly-research --inspector  # Launch @modelcontextprotocol/inspector
   gh aw mcp inspect weekly-research --check-secrets  # Check GitHub Actions secrets
-
-The command will:
-- Parse the workflow file to extract MCP server configurations
-- Start each MCP server (stdio, docker, http)
-- Automatically start and inspect safe-inputs server if present
-- Query available tools, resources, and roots
-- Validate required secrets are available  
-- Display results in formatted tables with error details`,
+`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var workflowFile string
@@ -216,7 +289,7 @@ The command will:
 
 			// Validate that tool flag requires server flag
 			if toolFilter != "" && serverFilter == "" {
-				return fmt.Errorf("--tool flag requires --server flag to be specified")
+				return errors.New("--tool flag requires --server flag to be specified")
 			}
 
 			// Handle spawn inspector flag
@@ -224,7 +297,7 @@ The command will:
 				return spawnMCPInspector(workflowFile, serverFilter, verbose)
 			}
 
-			return InspectWorkflowMCP(workflowFile, serverFilter, toolFilter, verbose, checkSecrets)
+			return InspectWorkflowMCP(cmd.Context(), workflowFile, serverFilter, toolFilter, verbose, checkSecrets)
 		},
 	}
 
@@ -239,21 +312,35 @@ The command will:
 	return cmd
 }
 
-// buildFrontmatterFromWorkflowData reconstructs a frontmatter map from WorkflowData
-// This is used to extract MCP configurations after the compiler has processed imports and merging
+// buildFrontmatterFromWorkflowData constructs a fully resolved frontmatter map from WorkflowData.
+// It uses RawFrontmatter as the base (for safe-outputs, mcp-scripts, on, etc.) and overlays the
+// fully merged tools and mcp-servers so that configurations from imported workflows are included.
+// This is critical for `mcp inspect` to display all MCP servers from the main workflow and imports.
 func buildFrontmatterFromWorkflowData(workflowData *workflow.WorkflowData) map[string]any {
-	// Use the parsed frontmatter's ToMap() method if available
-	// This preserves the original frontmatter structure with imports already merged
-	if workflowData.ParsedFrontmatter != nil {
-		return workflowData.ParsedFrontmatter.ToMap()
-	}
-
-	// Fallback to building manually (shouldn't happen in normal cases)
 	frontmatter := make(map[string]any)
 
-	// Add tools section if present
+	// Start from RawFrontmatter to preserve top-level keys like safe-outputs, mcp-scripts, on, etc.
+	// Guard against nil (maps.Copy is safe with a nil source, but explicit is clearer).
+	if workflowData.RawFrontmatter != nil {
+		maps.Copy(frontmatter, workflowData.RawFrontmatter)
+	}
+
+	// Override tools with the fully merged result (includes built-in tools from imports such as
+	// github, playwright, and serena). ExtractMCPConfigurations only picks up github/playwright/serena
+	// from the tools key, so extra user-defined entries here are harmless.
 	if len(workflowData.Tools) > 0 {
 		frontmatter["tools"] = workflowData.Tools
+	}
+
+	// Override mcp-servers with the fully merged result (includes user-defined servers from all
+	// imports). ResolvedMCPServers is set to allMCPServers in processToolsAndMarkdown, which merges
+	// the main workflow's mcp-servers with every imported workflow's mcp-servers.
+	if len(workflowData.ResolvedMCPServers) > 0 {
+		frontmatter["mcp-servers"] = workflowData.ResolvedMCPServers
+	} else {
+		// No mcp-servers defined in main workflow or any import; remove any stale key so
+		// ExtractMCPConfigurations falls through to check tools for built-in MCP tools.
+		delete(frontmatter, "mcp-servers")
 	}
 
 	return frontmatter

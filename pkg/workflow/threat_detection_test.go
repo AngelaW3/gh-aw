@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/workflow/compilerenv"
 )
 
 func TestParseThreatDetectionConfig(t *testing.T) {
@@ -77,6 +78,27 @@ func TestParseThreatDetectionConfig(t *testing.T) {
 			},
 		},
 		{
+			name: "object with custom post-steps",
+			outputMap: map[string]any{
+				"threat-detection": map[string]any{
+					"post-steps": []any{
+						map[string]any{
+							"name": "Custom post validation",
+							"run":  "echo 'Post validating...'",
+						},
+					},
+				},
+			},
+			expectedConfig: &ThreatDetectionConfig{
+				PostSteps: []any{
+					map[string]any{
+						"name": "Custom post validation",
+						"run":  "echo 'Post validating...'",
+					},
+				},
+			},
+		},
+		{
 			name: "object with custom prompt",
 			outputMap: map[string]any{
 				"threat-detection": map[string]any{
@@ -88,15 +110,21 @@ func TestParseThreatDetectionConfig(t *testing.T) {
 			},
 		},
 		{
-			name: "object with all overrides",
+			name: "object with all overrides including pre and post steps",
 			outputMap: map[string]any{
 				"threat-detection": map[string]any{
 					"enabled": true,
 					"prompt":  "Check for backdoor installations.",
 					"steps": []any{
 						map[string]any{
-							"name": "Extra step",
-							"uses": "actions/custom@v1",
+							"name": "Pre step",
+							"uses": "actions/setup@v1",
+						},
+					},
+					"post-steps": []any{
+						map[string]any{
+							"name": "Post step",
+							"uses": "actions/cleanup@v1",
 						},
 					},
 				},
@@ -105,10 +133,96 @@ func TestParseThreatDetectionConfig(t *testing.T) {
 				Prompt: "Check for backdoor installations.",
 				Steps: []any{
 					map[string]any{
-						"name": "Extra step",
-						"uses": "actions/custom@v1",
+						"name": "Pre step",
+						"uses": "actions/setup@v1",
 					},
 				},
+				PostSteps: []any{
+					map[string]any{
+						"name": "Post step",
+						"uses": "actions/cleanup@v1",
+					},
+				},
+			},
+		},
+		{
+			name: "object with runs-on override",
+			outputMap: map[string]any{
+				"threat-detection": map[string]any{
+					"runs-on": "self-hosted",
+				},
+			},
+			expectedConfig: &ThreatDetectionConfig{
+				RunsOn: "runs-on: self-hosted",
+			},
+		},
+		{
+			name: "object with runs-on array override",
+			outputMap: map[string]any{
+				"threat-detection": map[string]any{
+					"runs-on": []any{"self-hosted", "linux", "x64"},
+				},
+			},
+			expectedConfig: &ThreatDetectionConfig{
+				RunsOn: "runs-on:\n  - self-hosted\n  - linux\n  - x64",
+			},
+		},
+		{
+			name: "object with runs-on group+labels override",
+			outputMap: map[string]any{
+				"threat-detection": map[string]any{
+					"runs-on": map[string]any{
+						"group":  "runner-group",
+						"labels": []any{"linux", "x64"},
+					},
+				},
+			},
+			expectedConfig: &ThreatDetectionConfig{
+				RunsOn: "runs-on:\n  group: runner-group\n  labels:\n    - linux\n    - x64",
+			},
+		},
+		{
+			name: "object with continue-on-error true",
+			outputMap: map[string]any{
+				"threat-detection": map[string]any{
+					"continue-on-error": true,
+				},
+			},
+			expectedConfig: &ThreatDetectionConfig{
+				ContinueOnError: boolPtr(true),
+			},
+		},
+		{
+			name: "object with continue-on-error false",
+			outputMap: map[string]any{
+				"threat-detection": map[string]any{
+					"continue-on-error": false,
+				},
+			},
+			expectedConfig: &ThreatDetectionConfig{
+				ContinueOnError: boolPtr(false),
+			},
+		},
+		{
+			name: "object with max-ai-credits override",
+			outputMap: map[string]any{
+				"threat-detection": map[string]any{
+					"max-ai-credits": 777,
+				},
+			},
+			expectedConfig: &ThreatDetectionConfig{
+				MaxAICredits: 777,
+			},
+		},
+		{
+			name: "expression string for max-ai-credits is treated as unset (schema disallows expressions; parser returns 0)",
+			outputMap: map[string]any{
+				"threat-detection": map[string]any{
+					"max-ai-credits": "${{ inputs.detection-max-ai-credits }}",
+				},
+			},
+			expectedConfig: &ThreatDetectionConfig{
+				MaxAICredits: 0, // parseMaxAICreditsValue returns 0 for non-numeric strings
 			},
 		},
 	}
@@ -134,112 +248,57 @@ func TestParseThreatDetectionConfig(t *testing.T) {
 			if len(result.Steps) != len(tt.expectedConfig.Steps) {
 				t.Errorf("Expected %d steps, got %d", len(tt.expectedConfig.Steps), len(result.Steps))
 			}
+
+			if len(result.PostSteps) != len(tt.expectedConfig.PostSteps) {
+				t.Errorf("Expected %d post-steps, got %d", len(tt.expectedConfig.PostSteps), len(result.PostSteps))
+			}
+
+			if result.RunsOn != tt.expectedConfig.RunsOn {
+				t.Errorf("Expected RunsOn %q, got %q", tt.expectedConfig.RunsOn, result.RunsOn)
+			}
+			if result.MaxAICredits != tt.expectedConfig.MaxAICredits {
+				t.Errorf("Expected MaxAICredits %d, got %d", tt.expectedConfig.MaxAICredits, result.MaxAICredits)
+			}
+
+			if (result.ContinueOnError == nil) != (tt.expectedConfig.ContinueOnError == nil) {
+				t.Errorf("Expected ContinueOnError nil=%v, got nil=%v", tt.expectedConfig.ContinueOnError == nil, result.ContinueOnError == nil)
+			} else if result.ContinueOnError != nil && tt.expectedConfig.ContinueOnError != nil {
+				if *result.ContinueOnError != *tt.expectedConfig.ContinueOnError {
+					t.Errorf("Expected ContinueOnError %v, got %v", *tt.expectedConfig.ContinueOnError, *result.ContinueOnError)
+				}
+			}
 		})
 	}
 }
 
-func TestBuildThreatDetectionJob(t *testing.T) {
-	compiler := NewCompiler()
-
+func TestIsContinueOnError(t *testing.T) {
 	tests := []struct {
-		name        string
-		data        *WorkflowData
-		mainJobName string
-		expectError bool
-		expectJob   bool
+		name     string
+		config   *ThreatDetectionConfig
+		expected bool
 	}{
 		{
-			name: "threat detection disabled (nil) should return error",
-			data: &WorkflowData{
-				SafeOutputs: &SafeOutputsConfig{
-					ThreatDetection: nil,
-				},
-			},
-			mainJobName: "agent",
-			expectError: true,
-			expectJob:   false,
+			name:     "default (nil) continues on error",
+			config:   &ThreatDetectionConfig{},
+			expected: true,
 		},
 		{
-			name: "threat detection enabled should create job",
-			data: &WorkflowData{
-				SafeOutputs: &SafeOutputsConfig{
-					ThreatDetection: &ThreatDetectionConfig{},
-				},
-			},
-			mainJobName: "agent",
-			expectError: false,
-			expectJob:   true,
+			name:     "explicit true continues on error",
+			config:   &ThreatDetectionConfig{ContinueOnError: boolPtr(true)},
+			expected: true,
 		},
 		{
-			name: "threat detection with custom steps should create job",
-			data: &WorkflowData{
-				SafeOutputs: &SafeOutputsConfig{
-					ThreatDetection: &ThreatDetectionConfig{
-						Steps: []any{
-							map[string]any{
-								"name": "Custom step",
-								"run":  "echo 'custom validation'",
-							},
-						},
-					},
-				},
-			},
-			mainJobName: "agent",
-			expectError: false,
-			expectJob:   true,
-		},
-		{
-			name: "nil safe outputs should return error",
-			data: &WorkflowData{
-				SafeOutputs: nil,
-			},
-			mainJobName: "agent",
-			expectError: true,
-			expectJob:   false,
+			name:     "explicit false does not continue on error",
+			config:   &ThreatDetectionConfig{ContinueOnError: boolPtr(false)},
+			expected: false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			job, err := compiler.buildThreatDetectionJob(tt.data, tt.mainJobName)
-
-			if tt.expectError && err == nil {
-				t.Errorf("Expected error, got nil")
-			}
-			if !tt.expectError && err != nil {
-				t.Errorf("Expected no error, got %v", err)
-			}
-
-			if tt.expectJob && job == nil {
-				t.Errorf("Expected job to be created, got nil")
-			}
-			if !tt.expectJob && job != nil {
-				t.Errorf("Expected no job, got %+v", job)
-			}
-
-			if job != nil {
-				// Verify job properties
-				if job.Name != string(constants.DetectionJobName) {
-					t.Errorf("Expected job name 'detection', got %q", job.Name)
-				}
-				if job.RunsOn != "runs-on: ubuntu-latest" {
-					t.Errorf("Expected ubuntu-latest runner, got %q", job.RunsOn)
-				}
-				// In dev mode (default), detection job should have contents: read permission for checkout
-				// In release mode, it should have empty permissions
-				expectedPerms := "permissions:\n      contents: read"
-				if compiler.actionMode.IsRelease() {
-					expectedPerms = "permissions: {}"
-				}
-				if job.Permissions != expectedPerms {
-					t.Errorf("Expected %q, got %q", expectedPerms, job.Permissions)
-				}
-				if len(job.Needs) != 1 || job.Needs[0] != tt.mainJobName {
-					t.Errorf("Expected job to depend on %q, got %v", tt.mainJobName, job.Needs)
-				}
-				if job.TimeoutMinutes != 10 {
-					t.Errorf("Expected 10 minute timeout, got %d", job.TimeoutMinutes)
-				}
+			result := tt.config.IsContinueOnError()
+			if result != tt.expected {
+				t.Errorf("Expected IsContinueOnError() = %v, got %v", tt.expected, result)
 			}
 		})
 	}
@@ -286,70 +345,43 @@ func TestThreatDetectionExplicitDisable(t *testing.T) {
 	}
 }
 
-func TestThreatDetectionJobDependencies(t *testing.T) {
-	// Test that safe-output jobs depend on detection job when threat detection is enabled
+func TestThreatDetectionInlineStepsDependencies(t *testing.T) {
+	// Test that inline detection steps are generated when threat detection is enabled
+	// and that safe-output jobs can check detection results via agent job outputs
 	compiler := NewCompiler()
 
 	data := &WorkflowData{
 		SafeOutputs: &SafeOutputsConfig{
 			ThreatDetection: &ThreatDetectionConfig{},
-			CreateIssues:    &CreateIssuesConfig{},
 		},
 	}
 
-	// Build safe output jobs (this will automatically build the detection job too)
-	frontmatter := map[string]any{}
-	if err := func() error {
-		var _ = frontmatter
-		return compiler.buildSafeOutputsJobs(data, "agent", "test.md")
-	}(); err != nil {
-		t.Fatalf("Failed to build safe output jobs: %v", err)
+	// Build inline detection steps
+	steps := compiler.buildDetectionJobSteps(data)
+	if steps == nil {
+		t.Fatal("Expected inline detection steps to be created")
 	}
 
-	// Check that both detection and safe_outputs jobs were created
-	jobs := compiler.jobManager.GetAllJobs()
-	var detectionJob, safeOutputsJob *Job
+	joined := strings.Join(steps, "")
 
-	for _, job := range jobs {
-		switch job.Name {
-		case string(constants.DetectionJobName):
-			detectionJob = job
-		case "safe_outputs":
-			safeOutputsJob = job
-		}
+	// Verify detection guard step exists (determines if detection should run)
+	if !strings.Contains(joined, "detection_guard") {
+		t.Error("Expected inline steps to include detection_guard step")
 	}
 
-	if detectionJob == nil {
-		t.Fatal("Expected detection job to be created")
+	// Verify detection conclusion step exists (sets final detection outputs)
+	if !strings.Contains(joined, "detection_conclusion") {
+		t.Error("Expected inline steps to include detection_conclusion step")
 	}
 
-	if safeOutputsJob == nil {
-		t.Fatal("Expected safe_outputs job to be created")
-	}
-
-	// Check that detection job depends on agent job
-	if len(detectionJob.Needs) != 1 || detectionJob.Needs[0] != string(constants.AgentJobName) {
-		t.Errorf("Expected detection job to depend on agent job, got dependencies: %v", detectionJob.Needs)
-	}
-
-	// Check that safe_outputs job depends on both agent and detection jobs
-	hasAgent := false
-	hasDetection := false
-	for _, dep := range safeOutputsJob.Needs {
-		if dep == string(constants.AgentJobName) {
-			hasAgent = true
-		}
-		if dep == string(constants.DetectionJobName) {
-			hasDetection = true
-		}
-	}
-	if !hasAgent || !hasDetection {
-		t.Errorf("Expected safe_outputs job to depend on both agent and detection jobs, got dependencies: %v", safeOutputsJob.Needs)
+	// Verify the conclusion step references the parsing script (combined step)
+	if !strings.Contains(joined, "parse_threat_detection_results.cjs") {
+		t.Error("Expected inline steps to reference parse_threat_detection_results.cjs in combined conclusion step")
 	}
 }
 
 func TestThreatDetectionCustomPrompt(t *testing.T) {
-	// Test that custom prompt instructions are included in the workflow
+	// Test that custom prompt instructions are included in the inline detection steps
 	compiler := NewCompiler()
 
 	customPrompt := "Look for suspicious API calls to external services and check for backdoor installations."
@@ -363,20 +395,13 @@ func TestThreatDetectionCustomPrompt(t *testing.T) {
 		},
 	}
 
-	job, err := compiler.buildThreatDetectionJob(data, "agent")
-	if err != nil {
-		t.Fatalf("Failed to build threat detection job: %v", err)
-	}
-
-	if job == nil {
-		t.Fatal("Expected job to be created")
+	steps := compiler.buildDetectionJobSteps(data)
+	if steps == nil {
+		t.Fatal("Expected inline detection steps to be created")
 	}
 
 	// Check that the custom prompt is included in the generated steps
-	stepsString := ""
-	for _, step := range job.Steps {
-		stepsString += step
-	}
+	stepsString := strings.Join(steps, "")
 
 	if !strings.Contains(stepsString, "CUSTOM_PROMPT") {
 		t.Error("Expected CUSTOM_PROMPT environment variable in steps")
@@ -387,7 +412,7 @@ func TestThreatDetectionCustomPrompt(t *testing.T) {
 	}
 }
 
-func TestThreatDetectionWithCustomEngine(t *testing.T) {
+func TestThreatDetectionWithEngineConfig(t *testing.T) {
 	compiler := NewCompiler()
 
 	tests := []struct {
@@ -460,66 +485,211 @@ func TestThreatDetectionWithCustomEngine(t *testing.T) {
 func TestThreatDetectionStepsOrdering(t *testing.T) {
 	compiler := NewCompiler()
 
-	data := &WorkflowData{
-		SafeOutputs: &SafeOutputsConfig{
-			ThreatDetection: &ThreatDetectionConfig{
-				Steps: []any{
-					map[string]any{
-						"name": "Custom Threat Scan",
-						"run":  "echo 'Custom scanning...'",
+	t.Run("pre-steps come before engine execution", func(t *testing.T) {
+		data := &WorkflowData{
+			SafeOutputs: &SafeOutputsConfig{
+				ThreatDetection: &ThreatDetectionConfig{
+					Steps: []any{
+						map[string]any{
+							"name": "Custom Pre Scan",
+							"run":  "echo 'Custom pre-scanning...'",
+						},
 					},
 				},
 			},
-		},
-	}
+		}
 
-	steps := compiler.buildThreatDetectionSteps(data, "agent")
+		steps := compiler.buildDetectionJobSteps(data)
 
-	if len(steps) == 0 {
-		t.Fatal("Expected non-empty steps")
-	}
+		if len(steps) == 0 {
+			t.Fatal("Expected non-empty steps")
+		}
 
-	// Join all steps into a single string for easier verification
-	stepsString := strings.Join(steps, "")
+		// Join all steps into a single string for easier verification
+		stepsString := strings.Join(steps, "")
 
-	// Find the positions of key steps
-	customStepPos := strings.Index(stepsString, "Custom Threat Scan")
-	parseStepPos := strings.Index(stepsString, "Parse threat detection results")
-	uploadStepPos := strings.Index(stepsString, "Upload threat detection log")
+		// Find the positions of key steps
+		preStepPos := strings.Index(stepsString, "Custom Pre Scan")
+		setupStepPos := strings.Index(stepsString, "Setup threat detection")
+		uploadStepPos := strings.Index(stepsString, "Upload threat detection log")
 
-	// Verify all steps exist
-	if customStepPos == -1 {
-		t.Error("Expected to find 'Custom Threat Scan' step")
-	}
-	if parseStepPos == -1 {
-		t.Error("Expected to find 'Parse threat detection results' step")
-	}
-	if uploadStepPos == -1 {
-		t.Error("Expected to find 'Upload threat detection log' step")
-	}
+		// Verify all steps exist
+		if preStepPos == -1 {
+			t.Error("Expected to find 'Custom Pre Scan' step")
+		}
+		if setupStepPos == -1 {
+			t.Error("Expected to find 'Setup threat detection' step")
+		}
+		if uploadStepPos == -1 {
+			t.Error("Expected to find 'Upload threat detection log' step")
+		}
+		if !strings.Contains(stepsString, "Parse and conclude threat detection") {
+			t.Error("Expected to find 'Parse and conclude threat detection' step")
+		}
 
-	// Verify ordering: custom steps should come before parsing step
-	if customStepPos > parseStepPos {
-		t.Errorf("Custom threat detection steps should come before 'Parse threat detection results' step. Got custom at position %d, parse at position %d", customStepPos, parseStepPos)
-	}
+		// Verify ordering: pre-steps should come before setup threat detection
+		if preStepPos > setupStepPos {
+			t.Errorf("Custom pre-steps should come before 'Setup threat detection'. Got pre-step at position %d, setup at position %d", preStepPos, setupStepPos)
+		}
 
-	// Verify ordering: parsing step should come before upload step
-	if parseStepPos > uploadStepPos {
-		t.Errorf("'Parse threat detection results' step should come before 'Upload threat detection log' step. Got parse at position %d, upload at position %d", parseStepPos, uploadStepPos)
-	}
+		// Verify ordering: pre-steps should come before upload and conclude
+		if preStepPos > uploadStepPos {
+			t.Errorf("Custom pre-steps should come before 'Upload threat detection log'. Got pre-step at position %d, upload at position %d", preStepPos, uploadStepPos)
+		}
+	})
 
-	// Verify the expected order: custom -> parse -> upload
-	if customStepPos >= parseStepPos || parseStepPos >= uploadStepPos {
-		t.Errorf("Expected step order: custom steps < parse results < upload log. Got positions: custom=%d, parse=%d, upload=%d", customStepPos, parseStepPos, uploadStepPos)
-	}
+	t.Run("post-steps come after engine execution and before upload", func(t *testing.T) {
+		data := &WorkflowData{
+			SafeOutputs: &SafeOutputsConfig{
+				ThreatDetection: &ThreatDetectionConfig{
+					PostSteps: []any{
+						map[string]any{
+							"name": "Custom Post Scan",
+							"run":  "echo 'Custom post-scanning...'",
+						},
+					},
+				},
+			},
+		}
+
+		steps := compiler.buildDetectionJobSteps(data)
+
+		if len(steps) == 0 {
+			t.Fatal("Expected non-empty steps")
+		}
+
+		stepsString := strings.Join(steps, "")
+
+		postStepPos := strings.Index(stepsString, "Custom Post Scan")
+		// Use the engine execution step ID as the stable marker for the engine step boundary
+		engineStepPos := strings.Index(stepsString, "id: detection_agentic_execution")
+		uploadStepPos := strings.Index(stepsString, "Upload threat detection log")
+		concludeStepPos := strings.Index(stepsString, "Parse and conclude threat detection")
+
+		if postStepPos == -1 {
+			t.Error("Expected to find 'Custom Post Scan' step")
+		}
+		if engineStepPos == -1 {
+			t.Error("Expected to find 'id: detection_agentic_execution' engine step")
+		}
+		if uploadStepPos == -1 {
+			t.Error("Expected to find 'Upload threat detection log' step")
+		}
+		if concludeStepPos == -1 {
+			t.Error("Expected to find 'Parse and conclude threat detection' step")
+		}
+
+		// Verify ordering: post-steps should come after the engine execution step
+		if postStepPos < engineStepPos {
+			t.Errorf("Custom post-steps should come after engine execution step. Got post-step at position %d, engine at position %d", postStepPos, engineStepPos)
+		}
+		if postStepPos > uploadStepPos {
+			t.Errorf("Custom post-steps should come before 'Upload threat detection log'. Got post-step at position %d, upload at position %d", postStepPos, uploadStepPos)
+		}
+		if postStepPos > concludeStepPos {
+			t.Errorf("Custom post-steps should come before 'Parse and conclude threat detection'. Got post-step at position %d, conclude at position %d", postStepPos, concludeStepPos)
+		}
+	})
+
+	t.Run("pre-steps and post-steps both present in correct order", func(t *testing.T) {
+		data := &WorkflowData{
+			SafeOutputs: &SafeOutputsConfig{
+				ThreatDetection: &ThreatDetectionConfig{
+					Steps: []any{
+						map[string]any{
+							"name": "Custom Pre Step",
+							"run":  "echo 'pre'",
+						},
+					},
+					PostSteps: []any{
+						map[string]any{
+							"name": "Custom Post Step",
+							"run":  "echo 'post'",
+						},
+					},
+				},
+			},
+		}
+
+		steps := compiler.buildDetectionJobSteps(data)
+		stepsString := strings.Join(steps, "")
+
+		preStepPos := strings.Index(stepsString, "Custom Pre Step")
+		postStepPos := strings.Index(stepsString, "Custom Post Step")
+		engineStepPos := strings.Index(stepsString, "id: detection_agentic_execution")
+		uploadStepPos := strings.Index(stepsString, "Upload threat detection log")
+
+		if preStepPos == -1 {
+			t.Error("Expected to find 'Custom Pre Step'")
+		}
+		if postStepPos == -1 {
+			t.Error("Expected to find 'Custom Post Step'")
+		}
+		if engineStepPos == -1 {
+			t.Error("Expected to find 'id: detection_agentic_execution' engine step")
+		}
+
+		// pre-steps before engine, post-steps after engine but before upload
+		if preStepPos > engineStepPos {
+			t.Errorf("Pre-steps should come before engine execution step. Got pre=%d, engine=%d", preStepPos, engineStepPos)
+		}
+		if postStepPos < engineStepPos {
+			t.Errorf("Post-steps should come after engine execution step. Got post=%d, engine=%d", postStepPos, engineStepPos)
+		}
+		if postStepPos > uploadStepPos {
+			t.Errorf("Post-steps should come before 'Upload threat detection log'. Got post=%d, upload=%d", postStepPos, uploadStepPos)
+		}
+		// pre-steps before post-steps
+		if preStepPos > postStepPos {
+			t.Errorf("Pre-steps should come before post-steps. Got pre=%d, post=%d", preStepPos, postStepPos)
+		}
+	})
 }
 
-func TestBuildEngineStepsWithThreatDetectionEngine(t *testing.T) {
+func TestCustomThreatDetectionStepsGuardCondition(t *testing.T) {
+	compiler := NewCompiler()
+
+	t.Run("injects detection guard condition when no if: present", func(t *testing.T) {
+		steps := []any{
+			map[string]any{
+				"name": "No If Step",
+				"run":  "echo hello",
+			},
+		}
+		result := compiler.buildCustomThreatDetectionSteps(steps)
+		stepsStr := strings.Join(result, "")
+		if !strings.Contains(stepsStr, detectionStepCondition) {
+			t.Errorf("Expected detection guard condition to be injected, got:\n%s", stepsStr)
+		}
+	})
+
+	t.Run("preserves user-provided if: condition", func(t *testing.T) {
+		userCondition := "always()"
+		steps := []any{
+			map[string]any{
+				"name": "User If Step",
+				"if":   userCondition,
+				"run":  "echo hello",
+			},
+		}
+		result := compiler.buildCustomThreatDetectionSteps(steps)
+		stepsStr := strings.Join(result, "")
+		if strings.Contains(stepsStr, detectionStepCondition) {
+			t.Error("Expected detection guard condition NOT to be injected when user provides if:")
+		}
+		if !strings.Contains(stepsStr, userCondition) {
+			t.Errorf("Expected user if: condition %q to be preserved, got:\n%s", userCondition, stepsStr)
+		}
+	})
+}
+
+func TestBuildDetectionEngineExecutionStepWithThreatDetectionEngine(t *testing.T) {
 	compiler := NewCompiler()
 
 	tests := []struct {
 		name           string
 		data           *WorkflowData
+		env            map[string]string
 		expectContains string
 	}{
 		{
@@ -568,7 +738,10 @@ func TestBuildEngineStepsWithThreatDetectionEngine(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			steps := compiler.buildEngineSteps(tt.data)
+			for key, value := range tt.env {
+				t.Setenv(key, value)
+			}
+			steps := compiler.buildDetectionEngineExecutionStep(tt.data)
 
 			if len(steps) == 0 {
 				t.Fatal("Expected non-empty steps")
@@ -588,11 +761,126 @@ func TestBuildEngineStepsWithThreatDetectionEngine(t *testing.T) {
 	}
 }
 
+func TestBuildDetectionEngineExecutionStepMaxAICredits(t *testing.T) {
+	compiler := NewCompiler()
+
+	t.Run("uses detection runtime default expression when threat-detection max-ai-credits is unset", func(t *testing.T) {
+		data := &WorkflowData{
+			AI: "claude",
+			SafeOutputs: &SafeOutputsConfig{
+				ThreatDetection: &ThreatDetectionConfig{},
+			},
+		}
+
+		steps := compiler.buildDetectionEngineExecutionStep(data)
+		allSteps := strings.Join(steps, "")
+		if !strings.Contains(allSteps, "vars."+compilerenv.DefaultDetectionMaxAICredits) {
+			t.Fatalf("expected detection steps to reference vars.%s, got:\n%s", compilerenv.DefaultDetectionMaxAICredits, allSteps)
+		}
+		if !strings.Contains(allSteps, "'400'") {
+			t.Fatalf("expected detection steps to include default fallback '400', got:\n%s", allSteps)
+		}
+	})
+
+	t.Run("uses explicit threat-detection max-ai-credits when provided", func(t *testing.T) {
+		data := &WorkflowData{
+			AI: "claude",
+			SafeOutputs: &SafeOutputsConfig{
+				ThreatDetection: &ThreatDetectionConfig{
+					MaxAICredits: 777,
+				},
+			},
+		}
+
+		steps := compiler.buildDetectionEngineExecutionStep(data)
+		allSteps := strings.Join(steps, "")
+		if strings.Contains(allSteps, "vars."+compilerenv.DefaultDetectionMaxAICredits) {
+			t.Fatalf("expected detection steps not to reference vars.%s when explicit max-ai-credits is set, got:\n%s", compilerenv.DefaultDetectionMaxAICredits, allSteps)
+		}
+		if !strings.Contains(allSteps, `"maxAiCredits":777`) {
+			t.Fatalf("expected detection steps to include maxAiCredits 777, got:\n%s", allSteps)
+		}
+	})
+}
+
+func TestBuildDetectionEngineExecutionStepMaxAICreditsNotInheritedFromMainAgent(t *testing.T) {
+	compiler := NewCompiler()
+
+	// When the main agent has an explicit MaxAICredits budget but
+	// safe-outputs.threat-detection.max-ai-credits is not set, the detection run
+	// must use its own runtime default expression rather than silently inheriting
+	// the agent budget.
+	data := &WorkflowData{
+		AI: "claude",
+		EngineConfig: &EngineConfig{
+			MaxAICredits: 500, // explicit agent budget
+		},
+		SafeOutputs: &SafeOutputsConfig{
+			ThreatDetection: &ThreatDetectionConfig{
+				// max-ai-credits intentionally omitted
+			},
+		},
+	}
+
+	steps := compiler.buildDetectionEngineExecutionStep(data)
+	allSteps := strings.Join(steps, "")
+
+	if !strings.Contains(allSteps, "vars."+compilerenv.DefaultDetectionMaxAICredits) {
+		t.Fatalf("expected detection steps to use runtime default expression vars.%s when detection max-ai-credits is unset, got:\n%s",
+			compilerenv.DefaultDetectionMaxAICredits, allSteps)
+	}
+	if strings.Contains(allSteps, `"maxAiCredits":500`) {
+		t.Fatalf("expected detection steps NOT to inherit agent maxAiCredits=500, got:\n%s", allSteps)
+	}
+}
+
+func TestBuildDetectionEngineExecutionStepCodexIncludesMCPSetup(t *testing.T) {
+	compiler := NewCompiler()
+
+	data := &WorkflowData{
+		AI: "codex",
+		SafeOutputs: &SafeOutputsConfig{
+			ThreatDetection: &ThreatDetectionConfig{},
+		},
+	}
+
+	steps := compiler.buildDetectionEngineExecutionStep(data)
+	if len(steps) == 0 {
+		t.Fatal("Expected non-empty detection engine steps")
+	}
+
+	stepsString := strings.Join(steps, "")
+	if !strings.Contains(stepsString, "Start MCP Gateway") {
+		t.Errorf("Expected Codex detection steps to include MCP setup, got:\n%s", stepsString)
+	}
+	if !strings.Contains(stepsString, "model_provider = \"openai-proxy\"") {
+		t.Errorf("Expected Codex detection MCP config to include openai-proxy model provider, got:\n%s", stepsString)
+	}
+}
+
+func TestBuildDetectionJobStepsCodexAvoidsDuplicateContainerPullStep(t *testing.T) {
+	compiler := NewCompiler()
+
+	data := &WorkflowData{
+		AI: "codex",
+		SafeOutputs: &SafeOutputsConfig{
+			ThreatDetection: &ThreatDetectionConfig{},
+		},
+	}
+
+	steps := compiler.buildDetectionJobSteps(data)
+	stepsString := strings.Join(steps, "")
+
+	if count := strings.Count(stepsString, "name: Download container images"); count != 1 {
+		t.Errorf("Expected exactly one 'Download container images' step for Codex detection, got %d.\n%s", count, stepsString)
+	}
+}
+
 func TestBuildUploadDetectionLogStep(t *testing.T) {
 	compiler := NewCompiler()
 
 	// Test that upload detection log step is created with correct properties
-	steps := compiler.buildUploadDetectionLogStep()
+	steps := compiler.buildUploadDetectionLogStep(&WorkflowData{})
 
 	if len(steps) == 0 {
 		t.Fatal("Expected non-empty steps for upload detection log")
@@ -605,8 +893,8 @@ func TestBuildUploadDetectionLogStep(t *testing.T) {
 	expectedComponents := []string{
 		"name: Upload threat detection log",
 		"if: always()",
-		"uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f",
-		"name: threat-detection.log",
+		"uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+		"name: " + constants.DetectionArtifactName,
 		"path: /tmp/gh-aw/threat-detection/detection.log",
 		"if-no-files-found: ignore",
 	}
@@ -627,7 +915,7 @@ func TestThreatDetectionStepsIncludeUpload(t *testing.T) {
 		},
 	}
 
-	steps := compiler.buildThreatDetectionSteps(data, "agent")
+	steps := compiler.buildDetectionJobSteps(data)
 
 	if len(steps) == 0 {
 		t.Fatal("Expected non-empty steps")
@@ -638,146 +926,17 @@ func TestThreatDetectionStepsIncludeUpload(t *testing.T) {
 
 	// Verify that the upload detection log step is included
 	if !strings.Contains(stepsString, "Upload threat detection log") {
-		t.Error("Expected threat detection steps to include upload detection log step")
+		t.Error("Expected inline detection steps to include upload detection log step")
 	}
 
-	if !strings.Contains(stepsString, "threat-detection.log") {
-		t.Error("Expected threat detection steps to include threat-detection.log artifact name")
-	}
-
-	// Verify it uses the always() condition
-	if !strings.Contains(stepsString, "if: always()") {
-		t.Error("Expected upload step to have 'if: always()' condition")
+	if !strings.Contains(stepsString, "detection") {
+		t.Error("Expected inline detection steps to include detection artifact name")
 	}
 
 	// Verify it ignores missing files
 	if !strings.Contains(stepsString, "if-no-files-found: ignore") {
 		t.Error("Expected upload step to have 'if-no-files-found: ignore'")
 	}
-}
-
-func TestEchoAgentOutputsStep(t *testing.T) {
-	compiler := NewCompiler()
-
-	// Test that the echo step is created with correct properties
-	steps := compiler.buildEchoAgentOutputsStep("agent")
-
-	if len(steps) == 0 {
-		t.Fatal("Expected non-empty steps for echo agent outputs")
-	}
-
-	// Join all steps into a single string for easier verification
-	stepsString := strings.Join(steps, "")
-
-	// Verify key components of the echo step - now only echoing output types to avoid CLI overflow
-	expectedComponents := []string{
-		"name: Echo agent output types",
-		"env:",
-		"AGENT_OUTPUT_TYPES: ${{ needs.agent.outputs.output_types }}",
-		"run: |",
-		"echo \"Agent output-types: $AGENT_OUTPUT_TYPES\"",
-	}
-
-	for _, expected := range expectedComponents {
-		if !strings.Contains(stepsString, expected) {
-			t.Errorf("Expected echo agent output types step to contain %q, but it was not found.\nGenerated steps:\n%s", expected, stepsString)
-		}
-	}
-
-	// Verify that we don't echo the full agent output (to avoid CLI overflow)
-	notExpectedComponents := []string{
-		"AGENT_OUTPUT: ${{ needs.agent.outputs.output }}",
-		"echo \"Agent output: $AGENT_OUTPUT\"",
-	}
-
-	for _, notExpected := range notExpectedComponents {
-		if strings.Contains(stepsString, notExpected) {
-			t.Errorf("Echo step should not contain %q to avoid CLI overflow.\nGenerated steps:\n%s", notExpected, stepsString)
-		}
-	}
-}
-
-func TestThreatDetectionStepsIncludeEcho(t *testing.T) {
-	compiler := NewCompiler()
-
-	data := &WorkflowData{
-		SafeOutputs: &SafeOutputsConfig{
-			ThreatDetection: &ThreatDetectionConfig{},
-		},
-	}
-
-	steps := compiler.buildThreatDetectionSteps(data, "agent")
-
-	if len(steps) == 0 {
-		t.Fatal("Expected non-empty steps")
-	}
-
-	// Join all steps into a single string for easier verification
-	stepsString := strings.Join(steps, "")
-
-	// Verify that the echo step is included
-	if !strings.Contains(stepsString, "Echo agent output types") {
-		t.Error("Expected threat detection steps to include echo agent output types step")
-	}
-
-	// Verify it doesn't echo the full output to avoid CLI overflow
-	// Use word boundary to avoid matching "output_types"
-	if strings.Contains(stepsString, "needs.agent.outputs.output }") ||
-		strings.Contains(stepsString, "needs.agent.outputs.output\n") {
-		t.Error("Echo step should not reference needs.agent.outputs.output to avoid CLI overflow")
-	}
-
-	if !strings.Contains(stepsString, "needs.agent.outputs.output_types") {
-		t.Error("Expected echo step to reference needs.agent.outputs.output_types")
-	}
-}
-
-func TestDownloadArtifactStepIncludesPrompt(t *testing.T) {
-	compiler := NewCompiler()
-
-	// Test that the download artifact step includes unified agent-artifacts download
-	steps := compiler.buildDownloadArtifactStep("agent")
-
-	if len(steps) == 0 {
-		t.Fatal("Expected non-empty steps for download artifact")
-	}
-
-	// Join all steps into a single string for easier verification
-	stepsString := strings.Join(steps, "")
-
-	// Verify unified agent-artifacts download (contains prompt, patch, logs, etc.)
-	expectedComponents := []string{
-		"name: Download agent artifacts",
-		"continue-on-error: true",
-		"uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53",
-		"name: agent-artifacts",
-		"path: /tmp/gh-aw/threat-detection/",
-	}
-
-	for _, expected := range expectedComponents {
-		if !strings.Contains(stepsString, expected) {
-			t.Errorf("Expected download artifact step to contain %q, but it was not found.\nGenerated steps:\n%s", expected, stepsString)
-		}
-	}
-
-	// Verify it still includes agent output download (separate artifact)
-	if !strings.Contains(stepsString, "Download agent output artifact") {
-		t.Error("Expected download steps to include agent output artifact")
-	}
-
-	// Verify agent output is downloaded to the same threat-detection directory
-	if !strings.Contains(stepsString, "path: /tmp/gh-aw/threat-detection/") {
-		t.Error("Expected agent output to be downloaded to threat-detection directory")
-	}
-}
-
-func TestDownloadPatchArtifactHasConditional(t *testing.T) {
-	// This test is no longer applicable since we now download the entire
-	// agent-artifacts unconditionally. The unified artifact contains prompt,
-	// patch (if present), logs, etc. The patch file being present or not
-	// doesn't affect the download step - it just means the file may or may not
-	// be in the downloaded artifact.
-	t.Skip("Patch is now part of unified agent-artifacts download without conditional")
 }
 
 func TestSetupScriptReferencesPromptFile(t *testing.T) {
@@ -792,7 +951,7 @@ func TestSetupScriptReferencesPromptFile(t *testing.T) {
 	}
 
 	// Verify setupGlobals is called
-	if !strings.Contains(script, "setupGlobals(core, github, context, exec, io)") {
+	if !strings.Contains(script, "setupGlobals(core, github, context, exec, io, getOctokit)") {
 		t.Error("Expected setup script to call setupGlobals")
 	}
 
@@ -876,79 +1035,200 @@ func TestThreatDetectionEngineFalse(t *testing.T) {
 	}
 }
 
-// TestDetectionJobSkipCondition verifies that the detection job has the correct
-// conditional logic to skip when there are no safe outputs and no patches
-func TestDetectionJobSkipCondition(t *testing.T) {
+// TestDetectionGuardStepCondition verifies that the inline detection guard step
+// has the correct conditional logic to skip when there are no safe outputs and no patches
+func TestDetectionGuardStepCondition(t *testing.T) {
 	compiler := NewCompiler()
 
-	frontmatter := map[string]any{
-		"on": "issues",
-		"safe-outputs": map[string]any{
-			"create-issue": map[string]any{},
-		},
+	// Build the detection guard step
+	steps := compiler.buildDetectionGuardStep()
+
+	if len(steps) == 0 {
+		t.Fatal("Expected non-empty guard steps")
 	}
 
-	// Extract safe outputs configuration
-	config := compiler.extractSafeOutputsConfig(frontmatter)
-	if config == nil {
-		t.Fatal("Expected safe outputs config to be created")
+	joined := strings.Join(steps, "")
+
+	// Verify the guard step has the detection_guard ID
+	if !strings.Contains(joined, "id: detection_guard") {
+		t.Error("Expected guard step to have id 'detection_guard'")
 	}
 
-	// Create workflow data with threat detection enabled
-	data := &WorkflowData{
-		SafeOutputs: config,
-	}
-
-	// Build the threat detection job
-	job, err := compiler.buildThreatDetectionJob(data, string(constants.AgentJobName))
-	if err != nil {
-		t.Fatalf("Failed to build detection job: %v", err)
-	}
-
-	// Verify the job has a conditional
-	if job.If == "" {
-		t.Error("Expected detection job to have an 'if' condition")
-	}
-
-	// Verify the condition checks for output_types
-	if !strings.Contains(job.If, "needs.agent.outputs.output_types") {
-		t.Error("Expected detection job condition to check output_types")
+	// Verify the condition checks for output types
+	if !strings.Contains(joined, "OUTPUT_TYPES") {
+		t.Error("Expected guard step to check OUTPUT_TYPES")
 	}
 
 	// Verify the condition checks for has_patch
-	if !strings.Contains(job.If, "needs.agent.outputs.has_patch") {
-		t.Error("Expected detection job condition to check has_patch")
+	if !strings.Contains(joined, "HAS_PATCH") {
+		t.Error("Expected guard step to check HAS_PATCH")
 	}
 
-	// Verify the condition uses OR logic (||)
-	if !strings.Contains(job.If, "||") {
-		t.Error("Expected detection job condition to use OR logic (||)")
+	// Verify it uses always() to run even after agent failure
+	if !strings.Contains(joined, "if: always()") {
+		t.Error("Expected guard step to use always() condition")
 	}
 
-	// Verify the condition checks output_types is not empty
-	if !strings.Contains(job.If, "!= ''") {
-		t.Error("Expected detection job condition to check output_types is not empty")
+	// Verify it sets run_detection output
+	if !strings.Contains(joined, "run_detection=true") {
+		t.Error("Expected guard step to set run_detection=true")
+	}
+	if !strings.Contains(joined, "run_detection=false") {
+		t.Error("Expected guard step to set run_detection=false")
+	}
+}
+
+func TestPrepareDetectionFilesStepWarnsWhenPromptContextMissingOrEmpty(t *testing.T) {
+	compiler := NewCompiler()
+
+	steps := compiler.buildPrepareDetectionFilesStep()
+	if len(steps) == 0 {
+		t.Fatal("Expected non-empty prepare detection files steps")
 	}
 
-	// Verify the condition checks has_patch equals 'true'
-	if !strings.Contains(job.If, "== 'true'") {
-		t.Error("Expected detection job condition to check has_patch equals 'true'")
+	joined := strings.Join(steps, "")
+	if !strings.Contains(joined, "rm -f /tmp/gh-aw/agent_usage.json") {
+		t.Error("Expected prepare step to remove stale downloaded agent_usage.json before detection writes its own token usage")
+	}
+	if !strings.Contains(joined, "if [ ! -s /tmp/gh-aw/threat-detection/aw-prompts/prompt.txt ]; then") {
+		t.Error("Expected prepare step to check for missing or empty detection context prompt")
+	}
+	if !strings.Contains(joined, "ERR_VALIDATION: Missing or empty detection context prompt") {
+		t.Error("Expected prepare step to emit actionable ERR_VALIDATION warning when prompt context is missing")
+	}
+	if !strings.Contains(joined, "Detection will continue with fallback workflow context.") {
+		t.Error("Expected prepare step warning to document fallback behavior")
+	}
+}
+
+// TestDetectionJobLevelCondition verifies that the detection job-level `if:` condition
+// always runs the detection job when the agent ran (not skipped), regardless of whether
+// the agent produced any outputs. This ensures detection is never bypassed for noop/boop runs;
+// the detection_guard step inside the job handles the no-output case.
+func TestDetectionJobLevelCondition(t *testing.T) {
+	compiler := NewCompiler()
+
+	data := &WorkflowData{
+		Name: "test-workflow",
+		AI:   "copilot",
+		SafeOutputs: &SafeOutputsConfig{
+			ThreatDetection: &ThreatDetectionConfig{},
+			CreateIssues: &CreateIssuesConfig{
+				TitlePrefix: "[Test]",
+			},
+		},
+	}
+
+	job, err := compiler.buildDetectionJob(data)
+	if err != nil {
+		t.Fatalf("Unexpected error building detection job: %v", err)
+	}
+	if job == nil {
+		t.Fatal("Expected detection job to be built, got nil")
+	}
+
+	condition := job.If
+
+	// Must use always() so the job runs even when the agent job fails
+	if !strings.Contains(condition, "always()") {
+		t.Errorf("Expected detection job condition to include always(), got: %q", condition)
+	}
+
+	// Must skip when agent was skipped
+	if !strings.Contains(condition, "needs."+string(constants.AgentJobName)+".result") {
+		t.Errorf("Expected detection job condition to check agent result, got: %q", condition)
+	}
+	if !strings.Contains(condition, "'skipped'") {
+		t.Errorf("Expected detection job condition to check for skipped status, got: %q", condition)
+	}
+
+	// Must NOT require output_types or has_patch — detection runs unconditionally when the agent ran,
+	// and the detection_guard step inside the job handles the no-output case.
+	if strings.Contains(condition, "outputs.output_types") {
+		t.Errorf("Detection job condition must not gate on output_types; got: %q", condition)
+	}
+	if strings.Contains(condition, "outputs.has_patch") {
+		t.Errorf("Detection job condition must not gate on has_patch; got: %q", condition)
+	}
+}
+
+// main engine config is never propagated to the detection engine config,
+// regardless of whether a model is explicitly configured.
+func TestBuildDetectionEngineExecutionStepStripsAgentField(t *testing.T) {
+	compiler := NewCompiler()
+
+	tests := []struct {
+		name string
+		data *WorkflowData
+	}{
+		{
+			name: "agent field stripped when model is explicitly configured",
+			data: &WorkflowData{
+				AI: "copilot",
+				EngineConfig: &EngineConfig{
+					ID:    "copilot",
+					Model: "claude-opus-4.6",
+					Agent: "my-agent",
+				},
+				SafeOutputs: &SafeOutputsConfig{
+					ThreatDetection: &ThreatDetectionConfig{},
+				},
+			},
+		},
+		{
+			name: "agent field stripped when no model configured",
+			data: &WorkflowData{
+				AI: "copilot",
+				EngineConfig: &EngineConfig{
+					ID:    "copilot",
+					Agent: "my-agent",
+				},
+				SafeOutputs: &SafeOutputsConfig{
+					ThreatDetection: &ThreatDetectionConfig{},
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			steps := compiler.buildDetectionEngineExecutionStep(tt.data)
+
+			if len(steps) == 0 {
+				t.Fatal("Expected non-empty steps")
+			}
+
+			allSteps := strings.Join(steps, "")
+
+			// The --agent flag must not appear in the threat detection steps
+			if strings.Contains(allSteps, "--agent") {
+				t.Errorf("Expected detection steps to NOT contain --agent flag, but found it.\nGenerated steps:\n%s", allSteps)
+			}
+
+			// Ensure the original engine config is not mutated
+			if tt.data.EngineConfig != nil && tt.data.EngineConfig.Agent != "my-agent" {
+				t.Errorf("Original EngineConfig.Agent was mutated; expected %q, got %q", "my-agent", tt.data.EngineConfig.Agent)
+			}
+		})
 	}
 }
 
 // TestCopilotDetectionDefaultModel verifies that the copilot engine uses the
-// default model gpt-5.1-codex-mini for the detection job when no model is specified
+// Copilot CLI's native default model for the detection step when no model is specified.
+// Detection now matches main agent behavior: both use ${{ vars.* || ” }} so the
+// Copilot CLI picks its native default (currently claude-sonnet-4.6).
 func TestCopilotDetectionDefaultModel(t *testing.T) {
 	compiler := NewCompiler()
 
 	tests := []struct {
 		name               string
 		data               *WorkflowData
+		env                map[string]string
 		shouldContainModel bool
 		expectedModel      string
 	}{
 		{
-			name: "copilot engine without model uses default gpt-5.1-codex-mini",
+			name: "copilot engine without model uses native CLI default via env var",
 			data: &WorkflowData{
 				AI: "copilot",
 				SafeOutputs: &SafeOutputsConfig{
@@ -956,7 +1236,23 @@ func TestCopilotDetectionDefaultModel(t *testing.T) {
 				},
 			},
 			shouldContainModel: true,
-			expectedModel:      string(constants.DefaultCopilotDetectionModel),
+			// Detection uses env var fallback (same pattern as main agent), allowing
+			// the Copilot CLI to pick its native default (currently claude-sonnet-4.6)
+			expectedModel: "${{ vars." + constants.EnvVarModelDetectionCopilot + " || vars.GH_AW_DEFAULT_MODEL_COPILOT || '" + constants.CopilotBYOKDefaultModel + "' }}",
+		},
+		{
+			name: "detection model uses enterprise default override when configured",
+			data: &WorkflowData{
+				AI: "copilot",
+				SafeOutputs: &SafeOutputsConfig{
+					ThreatDetection: &ThreatDetectionConfig{},
+				},
+			},
+			env: map[string]string{
+				compilerenv.DefaultDetectionModel: "gpt-5.5-mini",
+			},
+			shouldContainModel: true,
+			expectedModel:      "gpt-5.5-mini",
 		},
 		{
 			name: "copilot engine with custom model uses specified model",
@@ -990,7 +1286,7 @@ func TestCopilotDetectionDefaultModel(t *testing.T) {
 			expectedModel:      "gpt-4o",
 		},
 		{
-			name: "copilot engine with threat detection engine config without model uses default",
+			name: "copilot engine with threat detection engine config without model uses native CLI default via env var",
 			data: &WorkflowData{
 				AI: "claude",
 				SafeOutputs: &SafeOutputsConfig{
@@ -1002,7 +1298,7 @@ func TestCopilotDetectionDefaultModel(t *testing.T) {
 				},
 			},
 			shouldContainModel: true,
-			expectedModel:      string(constants.DefaultCopilotDetectionModel),
+			expectedModel:      "${{ vars." + constants.EnvVarModelDetectionCopilot + " || vars.GH_AW_DEFAULT_MODEL_COPILOT || '" + constants.CopilotBYOKDefaultModel + "' }}",
 		},
 		{
 			name: "claude engine does not add model parameter",
@@ -1019,7 +1315,10 @@ func TestCopilotDetectionDefaultModel(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			steps := compiler.buildEngineSteps(tt.data)
+			for key, value := range tt.env {
+				t.Setenv(key, value)
+			}
+			steps := compiler.buildDetectionEngineExecutionStep(tt.data)
 
 			if len(steps) == 0 {
 				t.Fatal("Expected non-empty steps")
@@ -1029,19 +1328,906 @@ func TestCopilotDetectionDefaultModel(t *testing.T) {
 			allSteps := strings.Join(steps, "")
 
 			if tt.shouldContainModel {
-				// Check for --model flag
-				if !strings.Contains(allSteps, "--model") {
-					t.Errorf("Expected steps to contain --model flag, but it was not found.\nGenerated steps:\n%s", allSteps)
+				hasNativeEnvVar := strings.Contains(allSteps, "COPILOT_MODEL: "+tt.expectedModel)
+				if !hasNativeEnvVar {
+					t.Errorf("Expected steps to contain COPILOT_MODEL: %q, but it was not found.\nGenerated steps:\n%s", tt.expectedModel, allSteps)
 				}
+			}
+		})
+	}
+}
 
-				// For detection jobs, check if either:
-				// 1. The model is explicitly specified in the command (for custom models)
-				// 2. The environment variable GH_AW_MODEL_DETECTION_COPILOT is used (for default model)
-				hasExplicitModel := strings.Contains(allSteps, "--model "+tt.expectedModel)
-				hasEnvVar := strings.Contains(allSteps, "GH_AW_MODEL_DETECTION_COPILOT")
+// TestBuildDetectionEngineExecutionStepPropagatesAPITarget verifies that when engine.api-target
+// is configured on the main engine, the threat detection AWF invocation also receives
+// --copilot-api-target and the GHE domains in --allow-domains.
+// Regression test for: Threat detection AWF run missing --copilot-api-target on data residency.
+func TestBuildDetectionEngineExecutionStepPropagatesAPITarget(t *testing.T) {
+	compiler := NewCompiler()
 
-				if !hasExplicitModel && !hasEnvVar {
-					t.Errorf("Expected steps to contain either explicit model %q or GH_AW_MODEL_DETECTION_COPILOT environment variable, but neither was found.\nGenerated steps:\n%s", tt.expectedModel, allSteps)
+	tests := []struct {
+		name             string
+		data             *WorkflowData
+		expectedTarget   string
+		unexpectedTarget string
+	}{
+		{
+			name: "api-target from main engine config is propagated to detection step",
+			data: &WorkflowData{
+				AI: "copilot",
+				EngineConfig: &EngineConfig{
+					ID:        "copilot",
+					APITarget: "copilot-api.contoso-aw.ghe.com",
+				},
+				SafeOutputs: &SafeOutputsConfig{
+					ThreatDetection: &ThreatDetectionConfig{},
+				},
+			},
+			expectedTarget: "copilot-api.contoso-aw.ghe.com",
+		},
+		{
+			name: "api-target inherited when threat detection has its own engine config without api-target",
+			data: &WorkflowData{
+				AI: "copilot",
+				EngineConfig: &EngineConfig{
+					ID:        "copilot",
+					APITarget: "api.acme.ghe.com",
+				},
+				SafeOutputs: &SafeOutputsConfig{
+					ThreatDetection: &ThreatDetectionConfig{
+						EngineConfig: &EngineConfig{
+							ID:    "copilot",
+							Model: "gpt-4",
+							// No APITarget set - should be inherited from main engine config
+						},
+					},
+				},
+			},
+			expectedTarget: "api.acme.ghe.com",
+		},
+		{
+			name: "detection engine config api-target takes precedence over main engine config",
+			data: &WorkflowData{
+				AI: "copilot",
+				EngineConfig: &EngineConfig{
+					ID:        "copilot",
+					APITarget: "api.acme.ghe.com",
+				},
+				SafeOutputs: &SafeOutputsConfig{
+					ThreatDetection: &ThreatDetectionConfig{
+						EngineConfig: &EngineConfig{
+							ID:        "copilot",
+							APITarget: "api.custom-detection.ghe.com",
+						},
+					},
+				},
+			},
+			expectedTarget:   "api.custom-detection.ghe.com",
+			unexpectedTarget: "api.acme.ghe.com",
+		},
+		{
+			name: "no api-target when main engine config has none",
+			data: &WorkflowData{
+				AI: "copilot",
+				EngineConfig: &EngineConfig{
+					ID: "copilot",
+				},
+				SafeOutputs: &SafeOutputsConfig{
+					ThreatDetection: &ThreatDetectionConfig{},
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			steps := compiler.buildDetectionEngineExecutionStep(tt.data)
+
+			if len(steps) == 0 {
+				t.Fatal("Expected non-empty steps")
+			}
+
+			allSteps := strings.Join(steps, "")
+
+			if tt.expectedTarget != "" {
+				// With config file support, copilot API target is in the JSON config
+				if !strings.Contains(allSteps, `\"copilot\"`) {
+					t.Errorf("Expected detection steps to contain copilot target in config JSON.\nGenerated steps:\n%s", allSteps)
+				}
+				if !strings.Contains(allSteps, tt.expectedTarget) {
+					t.Errorf("Expected detection steps to contain api-target %q.\nGenerated steps:\n%s", tt.expectedTarget, allSteps)
+				}
+			}
+
+			if tt.unexpectedTarget != "" {
+				if strings.Contains(allSteps, tt.unexpectedTarget) {
+					t.Errorf("Expected detection steps to NOT contain api-target %q, but found it.\nGenerated steps:\n%s", tt.unexpectedTarget, allSteps)
+				}
+			}
+		})
+	}
+}
+
+func TestBuildDetectionEngineExecutionStepPropagatesBYOKProviderHost(t *testing.T) {
+	compiler := NewCompiler()
+
+	tests := []struct {
+		name         string
+		data         *WorkflowData
+		wantHost     string
+		unwantedHost string
+	}{
+		{
+			name: "detection allow-domains includes BYOK provider host",
+			data: &WorkflowData{
+				AI: "copilot",
+				EngineConfig: &EngineConfig{
+					ID: "copilot",
+					Env: map[string]string{
+						constants.CopilotProviderBaseURL: "${{ secrets.PROVIDER_BASE_URL }}",
+					},
+				},
+				SafeOutputs: &SafeOutputsConfig{
+					ThreatDetection: &ThreatDetectionConfig{},
+				},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{Enabled: true},
+					Allowed:  []string{"defaults", "llm.corp.example.com"},
+				},
+			},
+			wantHost: "llm.corp.example.com",
+		},
+		{
+			name: "detection allow-domains stays minimal without BYOK provider host",
+			data: &WorkflowData{
+				AI: "copilot",
+				EngineConfig: &EngineConfig{
+					ID: "copilot",
+				},
+				SafeOutputs: &SafeOutputsConfig{
+					ThreatDetection: &ThreatDetectionConfig{},
+				},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{Enabled: true},
+				},
+			},
+			unwantedHost: "llm.corp.example.com",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			allSteps := strings.Join(compiler.buildDetectionEngineExecutionStep(tt.data), "")
+			if tt.wantHost != "" && !strings.Contains(allSteps, tt.wantHost) {
+				t.Errorf("Expected detection steps to contain BYOK provider host %q.\nGenerated steps:\n%s", tt.wantHost, allSteps)
+			}
+			if tt.unwantedHost != "" && strings.Contains(allSteps, tt.unwantedHost) {
+				t.Errorf("Expected detection steps to exclude BYOK provider host %q.\nGenerated steps:\n%s", tt.unwantedHost, allSteps)
+			}
+		})
+	}
+}
+
+// TestDetectionJobPermissionsIndentation verifies that the detection job's permissions block
+// is correctly indented in the rendered YAML output.
+// Regression test for the indentation bug where c.indentYAMLLines was called on
+// RenderToYAML() output which already uses 6-space indentation for permission values,
+// resulting in 10-space indentation instead of the correct 6.
+func TestDetectionJobPermissionsIndentation(t *testing.T) {
+	tests := []struct {
+		name            string
+		data            *WorkflowData
+		wantContains    []string
+		wantNotContains []string
+	}{
+		{
+			name: "copilot-requests permission produces correctly indented permissions",
+			data: &WorkflowData{
+				Name: "test-workflow",
+				AI:   "copilot",
+				SafeOutputs: &SafeOutputsConfig{
+					ThreatDetection: &ThreatDetectionConfig{},
+				},
+				Permissions: "permissions:\n  copilot-requests: write",
+			},
+			// permission values must be indented by exactly 6 spaces (4 for job key + 2 for sub-key)
+			wantContains: []string{
+				"      copilot-requests: write",
+				"COPILOT_GITHUB_TOKEN: ${{ github.token }}",
+			},
+			// Over-indented value (10 spaces) must not appear - this was the bug
+			wantNotContains: []string{
+				"          copilot-requests: write",
+				"COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}",
+			},
+		},
+		{
+			name: "copilot-requests permission omitted from output when not configured",
+			data: &WorkflowData{
+				Name: "test-workflow",
+				AI:   "copilot",
+				SafeOutputs: &SafeOutputsConfig{
+					ThreatDetection: &ThreatDetectionConfig{},
+				},
+			},
+			// copilot-requests should not be in the output when the permission is not set
+			wantContains:    []string{},
+			wantNotContains: []string{"copilot-requests: write"},
+		},
+		{
+			name: "github-oidc engine auth adds id-token: write to detection job",
+			data: &WorkflowData{
+				Name: "test-workflow",
+				AI:   "claude",
+				EngineConfig: &EngineConfig{
+					ID:   "claude",
+					Auth: &EngineAuthConfig{Type: "github-oidc"},
+				},
+				SafeOutputs: &SafeOutputsConfig{
+					ThreatDetection: &ThreatDetectionConfig{},
+				},
+				Permissions: "permissions:\n  id-token: write",
+			},
+			wantContains:    []string{"      id-token: write"},
+			wantNotContains: []string{},
+		},
+		{
+			name: "observability.otlp.github-app auth adds id-token: write to detection job",
+			data: &WorkflowData{
+				Name: "test-workflow",
+				AI:   "copilot",
+				SafeOutputs: &SafeOutputsConfig{
+					ThreatDetection: &ThreatDetectionConfig{},
+				},
+				RawFrontmatter: map[string]any{
+					"observability": map[string]any{
+						"otlp": map[string]any{
+							"github-app": map[string]any{},
+						},
+					},
+				},
+			},
+			wantContains:    []string{"      id-token: write"},
+			wantNotContains: []string{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			compiler := NewCompiler()
+
+			job, err := compiler.buildDetectionJob(tt.data)
+			if err != nil {
+				t.Fatalf("buildDetectionJob() error: %v", err)
+			}
+			if job == nil {
+				t.Fatal("buildDetectionJob() returned nil job")
+			}
+
+			if err := compiler.jobManager.AddJob(job); err != nil {
+				t.Fatalf("AddJob() error: %v", err)
+			}
+
+			var yamlBuf strings.Builder
+			compiler.jobManager.WriteJobsYAML(&yamlBuf)
+			yamlOutput := yamlBuf.String()
+
+			for _, expected := range tt.wantContains {
+				if !strings.Contains(yamlOutput, expected) {
+					t.Errorf("YAML output should contain %q, but got:\n%s", expected, yamlOutput)
+				}
+			}
+			for _, unexpected := range tt.wantNotContains {
+				if strings.Contains(yamlOutput, unexpected) {
+					t.Errorf("YAML output should NOT contain %q, but got:\n%s", unexpected, yamlOutput)
+				}
+			}
+		})
+	}
+}
+
+// TestWorkspaceCheckoutForDetectionStep verifies that a conditional checkout step
+// is added to the detection job when threat detection is enabled, allowing the
+// engine to see patches in the context of the full repository.
+func TestWorkspaceCheckoutForDetectionStep(t *testing.T) {
+	compiler := NewCompiler()
+
+	data := &WorkflowData{
+		Name: "test-workflow",
+		AI:   "copilot",
+		SafeOutputs: &SafeOutputsConfig{
+			ThreatDetection: &ThreatDetectionConfig{},
+		},
+	}
+
+	job, err := compiler.buildDetectionJob(data)
+	if err != nil {
+		t.Fatalf("buildDetectionJob() error: %v", err)
+	}
+	if job == nil {
+		t.Fatal("buildDetectionJob() returned nil job")
+	}
+
+	stepsString := strings.Join(job.Steps, "")
+
+	// Workspace checkout step should be present
+	if !strings.Contains(stepsString, "Checkout repository for patch context") {
+		t.Error("Detection job should include workspace checkout step")
+	}
+
+	// Step should be conditional on has_patch
+	expectedCondition := "if: needs." + string(constants.AgentJobName) + ".outputs.has_patch == 'true'"
+	if !strings.Contains(stepsString, expectedCondition) {
+		t.Errorf("Workspace checkout step should have has_patch condition, expected %q in steps", expectedCondition)
+	}
+
+	// Step should disable credential persistence
+	if !strings.Contains(stepsString, "persist-credentials: false") {
+		t.Error("Workspace checkout step should set persist-credentials: false")
+	}
+
+	// Step should use pinned actions/checkout
+	checkoutPin := getActionPin("actions/checkout")
+	if checkoutPin == "" {
+		t.Fatal("Expected actions/checkout to have a pin")
+	}
+	if !strings.Contains(stepsString, checkoutPin) {
+		t.Errorf("Workspace checkout step should use pinned action %q", checkoutPin)
+	}
+}
+
+// TestDetectionJobAlwaysHasContentsRead verifies that the detection job always
+// receives contents: read permission (required for the workspace checkout step),
+// even in production mode.
+func TestDetectionJobAlwaysHasContentsRead(t *testing.T) {
+	compiler := NewCompiler()
+
+	data := &WorkflowData{
+		Name: "test-workflow",
+		AI:   "copilot",
+		SafeOutputs: &SafeOutputsConfig{
+			ThreatDetection: &ThreatDetectionConfig{},
+		},
+	}
+
+	job, err := compiler.buildDetectionJob(data)
+	if err != nil {
+		t.Fatalf("buildDetectionJob() error: %v", err)
+	}
+	if job == nil {
+		t.Fatal("buildDetectionJob() returned nil job")
+	}
+
+	// contents: read should be present in all modes
+	if !strings.Contains(job.Permissions, "contents: read") {
+		t.Errorf("Detection job should always have contents: read permission, got permissions:\n%s", job.Permissions)
+	}
+}
+
+// TestWorkspaceCheckoutPresentWithCustomSteps verifies that when the
+// detection engine is disabled but custom steps exist, the detection job
+// still includes the workspace checkout step (custom steps may also need context).
+func TestWorkspaceCheckoutPresentWithCustomSteps(t *testing.T) {
+	compiler := NewCompiler()
+
+	data := &WorkflowData{
+		Name: "test-workflow",
+		AI:   "copilot",
+		SafeOutputs: &SafeOutputsConfig{
+			ThreatDetection: &ThreatDetectionConfig{
+				EngineDisabled: true,
+				Steps: []any{
+					map[string]any{"name": "Custom check", "run": "echo custom"},
+				},
+			},
+		},
+	}
+
+	job, err := compiler.buildDetectionJob(data)
+	if err != nil {
+		t.Fatalf("buildDetectionJob() error: %v", err)
+	}
+	if job == nil {
+		t.Fatal("buildDetectionJob() returned nil job, but custom steps are configured")
+	}
+
+	stepsString := strings.Join(job.Steps, "")
+	if !strings.Contains(stepsString, "Checkout repository for patch context") {
+		t.Error("Detection job with custom steps should still include workspace checkout step")
+	}
+}
+
+// TestWorkspaceCheckoutStepOrdering verifies that the workspace checkout step
+// appears after the artifact download and before the detection steps.
+func TestWorkspaceCheckoutStepOrdering(t *testing.T) {
+	compiler := NewCompiler()
+
+	data := &WorkflowData{
+		Name: "test-workflow",
+		AI:   "copilot",
+		SafeOutputs: &SafeOutputsConfig{
+			ThreatDetection: &ThreatDetectionConfig{},
+		},
+	}
+
+	job, err := compiler.buildDetectionJob(data)
+	if err != nil {
+		t.Fatalf("buildDetectionJob() error: %v", err)
+	}
+	if job == nil {
+		t.Fatal("buildDetectionJob() returned nil job")
+	}
+
+	stepsString := strings.Join(job.Steps, "")
+
+	downloadIdx := strings.Index(stepsString, "Download agent output artifact")
+	checkoutIdx := strings.Index(stepsString, "Checkout repository for patch context")
+	guardIdx := strings.Index(stepsString, "Check if detection needed")
+
+	if downloadIdx < 0 {
+		t.Fatal("Expected 'Download agent output artifact' step in detection job")
+	}
+	if checkoutIdx < 0 {
+		t.Fatal("Expected 'Checkout repository for patch context' step in detection job")
+	}
+	if guardIdx < 0 {
+		t.Fatal("Expected 'Check if detection needed' step in detection job")
+	}
+
+	if checkoutIdx < downloadIdx {
+		t.Error("Workspace checkout step should appear after artifact download step")
+	}
+	if checkoutIdx > guardIdx {
+		t.Error("Workspace checkout step should appear before detection guard step")
+	}
+}
+
+func TestCleanFirewallDirsStepPresent(t *testing.T) {
+	compiler := NewCompiler()
+
+	data := &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{
+			ThreatDetection: &ThreatDetectionConfig{},
+		},
+	}
+
+	steps := compiler.buildDetectionJobSteps(data)
+	stepsString := strings.Join(steps, "")
+
+	// The cleanup step should be present
+	if !strings.Contains(stepsString, "Clean stale firewall files from agent artifact") {
+		t.Error("Expected 'Clean stale firewall files from agent artifact' step in detection steps")
+	}
+
+	// It should remove the firewall logs and audit directories
+	if !strings.Contains(stepsString, constants.AWFProxyLogsDir) {
+		t.Errorf("Expected cleanup step to reference %s", constants.AWFProxyLogsDir)
+	}
+	if !strings.Contains(stepsString, constants.AWFAuditDir) {
+		t.Errorf("Expected cleanup step to reference %s", constants.AWFAuditDir)
+	}
+}
+
+func TestCleanFirewallDirsStepOrdering(t *testing.T) {
+	compiler := NewCompiler()
+
+	data := &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{
+			ThreatDetection: &ThreatDetectionConfig{},
+		},
+	}
+
+	steps := compiler.buildDetectionJobSteps(data)
+	stepsString := strings.Join(steps, "")
+
+	cleanIdx := strings.Index(stepsString, "Clean stale firewall files from agent artifact")
+	guardIdx := strings.Index(stepsString, "Check if detection needed")
+
+	if cleanIdx < 0 {
+		t.Fatal("Expected 'Clean stale firewall files from agent artifact' step")
+	}
+	if guardIdx < 0 {
+		t.Fatal("Expected 'Check if detection needed' step")
+	}
+
+	// The cleanup step must come before the detection guard
+	if cleanIdx > guardIdx {
+		t.Error("Cleanup firewall dirs step should appear before detection guard step")
+	}
+}
+
+func TestBuildDetectionJobStepsCodexExternalDetectorIncludesContainerDownload(t *testing.T) {
+	// Regression test: when engine=codex and gh-aw-detection feature is enabled (external
+	// detector path), the detection job must include a "Download container images" step.
+	// Previously the step was omitted under the incorrect assumption that MCP setup generation
+	// would emit it — MCP setup is only called for the inline codex detection path.
+	compiler := NewCompiler()
+
+	t.Run("codex with gh-aw-detection includes Download container images", func(t *testing.T) {
+		data := &WorkflowData{
+			AI: "codex",
+			SafeOutputs: &SafeOutputsConfig{
+				ThreatDetection: &ThreatDetectionConfig{},
+			},
+			Features: map[string]any{
+				string(constants.GHAWDetectionFeatureFlag): true,
+			},
+			SandboxConfig: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					Type: SandboxTypeAWF,
+				},
+			},
+		}
+
+		steps := compiler.buildDetectionJobSteps(data)
+		joined := strings.Join(steps, "")
+
+		if !strings.Contains(joined, "Download container images") {
+			t.Errorf("expected 'Download container images' step in codex external detector detection job steps\ngot:\n%s", joined)
+		}
+		if !strings.Contains(joined, "download_docker_images.sh") {
+			t.Errorf("expected 'download_docker_images.sh' in detection job steps\ngot:\n%s", joined)
+		}
+	})
+
+	t.Run("codex without gh-aw-detection emits exactly one container download (inline path via MCP setup)", func(t *testing.T) {
+		data := &WorkflowData{
+			AI: "codex",
+			SafeOutputs: &SafeOutputsConfig{
+				ThreatDetection: &ThreatDetectionConfig{},
+			},
+			Features: map[string]any{},
+			SandboxConfig: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					Type: SandboxTypeAWF,
+				},
+			},
+		}
+
+		steps := compiler.buildDetectionJobSteps(data)
+		joined := strings.Join(steps, "")
+
+		// For the inline codex path, MCP setup generation (inside buildDetectionEngineExecutionStep)
+		// emits the "Download container images" step exactly once. buildPullAWFContainersStep must
+		// NOT also emit it, or the step would appear twice and trip duplicate-step validation.
+		downloadCount := strings.Count(joined, "Download container images")
+		if downloadCount != 1 {
+			t.Errorf("expected exactly one 'Download container images' step for inline codex path, got %d\n%s", downloadCount, joined)
+		}
+	})
+}
+
+func TestBuildPullAWFContainersStepPropagatesFeatures(t *testing.T) {
+	compiler := NewCompiler()
+
+	t.Run("cli-proxy image included when feature flag is enabled", func(t *testing.T) {
+		data := &WorkflowData{
+			AI: "copilot",
+			SafeOutputs: &SafeOutputsConfig{
+				ThreatDetection: &ThreatDetectionConfig{},
+			},
+			Features: map[string]any{
+				string(constants.CliProxyFeatureFlag): true,
+			},
+			SandboxConfig: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					Type: SandboxTypeAWF,
+				},
+			},
+		}
+
+		steps := compiler.buildPullAWFContainersStep(data)
+		stepsString := strings.Join(steps, "")
+
+		if !strings.Contains(stepsString, "cli-proxy") {
+			t.Error("Expected cli-proxy image in pull step when cli-proxy feature flag is enabled")
+		}
+	})
+
+	t.Run("cli-proxy image excluded when feature flag is not set", func(t *testing.T) {
+		data := &WorkflowData{
+			AI: "copilot",
+			SafeOutputs: &SafeOutputsConfig{
+				ThreatDetection: &ThreatDetectionConfig{},
+			},
+			Features: map[string]any{},
+			SandboxConfig: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					Type: SandboxTypeAWF,
+				},
+			},
+		}
+
+		steps := compiler.buildPullAWFContainersStep(data)
+		stepsString := strings.Join(steps, "")
+
+		if strings.Contains(stepsString, "cli-proxy") {
+			t.Error("Expected no cli-proxy image in pull step when cli-proxy feature flag is not set")
+		}
+	})
+}
+
+func TestBuildDetectionEngineExecutionStepEmitsNodeSetupForCopilot(t *testing.T) {
+	compiler := NewCompiler()
+
+	tests := []struct {
+		name                string
+		data                *WorkflowData
+		expectedInstallStep string
+	}{
+		{
+			name: "copilot main engine emits Setup Node.js once before install",
+			data: &WorkflowData{
+				AI: "copilot",
+				SafeOutputs: &SafeOutputsConfig{
+					ThreatDetection: &ThreatDetectionConfig{},
+				},
+			},
+			expectedInstallStep: "Install GitHub Copilot CLI",
+		},
+		{
+			name: "copilot via threat-detection engine override emits Setup Node.js once",
+			data: &WorkflowData{
+				AI: "claude",
+				SafeOutputs: &SafeOutputsConfig{
+					ThreatDetection: &ThreatDetectionConfig{
+						EngineConfig: &EngineConfig{
+							ID: "copilot",
+						},
+					},
+				},
+			},
+			expectedInstallStep: "Install GitHub Copilot CLI",
+		},
+		{
+			name: "claude main engine already bundles Setup Node.js — no duplicate",
+			data: &WorkflowData{
+				AI: "claude",
+				SafeOutputs: &SafeOutputsConfig{
+					ThreatDetection: &ThreatDetectionConfig{},
+				},
+			},
+			expectedInstallStep: "Install Claude Code CLI",
+		},
+		{
+			name: "codex main engine already bundles Setup Node.js — no duplicate",
+			data: &WorkflowData{
+				AI: "codex",
+				SafeOutputs: &SafeOutputsConfig{
+					ThreatDetection: &ThreatDetectionConfig{},
+				},
+			},
+			expectedInstallStep: "Install Codex CLI",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			steps := compiler.buildDetectionEngineExecutionStep(tt.data)
+			if len(steps) == 0 {
+				t.Fatal("expected non-empty steps")
+			}
+			s := strings.Join(steps, "")
+
+			if c := strings.Count(s, "- name: Setup Node.js"); c != 1 {
+				t.Errorf("want exactly one Setup Node.js, got %d.\n%s", c, s)
+			}
+
+			nodeIdx := strings.Index(s, "- name: Setup Node.js")
+			installIdx := strings.Index(s, "- name: "+tt.expectedInstallStep)
+			if installIdx == -1 {
+				t.Fatalf("missing %q step in:\n%s", tt.expectedInstallStep, s)
+			}
+			if nodeIdx > installIdx {
+				t.Errorf("Setup Node.js (at %d) must precede %q (at %d)", nodeIdx, tt.expectedInstallStep, installIdx)
+			}
+		})
+	}
+}
+
+func TestInstallStepsContainNodeSetup(t *testing.T) {
+	tests := []struct {
+		name     string
+		steps    []GitHubActionStep
+		expected bool
+	}{
+		{
+			name:     "empty input",
+			steps:    nil,
+			expected: false,
+		},
+		{
+			name:     "canonical setup-node step from GenerateNodeJsSetupStep",
+			steps:    []GitHubActionStep{GenerateNodeJsSetupStep()},
+			expected: true,
+		},
+		{
+			name: "install-only step without node setup",
+			steps: []GitHubActionStep{
+				{"      - name: Install Some CLI", "        run: npm install -g some-cli"},
+			},
+			expected: false,
+		},
+		{
+			name: "setup-node preceded by unrelated step",
+			steps: []GitHubActionStep{
+				{"      - name: Checkout", "        uses: actions/checkout@v4"},
+				GenerateNodeJsSetupStep(),
+			},
+			expected: true,
+		},
+		{
+			name: "differently indented setup-node (extractStepName whitespace tolerance)",
+			steps: []GitHubActionStep{
+				{"    - name: Setup Node.js", "      uses: actions/setup-node@v4"},
+			},
+			expected: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := installStepsContainNodeSetup(tt.steps)
+			if got != tt.expected {
+				t.Errorf("installStepsContainNodeSetup() = %v, want %v", got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestBuildDetectionEngineExecutionStepPropagatesHarnessScriptOverride(t *testing.T) {
+	compiler := NewCompiler()
+
+	data := &WorkflowData{
+		AI: "copilot",
+		SafeOutputs: &SafeOutputsConfig{
+			ThreatDetection: &ThreatDetectionConfig{
+				EngineConfig: &EngineConfig{
+					ID:            "copilot",
+					HarnessScript: "custom_copilot_harness.cjs",
+				},
+			},
+		},
+	}
+
+	steps := compiler.buildDetectionEngineExecutionStep(data)
+	if len(steps) == 0 {
+		t.Fatal("expected non-empty steps")
+	}
+
+	s := strings.Join(steps, "")
+
+	if !strings.Contains(s, "custom_copilot_harness.cjs") {
+		t.Errorf("expected custom harness script in detection steps, got:\n%s", s)
+	}
+	if strings.Contains(s, "actions/copilot_harness.cjs") {
+		t.Errorf("expected default harness to be replaced by custom override, got:\n%s", s)
+	}
+}
+
+func TestBuildDetectionEngineExecutionStepUsesCopilotForPi(t *testing.T) {
+	compiler := NewCompiler()
+
+	data := &WorkflowData{
+		AI: "pi",
+		EngineConfig: &EngineConfig{
+			ID: "pi",
+		},
+		SafeOutputs: &SafeOutputsConfig{
+			ThreatDetection: &ThreatDetectionConfig{},
+		},
+	}
+
+	steps := compiler.buildDetectionEngineExecutionStep(data)
+	if len(steps) == 0 {
+		t.Fatal("expected non-empty steps")
+	}
+
+	rendered := strings.Join(steps, "")
+	if !strings.Contains(rendered, "Install GitHub Copilot CLI") {
+		t.Fatal("expected detection steps to include the Copilot install step for pi workflows")
+	}
+	if strings.Contains(rendered, "Install Pi CLI") {
+		t.Fatal("expected detection steps to avoid Pi install step")
+	}
+}
+
+// TestDetectionJobEnvironmentInheritance verifies that the detection job correctly
+// handles all three environment wiring scenarios:
+//  1. No environment configured → detection job has no environment field.
+//  2. Top-level data.Environment is set → detection job inherits it unconditionally.
+//  3. ThreatDetectionConfig.Environment override is set → raw name is normalised to
+//     "environment: <name>" and takes precedence over data.Environment.
+//
+// Also verifies that multi-line environment blocks (environment:\n  name: …\n  url: …)
+// are indented correctly so the compiled YAML remains valid.
+func TestDetectionJobEnvironmentInheritance(t *testing.T) {
+	tests := []struct {
+		name            string
+		topLevelEnv     string
+		detectionEnv    string
+		wantContains    []string
+		wantNotContains []string
+	}{
+		{
+			name:            "no environment configured",
+			topLevelEnv:     "",
+			detectionEnv:    "",
+			wantNotContains: []string{"environment:"},
+		},
+		{
+			name:            "inherits top-level simple environment",
+			topLevelEnv:     "environment: production",
+			detectionEnv:    "",
+			wantContains:    []string{"    environment: production"},
+			wantNotContains: []string{},
+		},
+		{
+			name:         "inherits top-level multi-line environment and indents correctly",
+			topLevelEnv:  "environment:\n  name: production\n  url: https://example.com",
+			detectionEnv: "",
+			// After indentYAMLLines("    "), lines 2+ gain 4 extra spaces.
+			wantContains: []string{
+				"    environment:",
+				"      name: production",
+				"      url: https://example.com",
+			},
+			wantNotContains: []string{},
+		},
+		{
+			name:            "threat-detection environment override normalises raw name",
+			topLevelEnv:     "",
+			detectionEnv:    "aoai-model",
+			wantContains:    []string{"    environment: aoai-model"},
+			wantNotContains: []string{},
+		},
+		{
+			name:            "threat-detection environment override takes precedence over top-level",
+			topLevelEnv:     "environment: production",
+			detectionEnv:    "aoai-model",
+			wantContains:    []string{"    environment: aoai-model"},
+			wantNotContains: []string{"environment: production"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			compiler := NewCompiler()
+
+			data := &WorkflowData{
+				Name:        "test-workflow",
+				AI:          "copilot",
+				Environment: tt.topLevelEnv,
+				SafeOutputs: &SafeOutputsConfig{
+					ThreatDetection: &ThreatDetectionConfig{
+						Environment: tt.detectionEnv,
+					},
+				},
+			}
+
+			job, err := compiler.buildDetectionJob(data)
+			if err != nil {
+				t.Fatalf("buildDetectionJob() error: %v", err)
+			}
+			if job == nil {
+				t.Fatal("buildDetectionJob() returned nil job")
+			}
+
+			if err := compiler.jobManager.AddJob(job); err != nil {
+				t.Fatalf("AddJob() error: %v", err)
+			}
+
+			var yamlBuf strings.Builder
+			compiler.jobManager.WriteJobsYAML(&yamlBuf)
+			yamlOutput := yamlBuf.String()
+
+			for _, want := range tt.wantContains {
+				if !strings.Contains(yamlOutput, want) {
+					t.Errorf("YAML output should contain %q\ngot:\n%s", want, yamlOutput)
+				}
+			}
+			for _, notWant := range tt.wantNotContains {
+				if strings.Contains(yamlOutput, notWant) {
+					t.Errorf("YAML output should NOT contain %q\ngot:\n%s", notWant, yamlOutput)
 				}
 			}
 		})

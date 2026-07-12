@@ -2,6 +2,8 @@
 /// <reference types="@actions/github-script" />
 
 const { getErrorMessage } = require("./error_helpers.cjs");
+const { logStagedPreviewInfo } = require("./staged_preview.cjs");
+const { isStagedMode } = require("./safe_output_helpers.cjs");
 
 /**
  * @typedef {import('./types/handler-factory').HandlerFactoryFunction} HandlerFactoryFunction
@@ -18,10 +20,10 @@ const HANDLER_TYPE = "autofix_code_scanning_alert";
 async function main(config = {}) {
   // Extract configuration
   const maxCount = config.max || 10;
-  const isStaged = process.env.GH_AW_SAFE_OUTPUTS_STAGED === "true";
+  const isStaged = isStagedMode(config);
 
   core.info(`Add code scanning autofix configuration: max=${maxCount}`);
-  core.info(`Staged mode: ${isStaged}`);
+  if (isStaged) logStagedPreviewInfo("no changes will be written");
 
   // Track how many items we've processed for max limit
   let processedCount = 0;
@@ -99,7 +101,7 @@ async function main(config = {}) {
         headers: { "X-GitHub-Api-Version": "2022-11-28" },
       });
 
-      const autofixUrl = `https://github.com/${context.repo.owner}/${context.repo.repo}/security/code-scanning/${alertNumber}`;
+      const autofixUrl = `${process.env.GITHUB_SERVER_URL || "https://github.com"}/${context.repo.owner}/${context.repo.repo}/security/code-scanning/${alertNumber}`;
       core.info(`✓ Successfully created autofix for code scanning alert ${alertNumber}: ${autofixUrl}`);
 
       processedAutofixes.push({

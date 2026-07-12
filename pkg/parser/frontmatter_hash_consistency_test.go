@@ -16,11 +16,8 @@ import (
 // TestHashConsistency_GoAndJavaScript validates that both Go and JavaScript
 // implementations produce identical hashes for the same inputs.
 //
-// NOTE: This test currently documents that the implementations differ.
-// The JavaScript implementation uses text-based parsing while Go uses full YAML parsing.
-// These tests will PASS once the JavaScript implementation is updated to match Go.
-//
-// See FRONTMATTER_HASH_SUMMARY.md for implementation status.
+// This test confirms that the text-based hash algorithm is consistent between
+// Go and JavaScript, including for workflows with inlined-imports: true.
 func TestHashConsistency_GoAndJavaScript(t *testing.T) {
 	testCases := []struct {
 		name    string
@@ -128,6 +125,41 @@ steps:
 # Array Test
 `,
 		},
+		{
+			name: "inlined-imports enabled with body content",
+			content: `---
+engine: copilot
+description: Inlined imports workflow
+inlined-imports: true
+---
+
+# Inlined Imports Workflow
+
+This is the body content that should be included in the hash.
+
+## Step 1
+
+Do something useful here.
+
+## Step 2
+
+Do something else here.
+`,
+		},
+		{
+			name: "inlined-imports enabled with env template expressions in body",
+			content: `---
+engine: copilot
+description: Inlined imports with expressions
+inlined-imports: true
+---
+
+# Workflow
+
+Use env variable: ${{ env.MY_VAR }}
+Use config variable: ${{ vars.MY_CONFIG }}
+`,
+		},
 	}
 
 	tempDir := t.TempDir()
@@ -167,15 +199,9 @@ steps:
 			require.NoError(t, err, "JS should compute hash again")
 			assert.Equal(t, jsHash1, jsHash2, "JS hashes should be stable (same input → same output)")
 
-			// Cross-language validation: Go and JS should produce identical hashes
-			//
-			// TODO: The JavaScript implementation currently uses text-based parsing
-			// which produces different hashes than the Go YAML-based implementation.
-			// Skip this assertion until JS is updated to match Go's approach.
-			// See FRONTMATTER_HASH_SUMMARY.md for implementation roadmap.
-			if false { // Set to true when JS implementation matches Go
-				assert.Equal(t, goHash1, jsHash1, "Go and JS must produce identical hashes for the same input")
-			}
+			// Cross-language validation: Go and JS must produce identical hashes.
+			// Both implementations use the same text-based parsing algorithm.
+			assert.Equal(t, goHash1, jsHash1, "Go and JS must produce identical hashes for the same input")
 
 			t.Logf("  ✓ Go hash (stable): %s", goHash1)
 			t.Logf("  ✓ JS hash (stable): %s", jsHash1)
@@ -217,7 +243,7 @@ Use ${{ env.TEST_VAR }} and ${{ vars.CONFIG }}
 
 	// Compute hash 10 times with Go
 	var goHashes []string
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		hash, err := ComputeFrontmatterHashFromFile(workflowFile, cache)
 		require.NoError(t, err, "Should compute hash iteration %d", i+1)
 		goHashes = append(goHashes, hash)
@@ -231,7 +257,7 @@ Use ${{ env.TEST_VAR }} and ${{ vars.CONFIG }}
 
 	// Compute hash 10 times with JavaScript
 	var jsHashes []string
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		hash, err := computeHashViaNode(workflowFile)
 		if err != nil {
 			t.Logf("JavaScript not available, skipping JS stability test")
@@ -247,11 +273,8 @@ Use ${{ env.TEST_VAR }} and ${{ vars.CONFIG }}
 				"JS hash iteration %d should match iteration 1", i+1)
 		}
 
-		// Go and JS should match
-		// TODO: Skip for now until JS implementation is updated
-		if false { // Set to true when JS implementation matches Go
-			assert.Equal(t, goHashes[0], jsHashes[0], "Go and JS hashes should be identical")
-		}
+		// Go and JS must match - both use the same text-based algorithm
+		assert.Equal(t, goHashes[0], jsHashes[0], "Go and JS hashes should be identical")
 	}
 
 	t.Logf("✓ Computed hash 10 times with Go - all identical: %s", goHashes[0])
@@ -263,6 +286,84 @@ Use ${{ env.TEST_VAR }} and ${{ vars.CONFIG }}
 			t.Logf("⚠ Go and JS differ - JS implementation needs update (expected)")
 		}
 	}
+}
+
+func TestComputeFrontmatterHash_LFAndCRLFMatch(t *testing.T) {
+	baseContentLF := `---
+engine: copilot
+description: newline stability
+on:
+  workflow_dispatch: true
+---
+
+# Newline Stability
+`
+	baseContentCRLF := strings.ReplaceAll(baseContentLF, "\n", "\r\n")
+
+	tempDir := t.TempDir()
+	lfFile := filepath.Join(tempDir, "workflow-lf.md")
+	crlfFile := filepath.Join(tempDir, "workflow-crlf.md")
+
+	require.NoError(t, os.WriteFile(lfFile, []byte(baseContentLF), 0644))
+	require.NoError(t, os.WriteFile(crlfFile, []byte(baseContentCRLF), 0644))
+
+	cache := NewImportCache("")
+	lfHash, err := ComputeFrontmatterHashFromFile(lfFile, cache)
+	require.NoError(t, err)
+	crlfHash, err := ComputeFrontmatterHashFromFile(crlfFile, cache)
+	require.NoError(t, err)
+
+	assert.Equal(t, lfHash, crlfHash, "LF and CRLF frontmatter should hash identically")
+}
+
+func TestComputeFrontmatterHash_ImportedFrontmatterLFAndCRLFMatch(t *testing.T) {
+	tempDir := t.TempDir()
+
+	mainLF := `---
+engine: copilot
+imports:
+  - ./shared.md
+---
+
+# Main
+`
+	mainCRLF := strings.ReplaceAll(mainLF, "\n", "\r\n")
+
+	importLF := `---
+description: shared settings
+tools:
+  playwright: {}
+---
+
+# Shared
+`
+	importCRLF := strings.ReplaceAll(importLF, "\n", "\r\n")
+
+	lfDir := filepath.Join(tempDir, "lf")
+	crlfDir := filepath.Join(tempDir, "crlf")
+	require.NoError(t, os.MkdirAll(lfDir, 0755))
+	require.NoError(t, os.MkdirAll(crlfDir, 0755))
+
+	lfMain := filepath.Join(lfDir, "main.md")
+	crlfMain := filepath.Join(crlfDir, "main.md")
+
+	require.NoError(t, os.WriteFile(lfMain, []byte(mainLF), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(lfDir, "shared.md"), []byte(importLF), 0644))
+	require.NoError(t, os.WriteFile(crlfMain, []byte(mainCRLF), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(crlfDir, "shared.md"), []byte(importCRLF), 0644))
+
+	cache := NewImportCache("")
+	lfHash, err := ComputeFrontmatterHashFromFile(lfMain, cache)
+	require.NoError(t, err)
+	crlfHash, err := ComputeFrontmatterHashFromFile(crlfMain, cache)
+	require.NoError(t, err)
+
+	assert.Equal(
+		t,
+		lfHash,
+		crlfHash,
+		"LF and CRLF variants should hash identically with imported frontmatter",
+	)
 }
 
 // TestHashConsistency_WithImports validates hash consistency for workflows
@@ -326,11 +427,8 @@ labels:
 	require.NoError(t, err, "JS should compute hash again")
 	assert.Equal(t, jsHash1, jsHash2, "JS hashes with imports should be stable")
 
-	// Cross-language validation
-	// TODO: Skip for now until JS implementation is updated
-	if false { // Set to true when JS implementation matches Go
-		assert.Equal(t, goHash1, jsHash1, "Go and JS should produce identical hashes with imports")
-	}
+	// Cross-language validation: Go and JS must match
+	assert.Equal(t, goHash1, jsHash1, "Go and JS should produce identical hashes with imports")
 
 	t.Logf("✓ Go hash with imports (stable): %s", goHash1)
 	t.Logf("✓ JS hash with imports (stable): %s", jsHash1)
@@ -433,6 +531,282 @@ engine: copilot
 	}
 }
 
+// TestHashConsistency_LFvsCRLF validates that workflow files with identical content but
+// different newline conventions (LF vs CRLF) produce the same frontmatter hash.
+// This is a regression test for cross-platform hash stability.
+func TestHashConsistency_LFvsCRLF(t *testing.T) {
+	tempDir := t.TempDir()
+	cache := NewImportCache("")
+
+	testCases := []struct {
+		name    string
+		content string // LF version; CRLF version is derived automatically
+	}{
+		{
+			name: "simple frontmatter",
+			content: `---
+engine: copilot
+description: Test workflow
+on:
+  schedule: daily
+---
+
+# Test Workflow
+`,
+		},
+		{
+			name: "complex frontmatter",
+			content: `---
+engine: claude
+description: Complex workflow
+tracker-id: complex-test
+timeout-minutes: 30
+on:
+  schedule: daily
+  workflow_dispatch: true
+permissions:
+  contents: read
+  actions: read
+tools:
+  playwright:
+    version: v1.41.0
+labels:
+  - test
+  - complex
+bots:
+  - copilot
+---
+
+# Complex Workflow
+`,
+		},
+		{
+			name: "frontmatter with env template expressions",
+			content: `---
+engine: copilot
+description: Workflow with template expressions
+---
+
+# Test
+
+Use environment variable: ${{ env.MY_VAR }}
+Use config variable: ${{ vars.MY_CONFIG }}
+`,
+		},
+		{
+			name: "frontmatter with inlined-imports",
+			content: `---
+engine: copilot
+inlined-imports: true
+description: Inlined imports workflow
+---
+
+# Inlined body content
+Some multi-line
+content here
+`,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			lfContent := tc.content
+			crlfContent := strings.ReplaceAll(tc.content, "\n", "\r\n")
+
+			lfFile := filepath.Join(tempDir, "lf-"+strings.ReplaceAll(tc.name, " ", "-")+".md")
+			crlfFile := filepath.Join(tempDir, "crlf-"+strings.ReplaceAll(tc.name, " ", "-")+".md")
+
+			err := os.WriteFile(lfFile, []byte(lfContent), 0644)
+			require.NoError(t, err, "Should write LF test file")
+			err = os.WriteFile(crlfFile, []byte(crlfContent), 0644)
+			require.NoError(t, err, "Should write CRLF test file")
+
+			lfHash, err := ComputeFrontmatterHashFromFile(lfFile, cache)
+			require.NoError(t, err, "Should compute hash for LF file")
+			assert.Len(t, lfHash, 64, "LF hash should be 64 characters")
+
+			crlfHash, err := ComputeFrontmatterHashFromFile(crlfFile, cache)
+			require.NoError(t, err, "Should compute hash for CRLF file")
+			assert.Len(t, crlfHash, 64, "CRLF hash should be 64 characters")
+
+			assert.Equal(t, lfHash, crlfHash, "LF and CRLF variants must produce identical hashes")
+			t.Logf("  ✓ LF=CRLF hash: %s", lfHash)
+		})
+	}
+}
+
+// TestHashConsistency_LFvsCRLF_WithImports validates that LF/CRLF invariance holds
+// when workflows import other workflows.
+func TestHashConsistency_LFvsCRLF_WithImports(t *testing.T) {
+	tempDir := t.TempDir()
+	sharedDir := filepath.Join(tempDir, "shared")
+	err := os.MkdirAll(sharedDir, 0755)
+	require.NoError(t, err, "Should create shared directory")
+
+	sharedLF := `---
+tools:
+  playwright:
+    version: v1.41.0
+labels:
+  - shared
+  - common
+---
+
+# Shared Content
+`
+	mainLF := `---
+engine: copilot
+description: Main workflow
+imports:
+  - shared/common.md
+labels:
+  - main
+---
+
+# Main Workflow
+`
+
+	cache := NewImportCache("")
+
+	// LF variant: both main and shared use LF
+	err = os.WriteFile(filepath.Join(sharedDir, "common.md"), []byte(sharedLF), 0644)
+	require.NoError(t, err)
+	err = os.WriteFile(filepath.Join(tempDir, "main-lf.md"), []byte(mainLF), 0644)
+	require.NoError(t, err)
+	lfHash, err := ComputeFrontmatterHashFromFile(filepath.Join(tempDir, "main-lf.md"), cache)
+	require.NoError(t, err, "Should compute hash for LF files with imports")
+
+	// CRLF variant: both main and shared use CRLF
+	sharedCRLF := strings.ReplaceAll(sharedLF, "\n", "\r\n")
+	mainCRLF := strings.ReplaceAll(mainLF, "\n", "\r\n")
+	err = os.WriteFile(filepath.Join(sharedDir, "common.md"), []byte(sharedCRLF), 0644)
+	require.NoError(t, err)
+	err = os.WriteFile(filepath.Join(tempDir, "main-crlf.md"), []byte(mainCRLF), 0644)
+	require.NoError(t, err)
+	crlfHash, err := ComputeFrontmatterHashFromFile(filepath.Join(tempDir, "main-crlf.md"), cache)
+	require.NoError(t, err, "Should compute hash for CRLF files with imports")
+
+	assert.Equal(t, lfHash, crlfHash, "LF and CRLF import variants must produce identical hashes")
+	t.Logf("  ✓ LF with imports hash:   %s", lfHash)
+	t.Logf("  ✓ CRLF with imports hash: %s", crlfHash)
+}
+
+// TestHashConsistency_InlinedImports validates hash behavior when
+// inlined-imports: true is set in the frontmatter. With this flag, the full
+// markdown body is included in the canonical hash so that any content change
+// (not just frontmatter changes) invalidates the hash.
+func TestHashConsistency_InlinedImports(t *testing.T) {
+	tempDir := t.TempDir()
+	cache := NewImportCache("")
+
+	// ── Workflow with inlined-imports: true, body variant A ──────────────────
+	inlinedBodyA := `---
+engine: copilot
+description: Inlined imports workflow
+inlined-imports: true
+---
+
+# Inlined Workflow
+
+This is the original body content.
+`
+
+	// ── Same frontmatter, different body (inlined-imports: true) ─────────────
+	inlinedBodyB := `---
+engine: copilot
+description: Inlined imports workflow
+inlined-imports: true
+---
+
+# Inlined Workflow
+
+This is DIFFERENT body content.
+`
+
+	// ── Workflow WITHOUT inlined-imports flag, body variant A ─────────────────
+	// Body changes should NOT affect the hash without the flag.
+	noFlagBodyA := `---
+engine: copilot
+description: Inlined imports workflow
+---
+
+# Inlined Workflow
+
+This is the original body content.
+`
+
+	// ── Same frontmatter (no flag), different body ────────────────────────────
+	noFlagBodyB := `---
+engine: copilot
+description: Inlined imports workflow
+---
+
+# Inlined Workflow
+
+This is DIFFERENT body content.
+`
+
+	inlinedBodyAFile := filepath.Join(tempDir, "inlined-a.md")
+	inlinedBodyBFile := filepath.Join(tempDir, "inlined-b.md")
+	noFlagBodyAFile := filepath.Join(tempDir, "noflag-a.md")
+	noFlagBodyBFile := filepath.Join(tempDir, "noflag-b.md")
+
+	require.NoError(t, os.WriteFile(inlinedBodyAFile, []byte(inlinedBodyA), 0644))
+	require.NoError(t, os.WriteFile(inlinedBodyBFile, []byte(inlinedBodyB), 0644))
+	require.NoError(t, os.WriteFile(noFlagBodyAFile, []byte(noFlagBodyA), 0644))
+	require.NoError(t, os.WriteFile(noFlagBodyBFile, []byte(noFlagBodyB), 0644))
+
+	inlinedHashA, err := ComputeFrontmatterHashFromFile(inlinedBodyAFile, cache)
+	require.NoError(t, err, "Should compute hash for inlined-imports with body A")
+
+	inlinedHashB, err := ComputeFrontmatterHashFromFile(inlinedBodyBFile, cache)
+	require.NoError(t, err, "Should compute hash for inlined-imports with body B")
+
+	noFlagHashA, err := ComputeFrontmatterHashFromFile(noFlagBodyAFile, cache)
+	require.NoError(t, err, "Should compute hash for no-flag workflow with body A")
+
+	noFlagHashB, err := ComputeFrontmatterHashFromFile(noFlagBodyBFile, cache)
+	require.NoError(t, err, "Should compute hash for no-flag workflow with body B")
+
+	// Body change MUST invalidate the hash when inlined-imports: true
+	assert.NotEqual(t, inlinedHashA, inlinedHashB,
+		"Different body content should produce different hash when inlined-imports: true")
+
+	// Without the flag, body changes do NOT affect the hash
+	assert.Equal(t, noFlagHashA, noFlagHashB,
+		"Body changes should not affect hash when inlined-imports flag is absent")
+
+	// The same body content compiles differently with vs without the flag,
+	// since the flag itself changes the frontmatter text included in the hash.
+	assert.NotEqual(t, inlinedHashA, noFlagHashA,
+		"Workflow with inlined-imports: true should hash differently from one without the flag")
+
+	t.Logf("  inlined-imports:true,  body A: %s", inlinedHashA)
+	t.Logf("  inlined-imports:true,  body B: %s", inlinedHashB)
+	t.Logf("  no flag,               body A: %s", noFlagHashA)
+	t.Logf("  no flag,               body B: %s", noFlagHashB)
+
+	// ── Cross-language validation ─────────────────────────────────────────────
+	for _, tc := range []struct {
+		name string
+		file string
+	}{
+		{"inlined-imports:true body A", inlinedBodyAFile},
+		{"inlined-imports:true body B", inlinedBodyBFile},
+		{"no-flag body A", noFlagBodyAFile},
+	} {
+		jsHash, err := computeHashViaNode(tc.file)
+		if err != nil {
+			t.Logf("JavaScript not available for %s: %v", tc.name, err)
+			return
+		}
+		goHash, err := ComputeFrontmatterHashFromFile(tc.file, cache)
+		require.NoError(t, err, "Should compute Go hash for %s", tc.name)
+		assert.Equal(t, goHash, jsHash, "Go and JS hashes must match for %s", tc.name)
+		t.Logf("  ✓ Go=JS for %s: %s", tc.name, goHash)
+	}
+}
+
 // computeHashViaNode computes the hash using the JavaScript implementation via Node.js
 func computeHashViaNode(workflowPath string) (string, error) {
 	// Get working directory and construct path to JavaScript file
@@ -494,7 +868,9 @@ main();
 	cmd := exec.Command("node", testScript, workflowPath)
 	cmd.Dir = repoRoot
 
-	output, err := cmd.CombinedOutput()
+	// Use Output() instead of CombinedOutput() to only capture stdout
+	// This avoids capturing stderr messages like [one-shot-token]
+	output, err := cmd.Output()
 	if err != nil {
 		return "", err
 	}

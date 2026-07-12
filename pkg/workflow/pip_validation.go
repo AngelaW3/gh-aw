@@ -1,3 +1,5 @@
+//go:build !js && !wasm
+
 // This file provides Python package validation for agentic workflows.
 //
 // # Python Package Validation
@@ -41,10 +43,9 @@ import (
 	"strings"
 
 	"github.com/github/gh-aw/pkg/console"
-	"github.com/github/gh-aw/pkg/logger"
 )
 
-var pipValidationLog = logger.New("workflow:pip_validation")
+var pipValidationLog = newValidationLogger("pip")
 
 // validatePythonPackagesWithPip is a generic helper that validates Python packages using pip index.
 // It accepts a package list, package type name for error messaging, and pip command to use.
@@ -56,6 +57,19 @@ func (c *Compiler) validatePythonPackagesWithPip(packages []string, packageType 
 		pkgName := pkg
 		if eqIndex := strings.Index(pkg, "=="); eqIndex > 0 {
 			pkgName = pkg[:eqIndex]
+		}
+
+		// Reject names starting with '-' to prevent argument injection
+		if strings.HasPrefix(pkgName, "-") {
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("%s package name '%s' is invalid: names must not start with '-'", packageType, pkg)))
+			continue
+		}
+
+		// Validate the package name against PyPI naming rules (PEP 508).
+		// pip does not universally honour '--', so we validate upfront.
+		if err := validatePipPackageName(pkgName); err != nil {
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("%s package name '%s' is invalid: %v", packageType, pkg, err)))
+			continue
 		}
 
 		pipValidationLog.Printf("Validating %s package: %s", packageType, pkgName)
@@ -72,7 +86,7 @@ func (c *Compiler) validatePythonPackagesWithPip(packages []string, packageType 
 			// The package may be experimental, not yet published, or will be installed at runtime
 			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("%s package '%s' validation failed - skipping verification. Package may or may not exist on PyPI.", packageType, pkg)))
 			if c.verbose {
-				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("  Details: %s", outputStr)))
+				fmt.Fprintln(os.Stderr, console.FormatWarningMessage("  Details: "+outputStr))
 			}
 		} else {
 			pipValidationLog.Printf("Package validated successfully: %s", pkg)
@@ -122,6 +136,13 @@ func (c *Compiler) validateUvPackages(workflowData *WorkflowData) error {
 
 	pipValidationLog.Printf("Starting uv package validation for %d packages", len(packages))
 
+	// Reject any package names starting with '-' before invoking uv or pip.
+	// These would be interpreted as flags by the CLI tools (argument injection).
+	if err := rejectHyphenPrefixPackages(packages, "uv"); err != nil {
+		pipValidationLog.Printf("uv package name validation failed: %v", err)
+		return err
+	}
+
 	// Check if uv is available
 	_, err := exec.LookPath("uv")
 	if err != nil {
@@ -168,7 +189,7 @@ func (c *Compiler) validateUvPackages(workflowData *WorkflowData) error {
 			// Package not installed, try to check if it's available
 			errors = append(errors, fmt.Sprintf("uv package '%s' validation requires network access or local cache", pkg))
 		} else if c.verbose {
-			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("✓ uv package validated: %s", pkg)))
+			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("✓ uv package validated: "+pkg))
 		}
 	}
 
@@ -177,7 +198,7 @@ func (c *Compiler) validateUvPackages(workflowData *WorkflowData) error {
 			"uv.packages",
 			fmt.Sprintf("%d packages require validation", len(errors)),
 			"uv package validation requires network access or local cache",
-			fmt.Sprintf("Ensure network access or cache uv packages locally:\n\n%s\n\nCache packages:\n$ uv pip install <package-name> --no-cache\n\nOr connect to network for validation", strings.Join(errors, "\n")),
+			"Ensure uv package validation can access package metadata.\n\nExample workflow configuration:\n\nnetwork:\n  allowed:\n    - pypi.org\n    - files.pythonhosted.org\n\ncustom-steps: |\n  uv pip install ruff\n\nValidation details:\n"+strings.Join(errors, "\n"),
 		)
 	}
 

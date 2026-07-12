@@ -96,9 +96,11 @@
 package workflow
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/setutil"
 )
 
 var pkgLog = logger.New("workflow:package_extraction")
@@ -242,9 +244,9 @@ func (pe *PackageExtractor) ExtractPackages(commands string) []string {
 	}
 
 	var packages []string
-	lines := strings.Split(commands, "\n")
+	lines := strings.SplitSeq(commands, "\n")
 
-	for _, line := range lines {
+	for line := range lines {
 		words := strings.Fields(line)
 		for i, word := range words {
 			// Check if this word matches one of our command names
@@ -288,12 +290,7 @@ func (pe *PackageExtractor) getRequiredSubcommands() []string {
 
 // isCommandName checks if the given word matches any of the configured command names
 func (pe *PackageExtractor) isCommandName(word string) bool {
-	for _, cmdName := range pe.CommandNames {
-		if word == cmdName {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(pe.CommandNames, word)
 }
 
 // extractWithSubcommands extracts a package name when any of the required subcommands must be present
@@ -301,11 +298,9 @@ func (pe *PackageExtractor) isCommandName(word string) bool {
 func (pe *PackageExtractor) extractWithSubcommands(words []string, commandIndex int, subcommands []string) string {
 	// Look for any of the required subcommands after the command name
 	for j := commandIndex + 1; j < len(words); j++ {
-		for _, subcommand := range subcommands {
-			if words[j] == subcommand {
-				// Found a matching subcommand - now find the package name
-				return pe.findPackageName(words, j+1)
-			}
+		if slices.Contains(subcommands, words[j]) {
+			// Found a matching subcommand - now find the package name
+			return pe.findPackageName(words, j+1)
 		}
 	}
 	return ""
@@ -345,4 +340,73 @@ func (pe *PackageExtractor) findPackageName(words []string, startIndex int) stri
 		return pkg
 	}
 	return ""
+}
+
+// collectPackagesFromWorkflow is a generic helper that collects packages from workflow data
+// using the provided extractor function. It deduplicates packages and optionally extracts
+// from MCP tool configurations when toolCommand is provided.
+func collectPackagesFromWorkflow(
+	workflowData *WorkflowData,
+	extractor func(string) []string,
+	toolCommand string,
+) []string {
+	pkgLog.Printf("Collecting packages from workflow: toolCommand=%s", toolCommand)
+	var packages []string
+	seen := make(map[string]struct {
+	})
+
+	// Extract from custom steps
+	if workflowData.CustomSteps != "" {
+		pkgs := extractor(workflowData.CustomSteps)
+		for _, pkg := range pkgs {
+			if !setutil.Contains(seen, pkg) {
+				packages = append(packages, pkg)
+				seen[pkg] = struct {
+				}{}
+			}
+		}
+	}
+
+	// Extract from MCP server configurations (if toolCommand is provided)
+	if toolCommand != "" && workflowData.Tools != nil {
+		for _, toolConfig := range workflowData.Tools {
+			// Handle structured MCP config with command and args fields
+			if config, ok := toolConfig.(map[string]any); ok {
+				if command, hasCommand := config["command"]; hasCommand {
+					if cmdStr, ok := command.(string); ok && cmdStr == toolCommand {
+						// Extract package from args, skipping flags
+						if args, hasArgs := config["args"]; hasArgs {
+							if argsSlice, ok := args.([]any); ok {
+								for _, arg := range argsSlice {
+									if pkgStr, ok := arg.(string); ok {
+										// Skip flags (arguments starting with - or --)
+										if !strings.HasPrefix(pkgStr, "-") && !setutil.Contains(seen, pkgStr) {
+											packages = append(packages, pkgStr)
+											seen[pkgStr] = struct {
+											}{}
+											break // Only take the first non-flag argument
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			} else if cmdStr, ok := toolConfig.(string); ok {
+				// Handle string-format MCP tool (e.g., "npx -y package")
+				// Use the extractor function to parse the command string
+				pkgs := extractor(cmdStr)
+				for _, pkg := range pkgs {
+					if !setutil.Contains(seen, pkg) {
+						packages = append(packages, pkg)
+						seen[pkg] = struct {
+						}{}
+					}
+				}
+			}
+		}
+	}
+
+	pkgLog.Printf("Collected %d unique packages", len(packages))
+	return packages
 }

@@ -10,7 +10,9 @@ var hideCommentLog = logger.New("workflow:hide_comment")
 type HideCommentConfig struct {
 	BaseSafeOutputConfig   `yaml:",inline"`
 	SafeOutputTargetConfig `yaml:",inline"`
+	SafeOutputFilterConfig `yaml:",inline"`
 	AllowedReasons         []string `yaml:"allowed-reasons,omitempty"` // List of allowed reasons for hiding comments (default: all reasons allowed)
+	Discussions            *bool    `yaml:"discussions,omitempty"`     // When false, excludes discussions:write permission. Default (nil or true) includes discussions:write for GitHub Apps with Discussions permission.
 }
 
 // parseHideCommentConfig handles hide-comment configuration
@@ -47,7 +49,7 @@ func (c *Compiler) parseHideCommentConfig(outputMap map[string]any) *HideComment
 				hideCommentConfig.Max, hideCommentConfig.TargetRepoSlug)
 		} else {
 			// If configData is nil or not a map, still set the default max
-			hideCommentConfig.Max = 5
+			hideCommentConfig.Max = defaultIntStr(5)
 		}
 
 		return hideCommentConfig

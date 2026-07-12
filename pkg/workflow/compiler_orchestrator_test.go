@@ -21,8 +21,6 @@ on: push
 engine: copilot
 timeout-minutes: 10
 strict: false
-features:
-  dangerous-permissions-write: true
 permissions:
   contents: read
 ---
@@ -268,8 +266,8 @@ func TestParseWorkflowFile_NetworkPermissions(t *testing.T) {
 			networkConfig: `
 network:
   allowed:
-    - github.com
-    - api.example.com`,
+    - python
+    - node`,
 			expectedHasAllowed: true,
 		},
 	}
@@ -324,19 +322,19 @@ func TestParseWorkflowFile_StrictMode(t *testing.T) {
 		{
 			name:        "strict mode explicitly true",
 			cliStrict:   false,
-			yamlStrict:  ptrBool(true),
+			yamlStrict:  new(true),
 			expectError: false,
 		},
 		{
 			name:        "strict mode explicitly false",
 			cliStrict:   false,
-			yamlStrict:  ptrBool(false),
+			yamlStrict:  new(false),
 			expectError: false,
 		},
 		{
 			name:        "cli strict mode overrides yaml",
 			cliStrict:   true,
-			yamlStrict:  ptrBool(false),
+			yamlStrict:  new(false),
 			expectError: false,
 		},
 	}
@@ -348,7 +346,7 @@ func TestParseWorkflowFile_StrictMode(t *testing.T) {
 				if *tt.yamlStrict {
 					frontmatter += "\nstrict: true"
 				} else {
-					frontmatter += "\nstrict: false\nfeatures:\n  dangerous-permissions-write: true"
+					frontmatter += "\nstrict: false"
 				}
 			}
 			frontmatter += "\n---"
@@ -367,11 +365,6 @@ func TestParseWorkflowFile_StrictMode(t *testing.T) {
 			}
 		})
 	}
-}
-
-// ptrBool returns a pointer to a boolean value
-func ptrBool(b bool) *bool {
-	return &b
 }
 
 // TestCopyFrontmatterWithoutInternalMarkers tests internal marker removal
@@ -463,17 +456,32 @@ func TestDetectTextOutputUsageInOrchestrator(t *testing.T) {
 		},
 		{
 			name:           "with text output usage",
-			markdown:       "# Workflow\n\nUse ${{ needs.activation.outputs.text }} here.",
+			markdown:       "# Workflow\n\nUse ${{ steps.sanitized.outputs.text }} here.",
 			expectedOutput: true,
 		},
 		{
 			name:           "text output in middle",
-			markdown:       "# Start\n\nContent\n${{ needs.activation.outputs.text }}\n\nMore content",
+			markdown:       "# Start\n\nContent\n${{ steps.sanitized.outputs.text }}\n\nMore content",
 			expectedOutput: true,
 		},
 		{
 			name:           "multiple text output references",
-			markdown:       "${{ needs.activation.outputs.text }}\nFirst\n${{ needs.activation.outputs.text }}\nSecond",
+			markdown:       "${{ steps.sanitized.outputs.text }}\nFirst\n${{ steps.sanitized.outputs.text }}\nSecond",
+			expectedOutput: true,
+		},
+		{
+			name:           "with title output usage",
+			markdown:       "# Workflow\n\nUse ${{ steps.sanitized.outputs.title }} here.",
+			expectedOutput: true,
+		},
+		{
+			name:           "with body output usage",
+			markdown:       "# Workflow\n\nUse ${{ steps.sanitized.outputs.body }} here.",
+			expectedOutput: true,
+		},
+		{
+			name:           "with mixed text, title, body usage",
+			markdown:       "# Workflow\n\nTitle: ${{ steps.sanitized.outputs.title }}\nBody: ${{ steps.sanitized.outputs.body }}\nFull: ${{ steps.sanitized.outputs.text }}",
 			expectedOutput: true,
 		},
 	}
@@ -509,7 +517,7 @@ run-name: Test Run
 env:
   NODE_ENV: production
 features:
-  safe-inputs: true
+  mcp-scripts: true
 if: github.event_name == 'push'
 runs-on: ubuntu-latest
 environment: staging
@@ -593,12 +601,13 @@ func TestExtractAdditionalConfigurations(t *testing.T) {
 	tmpDir := testutil.TempDir(t, "additional-configs")
 
 	testContent := `---
-on: push
+on:
+  workflow_dispatch:
+  roles:
+    - admin
+  bots:
+    - copilot
 engine: copilot
-roles:
-  - admin
-bots:
-  - copilot
 ---
 
 # Test Workflow
@@ -655,7 +664,6 @@ engine: copilot
 name: Test Workflow
 description: Test description
 source: test-source
-github-token: ${{ secrets.GITHUB_TOKEN }}
 ---
 
 # Test Workflow
@@ -675,7 +683,6 @@ Test content
 	assert.Equal(t, "Test Workflow", workflowData.FrontmatterName, "Name should be set")
 	assert.Equal(t, "Test description", workflowData.Description, "Description should be set")
 	assert.Equal(t, "test-source", workflowData.Source, "Source should be set")
-	assert.Equal(t, "${{ secrets.GITHUB_TOKEN }}", workflowData.GitHubToken, "GitHub token should be set")
 	assert.Equal(t, "copilot", workflowData.AI, "AI engine should be set")
 	assert.NotNil(t, workflowData.EngineConfig, "EngineConfig should be set")
 	assert.NotNil(t, workflowData.ParsedTools, "ParsedTools should be initialized")

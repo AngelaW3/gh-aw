@@ -1,9 +1,21 @@
 // @ts-check
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
 const { sanitizeTitle, applyTitlePrefix } = require("./sanitize_title.cjs");
 
 describe("sanitize_title", () => {
+  beforeEach(() => {
+    global.core = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warning: vi.fn(),
+      error: vi.fn(),
+    };
+  });
+
+  afterEach(() => {
+    delete global.core;
+  });
   describe("sanitizeTitle", () => {
     describe("basic sanitization", () => {
       it("should return empty string for null/undefined", () => {
@@ -54,8 +66,8 @@ describe("sanitize_title", () => {
       it("should convert fullwidth ASCII to standard ASCII", () => {
         // Fullwidth brackets
         expect(sanitizeTitle("［Test］")).toBe("[Test]");
-        // Fullwidth letters and numbers (note: fullwidth space U+3000 is not converted by hardenUnicodeText)
-        expect(sanitizeTitle("Ｔｅｓｔ　１２３")).toBe("Test　123");
+        // Fullwidth letters and numbers; NFKC normalization also converts fullwidth space U+3000 to regular space U+0020
+        expect(sanitizeTitle("Ｔｅｓｔ　１２３")).toBe("Test 123");
         // Mix of fullwidth and normal
         expect(sanitizeTitle("Test［Ａｇｅｎｔ］")).toBe("Test[Agent]");
       });
@@ -157,12 +169,36 @@ describe("sanitize_title", () => {
 
     it("should trim inputs", () => {
       // applyTitlePrefix should use titlePrefix as-is, but the title is trimmed
+      // When prefix ends with ], space is added automatically
       expect(applyTitlePrefix("  Fix bug  ", "  [Agent]  ")).toBe("  [Agent]  Fix bug");
+      // When prefix ends with ], space is added even if prefix has leading spaces
+      expect(applyTitlePrefix("  Fix bug  ", "  [Agent]")).toBe("  [Agent] Fix bug");
     });
 
     it("should handle empty title", () => {
       expect(applyTitlePrefix("", "[Agent] ")).toBe("");
       expect(applyTitlePrefix("   ", "[Agent] ")).toBe("");
+    });
+
+    it("should add space after prefix ending with ]", () => {
+      expect(applyTitlePrefix("Fix bug", "[Agent]")).toBe("[Agent] Fix bug");
+      expect(applyTitlePrefix("Update docs", "[WIP]")).toBe("[WIP] Update docs");
+      expect(applyTitlePrefix("Contribution Check", "[Contribution Check Report]")).toBe("[Contribution Check Report] Contribution Check");
+    });
+
+    it("should add space after prefix ending with -", () => {
+      expect(applyTitlePrefix("Fix bug", "Agent-")).toBe("Agent- Fix bug");
+      expect(applyTitlePrefix("Update docs", "WIP-")).toBe("WIP- Update docs");
+    });
+
+    it("should not add extra space if prefix already has trailing space", () => {
+      expect(applyTitlePrefix("Fix bug", "[Agent] ")).toBe("[Agent] Fix bug");
+      expect(applyTitlePrefix("Update docs", "Agent- ")).toBe("Agent- Update docs");
+    });
+
+    it("should not add space if prefix ends with other characters", () => {
+      expect(applyTitlePrefix("Fix bug", "Agent:")).toBe("Agent:Fix bug");
+      expect(applyTitlePrefix("Update docs", "🤖")).toBe("🤖Update docs");
     });
   });
 
@@ -191,6 +227,68 @@ describe("sanitize_title", () => {
       const final = applyTitlePrefix(sanitized, "[Agent] ");
       // Fullwidth brackets get converted to ASCII "[Agent]Fix", then "[Agent]" removed leaving "Fix critical bug"
       expect(final).toBe("[Agent] Fix critical bug");
+    });
+  });
+
+  describe("content sanitization via sanitizeContent", () => {
+    it("should escape @mentions in titles", () => {
+      expect(sanitizeTitle("Fix bug for @username")).toBe("Fix bug for `@username`");
+      expect(sanitizeTitle("@user please review")).toBe("`@user` please review");
+    });
+
+    it("should sanitize URLs with disallowed protocols", () => {
+      expect(sanitizeTitle("Click javascript:alert(1)")).toBe("Click (redacted)");
+      expect(sanitizeTitle("Visit data:text/html")).toBe("Visit (redacted)");
+    });
+
+    it("should preserve normal text content", () => {
+      expect(sanitizeTitle("Fix bug #123: Update configuration")).toBe("Fix bug #123: Update configuration");
+      expect(sanitizeTitle("Feature: Add new feature")).toBe("Feature: Add new feature");
+    });
+
+    it("should apply content sanitization pipeline", () => {
+      // Unicode hardening (zero-width removed), @mention escaping, URL sanitization
+      const title = "@user Test\u200Btitle with javascript:alert(1)";
+      const sanitized = sanitizeTitle(title);
+      expect(sanitized).toBe("`@user` Testtitle with (redacted)");
+    });
+
+    it("should decode &gt; in title to prevent literal &gt; appearing in issues", () => {
+      // If an agent outputs a title with &gt; (e.g. because the prompt context contained it),
+      // the sanitizer must decode it back to > so the issue title is not &gt; in markdown.
+      expect(sanitizeTitle("value &gt; threshold")).toBe("value > threshold");
+    });
+
+    it("should decode double-encoded &amp;gt; in title to >", () => {
+      expect(sanitizeTitle("value &amp;gt; threshold")).toBe("value > threshold");
+    });
+
+    it("should decode &lt; in title and neutralize any resulting HTML tags", () => {
+      // &lt;tag&gt; → <tag> → convertXmlTags → (tag)
+      expect(sanitizeTitle("&lt;script&gt; injection")).toBe("(script) injection");
+    });
+
+    it("should decode &amp; in title to &", () => {
+      expect(sanitizeTitle("cats &amp; dogs")).toBe("cats & dogs");
+    });
+
+    it("should be idempotent - sanitizing a title with > twice gives same result", () => {
+      const title = "Fix bug: value > 5";
+      const once = sanitizeTitle(title);
+      const twice = sanitizeTitle(once);
+      expect(once).toBe("Fix bug: value > 5");
+      expect(twice).toBe(once);
+    });
+
+    it("should be idempotent - sanitizing &gt; title twice should not produce &gt;", () => {
+      // Simulates agent outputting &gt; in title because prompt context had HTML-encoded >
+      const title = "Fix bug: value &gt; 5";
+      const once = sanitizeTitle(title);
+      const twice = sanitizeTitle(once);
+      expect(once).not.toContain("&gt;");
+      expect(once).toBe("Fix bug: value > 5");
+      // Idempotency: a second pass on the decoded result should not re-introduce &gt;
+      expect(twice).toBe(once);
     });
   });
 });

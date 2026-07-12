@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
+set +o histexpand
+
 # Convert MCP Gateway Configuration to Claude Format
 # This script converts the gateway's standard HTTP-based MCP configuration
 # to the JSON format expected by Claude (without Copilot-specific fields)
 
 set -e
+
+# Restrict default file creation mode to owner-only (rw-------) for all new files.
+# This prevents the race window between file creation via output redirection and
+# a subsequent chmod, which would leave credential-bearing files world-readable
+# (mode 0644) with a typical umask of 022.
+umask 077
 
 # Required environment variables:
 # - MCP_GATEWAY_OUTPUT: Path to gateway output configuration file
@@ -63,7 +71,8 @@ echo "Target domain: $MCP_GATEWAY_DOMAIN:$MCP_GATEWAY_PORT"
 #
 # The main differences:
 # 1. Claude uses "type": "http" for HTTP-based MCP servers
-# 2. The "tools" field is removed as it's Copilot-specific
+# 2. The "tools" field is preserved from the gateway config to enforce the tool allowlist
+#    at the gateway layer (not removed, unlike older versions that treated it as Copilot-specific)
 # 3. URLs must use the correct domain (host.docker.internal) for container access
 
 # Build the correct URL prefix using the configured domain and port
@@ -73,12 +82,17 @@ jq --arg urlPrefix "$URL_PREFIX" '
   .mcpServers |= with_entries(
     .value |= (
       (.type = "http") |
-      (del(.tools)) |
       # Fix the URL to use the correct domain
       .url |= (. | sub("^http://[^/]+/mcp/"; $urlPrefix + "/mcp/"))
     )
   )
 ' "$MCP_GATEWAY_OUTPUT" > /tmp/gh-aw/mcp-config/mcp-servers.json
+
+# Restrict permissions so only the runner process owner can read this file.
+# mcp-servers.json contains the bearer token for the MCP gateway; an attacker
+# who reads it could bypass the --allowed-tools constraint by issuing raw
+# JSON-RPC calls directly to the gateway.
+chmod 600 /tmp/gh-aw/mcp-config/mcp-servers.json
 
 echo "Claude configuration written to /tmp/gh-aw/mcp-config/mcp-servers.json"
 echo ""

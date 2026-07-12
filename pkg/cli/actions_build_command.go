@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,11 +11,16 @@ import (
 	"strings"
 
 	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/workflow"
 )
 
 var actionsBuildLog = logger.New("cli:actions_build")
+
+// filesConstPattern matches "const FILES = { ... };" blocks in JavaScript source
+var filesConstPattern = regexp.MustCompile(`(?s)const FILES = \{[^}]*\};`)
 
 // ActionsBuildCommand builds all custom GitHub Actions by bundling JavaScript dependencies
 func ActionsBuildCommand() error {
@@ -77,7 +83,7 @@ func ActionsValidateCommand() error {
 	}
 
 	if !allValid {
-		return fmt.Errorf("validation failed for one or more actions")
+		return errors.New("validation failed for one or more actions")
 	}
 
 	fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("✨ All actions valid"))
@@ -128,7 +134,7 @@ func ActionsCleanCommand() error {
 // getActionDirectories returns a sorted list of action directory names
 func getActionDirectories(actionsDir string) ([]string, error) {
 	if _, err := os.Stat(actionsDir); os.IsNotExist(err) {
-		return nil, fmt.Errorf("actions/ directory does not exist")
+		return nil, errors.New("actions/ directory does not exist")
 	}
 
 	entries, err := os.ReadDir(actionsDir)
@@ -136,14 +142,11 @@ func getActionDirectories(actionsDir string) ([]string, error) {
 		return nil, fmt.Errorf("failed to read actions directory: %w", err)
 	}
 
-	var dirs []string
-	for _, entry := range entries {
-		if entry.IsDir() {
-			dirs = append(dirs, entry.Name())
-		}
-	}
+	dirEntries := sliceutil.Filter(entries, func(e os.DirEntry) bool { return e.IsDir() })
+	dirs := sliceutil.Map(dirEntries, func(e os.DirEntry) string { return e.Name() })
 
 	sort.Strings(dirs)
+	actionsBuildLog.Printf("Found %d action directories in %s", len(dirs), actionsDir)
 	return dirs, nil
 }
 
@@ -161,10 +164,11 @@ func getActionDirectories(actionsDir string) ([]string, error) {
 //
 // This follows the principle that domain-specific validation belongs in domain files.
 func validateActionYml(actionPath string) error {
+	actionsBuildLog.Printf("Validating action.yml: path=%s", actionPath)
 	ymlPath := filepath.Join(actionPath, "action.yml")
 
 	if _, err := os.Stat(ymlPath); os.IsNotExist(err) {
-		return fmt.Errorf("action.yml not found")
+		return errors.New("action.yml not found")
 	}
 
 	content, err := os.ReadFile(ymlPath)
@@ -182,12 +186,12 @@ func validateActionYml(actionPath string) error {
 		}
 	}
 
-	// Check that it's either a node20 or composite action
-	isNode20 := strings.Contains(contentStr, "using: 'node20'") || strings.Contains(contentStr, "using: \"node20\"")
+	// Check that it's a supported action runtime (nodeXX or composite)
+	isNodeJS := strings.Contains(contentStr, "using: 'node") || strings.Contains(contentStr, "using: \"node")
 	isComposite := strings.Contains(contentStr, "using: 'composite'") || strings.Contains(contentStr, "using: \"composite\"")
 
-	if !isNode20 && !isComposite {
-		return fmt.Errorf("action must use either 'node20' or 'composite' runtime")
+	if !isNodeJS && !isComposite {
+		return errors.New("action must use either a 'nodeXX' or 'composite' runtime")
 	}
 
 	return nil
@@ -197,7 +201,7 @@ func validateActionYml(actionPath string) error {
 func buildAction(actionsDir, actionName string) error {
 	actionsBuildLog.Printf("Building action: %s", actionName)
 
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("\n📦 Building action: %s", actionName)))
+	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("\n📦 Building action: "+actionName))
 
 	actionPath := filepath.Join(actionsDir, actionName)
 
@@ -249,9 +253,9 @@ func buildAction(actionsDir, actionName string) error {
 	for _, dep := range dependencies {
 		if content, ok := sources[dep]; ok {
 			files[dep] = content
-			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("    - %s", dep)))
+			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("    - "+dep))
 		} else {
-			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("    ⚠ Warning: Could not find %s", dep)))
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage("    ⚠ Warning: Could not find "+dep))
 		}
 	}
 
@@ -267,15 +271,14 @@ func buildAction(actionsDir, actionName string) error {
 
 	// Replace the FILES placeholder in source
 	// Match: const FILES = { ... };
-	filesRegex := regexp.MustCompile(`(?s)const FILES = \{[^}]*\};`)
-	outputContent := filesRegex.ReplaceAllString(string(sourceContent), fmt.Sprintf("const FILES = %s;", strings.TrimSpace(indentedJSON)))
+	outputContent := filesConstPattern.ReplaceAllString(string(sourceContent), fmt.Sprintf("const FILES = %s;", strings.TrimSpace(indentedJSON)))
 
 	// Write output file with restrictive permissions (0600 for security)
-	if err := os.WriteFile(outputPath, []byte(outputContent), 0600); err != nil {
+	if err := os.WriteFile(outputPath, []byte(outputContent), constants.FilePermSensitive); err != nil {
 		return fmt.Errorf("failed to write output file: %w", err)
 	}
 
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("  ✓ Built %s", outputPath)))
+	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("  ✓ Built "+outputPath))
 	fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("  ✓ Embedded %d files", len(files))))
 
 	return nil
@@ -298,6 +301,7 @@ func isCompositeAction(actionPath string) (bool, error) {
 // These files are manually edited and committed to git. They are NOT synced to pkg/workflow/
 // At runtime, setup.sh copies these files to /tmp/gh-aw/actions for workflow execution.
 func buildSetupAction(actionsDir, actionName string) error {
+	actionsBuildLog.Printf("Building setup action: actionsDir=%s, actionName=%s", actionsDir, actionName)
 	actionPath := filepath.Join(actionsDir, actionName)
 	jsDir := filepath.Join(actionPath, "js")
 	shDir := filepath.Join(actionPath, "sh")

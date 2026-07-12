@@ -3,8 +3,8 @@ package logger
 import (
 	"context"
 	"fmt"
-	"io"
 	"log/slog"
+	"strings"
 )
 
 // SlogHandler implements slog.Handler by wrapping a gh-aw Logger
@@ -32,7 +32,8 @@ func (h *SlogHandler) Handle(_ context.Context, r slog.Record) error {
 	}
 
 	// Format the message with attributes
-	msg := r.Message
+	var msg strings.Builder
+	msg.WriteString(r.Message)
 	if r.NumAttrs() > 0 {
 		attrs := make([]any, 0, r.NumAttrs()*2)
 		r.Attrs(func(a slog.Attr) bool {
@@ -46,7 +47,7 @@ func (h *SlogHandler) Handle(_ context.Context, r slog.Record) error {
 			if !ok {
 				key = fmt.Sprint(attrs[i])
 			}
-			msg += " " + key + "=" + formatSlogValue(attrs[i+1])
+			msg.WriteString(" " + key + "=" + formatSlogValue(attrs[i+1]))
 		}
 	}
 
@@ -54,16 +55,16 @@ func (h *SlogHandler) Handle(_ context.Context, r slog.Record) error {
 	levelPrefix := ""
 	switch r.Level {
 	case slog.LevelDebug:
-		levelPrefix = "[DEBUG] "
+		levelPrefix = "· "
 	case slog.LevelInfo:
-		levelPrefix = "[INFO] "
+		levelPrefix = "· "
 	case slog.LevelWarn:
-		levelPrefix = "[WARN] "
+		levelPrefix = "⚠ "
 	case slog.LevelError:
-		levelPrefix = "[ERROR] "
+		levelPrefix = "✗ "
 	}
 
-	h.logger.Print(levelPrefix + msg)
+	h.logger.Print(levelPrefix + msg.String())
 	return nil
 }
 
@@ -89,21 +90,8 @@ func formatSlogValue(v any) string {
 	return slog.AnyValue(v).String()
 }
 
-// NewSlogLogger creates a new slog.Logger that uses gh-aw's logger package
-// This allows integration with libraries that expect slog.Logger
-func NewSlogLogger(namespace string) *slog.Logger {
-	logger := New(namespace)
-	handler := NewSlogHandler(logger)
-	return slog.New(handler)
-}
-
 // NewSlogLoggerWithHandler creates a new slog.Logger using an existing Logger instance
 func NewSlogLoggerWithHandler(logger *Logger) *slog.Logger {
 	handler := NewSlogHandler(logger)
 	return slog.New(handler)
-}
-
-// Discard returns a slog.Logger that discards all output
-func Discard() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }

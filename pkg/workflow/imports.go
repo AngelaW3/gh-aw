@@ -3,11 +3,15 @@ package workflow
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"sort"
 	"strings"
 	"sync"
 
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/setutil"
+	"github.com/github/gh-aw/pkg/sliceutil"
 )
 
 var importsLog = logger.New("workflow:imports")
@@ -67,9 +71,7 @@ func (c *Compiler) MergeMCPServers(topMCPServers map[string]any, importedMCPServ
 
 	// Initialize result with top-level MCP servers
 	result := make(map[string]any)
-	for k, v := range topMCPServers {
-		result[k] = v
-	}
+	maps.Copy(result, topMCPServers)
 
 	// Split by newlines to handle multiple JSON objects from different imports
 	lines := strings.Split(importedMCPServersJSON, "\n")
@@ -118,9 +120,11 @@ func (c *Compiler) MergeNetworkPermissions(topNetwork *NetworkPermissions, impor
 	}
 
 	// Track domains to avoid duplicates
-	domainSet := make(map[string]bool)
+	domainSet := make(map[string]struct {
+	})
 	for _, domain := range result.Allowed {
-		domainSet[domain] = true
+		domainSet[domain] = struct {
+		}{}
 	}
 
 	// Split by newlines to handle multiple JSON objects from different imports
@@ -141,177 +145,19 @@ func (c *Compiler) MergeNetworkPermissions(topNetwork *NetworkPermissions, impor
 
 		// Merge allowed domains from imported network
 		for _, domain := range importedNetwork.Allowed {
-			if !domainSet[domain] {
+			if !setutil.Contains(domainSet, domain) {
 				result.Allowed = append(result.Allowed, domain)
-				domainSet[domain] = true
+				domainSet[domain] = struct {
+				}{}
 			}
 		}
 	}
 
 	// Sort the final domain list for consistent output
-	SortStrings(result.Allowed)
+	sort.Strings(result.Allowed)
 
 	importsLog.Printf("Successfully merged network permissions with %d allowed domains", len(result.Allowed))
 	return result, nil
-}
-
-// ValidateIncludedPermissions validates that the main workflow permissions satisfy the imported workflow requirements
-// This function is specifically used when merging included/imported workflow files to ensure the main workflow
-// has sufficient permissions to support the requirements from all imported files.
-// Takes the top-level permissions YAML string and imported permissions JSON string
-// Returns an error if the main workflow permissions are insufficient
-//
-// Use ValidatePermissions (in permissions_validator.go) for general permission validation against GitHub MCP toolsets.
-// Use ValidateIncludedPermissions (this function) when validating permissions from included/imported workflow files.
-func (c *Compiler) ValidateIncludedPermissions(topPermissionsYAML string, importedPermissionsJSON string) error {
-	importsLog.Print("Validating permissions from imports")
-
-	// If no imported permissions, no validation needed
-	if importedPermissionsJSON == "" || importedPermissionsJSON == "{}" {
-		importsLog.Print("No imported permissions to validate")
-		return nil
-	}
-
-	// Parse top-level permissions
-	var topPerms *Permissions
-	if topPermissionsYAML != "" {
-		topPerms = NewPermissionsParser(topPermissionsYAML).ToPermissions()
-	} else {
-		topPerms = NewPermissions()
-	}
-
-	// Track missing permissions
-	missingPermissions := make(map[PermissionScope]PermissionLevel)
-	insufficientPermissions := make(map[PermissionScope]struct {
-		required PermissionLevel
-		current  PermissionLevel
-	})
-
-	// Split by newlines to handle multiple JSON objects from different imports
-	lines := strings.Split(importedPermissionsJSON, "\n")
-	importsLog.Printf("Processing %d permission definition lines", len(lines))
-
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || line == "{}" {
-			continue
-		}
-
-		// Parse JSON line to permissions map
-		var importedPermsMap map[string]any
-		if err := json.Unmarshal([]byte(line), &importedPermsMap); err != nil {
-			importsLog.Printf("Skipping malformed permission entry: %q (error: %v)", line, err)
-			continue
-		}
-
-		// Check each permission from the imported map
-		for scopeStr, levelValue := range importedPermsMap {
-			scope := PermissionScope(scopeStr)
-
-			// Parse the level - it might be a string or already unmarshaled
-			var requiredLevel PermissionLevel
-			if levelStr, ok := levelValue.(string); ok {
-				requiredLevel = PermissionLevel(levelStr)
-			} else {
-				// Skip invalid level values
-				continue
-			}
-
-			// Get current level for this scope
-			currentLevel, exists := topPerms.Get(scope)
-
-			// Validate that the main workflow has sufficient permissions
-			if !exists || currentLevel == PermissionNone {
-				// Permission is missing entirely
-				missingPermissions[scope] = requiredLevel
-				importsLog.Printf("Missing permission: %s: %s", scope, requiredLevel)
-			} else if !isPermissionSufficient(currentLevel, requiredLevel) {
-				// Permission exists but is insufficient
-				insufficientPermissions[scope] = struct {
-					required PermissionLevel
-					current  PermissionLevel
-				}{requiredLevel, currentLevel}
-				importsLog.Printf("Insufficient permission: %s: has %s, needs %s", scope, currentLevel, requiredLevel)
-			}
-		}
-	}
-
-	// If there are missing or insufficient permissions, return an error
-	if len(missingPermissions) > 0 || len(insufficientPermissions) > 0 {
-		var errorMsg strings.Builder
-		errorMsg.WriteString("ERROR: Imported workflows require permissions that are not granted in the main workflow.\n\n")
-		errorMsg.WriteString("The permission set must be explicitly declared in the main workflow.\n\n")
-
-		if len(missingPermissions) > 0 {
-			errorMsg.WriteString("Missing permissions:\n")
-			// Sort for consistent output
-			var scopes []PermissionScope
-			for scope := range missingPermissions {
-				scopes = append(scopes, scope)
-			}
-			SortPermissionScopes(scopes)
-			for _, scope := range scopes {
-				level := missingPermissions[scope]
-				fmt.Fprintf(&errorMsg, "  - %s: %s\n", scope, level)
-			}
-			errorMsg.WriteString("\n")
-		}
-
-		if len(insufficientPermissions) > 0 {
-			errorMsg.WriteString("Insufficient permissions:\n")
-			// Sort for consistent output
-			var scopes []PermissionScope
-			for scope := range insufficientPermissions {
-				scopes = append(scopes, scope)
-			}
-			SortPermissionScopes(scopes)
-			for _, scope := range scopes {
-				info := insufficientPermissions[scope]
-				fmt.Fprintf(&errorMsg, "  - %s: has %s, requires %s\n", scope, info.current, info.required)
-			}
-			errorMsg.WriteString("\n")
-		}
-
-		errorMsg.WriteString("Suggested fix: Add the required permissions to your main workflow frontmatter:\n")
-		errorMsg.WriteString("permissions:\n")
-
-		// Combine all required permissions for the suggestion
-		allRequired := make(map[PermissionScope]PermissionLevel)
-		for scope, level := range missingPermissions {
-			allRequired[scope] = level
-		}
-		for scope, info := range insufficientPermissions {
-			allRequired[scope] = info.required
-		}
-
-		var scopes []PermissionScope
-		for scope := range allRequired {
-			scopes = append(scopes, scope)
-		}
-		SortPermissionScopes(scopes)
-		for _, scope := range scopes {
-			level := allRequired[scope]
-			fmt.Fprintf(&errorMsg, "  %s: %s\n", scope, level)
-		}
-
-		return fmt.Errorf("%s", errorMsg.String())
-	}
-
-	importsLog.Print("All imported permissions are satisfied by main workflow")
-	return nil
-}
-
-// isPermissionSufficient checks if the current permission level is sufficient for the required level
-// write > read > none
-func isPermissionSufficient(current, required PermissionLevel) bool {
-	if current == required {
-		return true
-	}
-	// write satisfies read requirement
-	if current == PermissionWrite && required == PermissionRead {
-		return true
-	}
-	return false
 }
 
 // getSafeOutputTypeKeys returns the list of safe output type keys from the embedded schema.
@@ -329,9 +175,17 @@ func getSafeOutputTypeKeys() ([]string, error) {
 	return safeOutputTypeKeys, safeOutputTypeKeysErr
 }
 
-// MergeSafeOutputs merges safe-outputs configurations from imports into the top-level safe-outputs
-// Returns an error if a conflict is detected (same safe-output type defined in both main and imported)
-func (c *Compiler) MergeSafeOutputs(topSafeOutputs *SafeOutputsConfig, importedSafeOutputsJSON []string) (*SafeOutputsConfig, error) {
+// MergeSafeOutputs merges safe-outputs configurations from imports into the top-level safe-outputs.
+// Returns an error if a conflict is detected (same safe-output type defined in both main and imported).
+//
+// topRawSafeOutputs is the raw safe-outputs map from the main workflow's frontmatter (may be nil).
+// When provided, only keys explicitly present in the raw map are treated as "defined" in the main
+// workflow for the purpose of conflict detection. This prevents auto-defaults applied by
+// extractSafeOutputsConfig (e.g. threat-detection, noop, missing-tool) from blocking import
+// configurations for types the user never explicitly configured.
+// When nil, the processed topSafeOutputs config fields are used to determine defined types
+// (legacy behavior used by unit tests that construct configs directly).
+func (c *Compiler) MergeSafeOutputs(topSafeOutputs *SafeOutputsConfig, importedSafeOutputsJSON []string, topRawSafeOutputs map[string]any) (*SafeOutputsConfig, error) {
 	importsLog.Print("Merging safe-outputs from imports")
 
 	if len(importedSafeOutputsJSON) == 0 {
@@ -345,24 +199,40 @@ func (c *Compiler) MergeSafeOutputs(topSafeOutputs *SafeOutputsConfig, importedS
 		return nil, fmt.Errorf("failed to get safe output type keys: %w", err)
 	}
 
-	// Collect all safe output types defined in the top-level config
-	topDefinedTypes := make(map[string]bool)
+	// Collect all safe output types defined in the top-level config.
+	// When topRawSafeOutputs is provided (from raw frontmatter), use only keys that are
+	// explicitly present in the raw map to avoid counting auto-defaults as user-defined types.
+	// When nil, fall back to inspecting the processed config struct (legacy/test behaviour).
+	topDefinedTypes := make(map[string]struct {
+	})
 	if topSafeOutputs != nil {
 		for _, key := range typeKeys {
-			if hasSafeOutputType(topSafeOutputs, key) {
-				topDefinedTypes[key] = true
+			if topRawSafeOutputs != nil {
+				if _, exists := topRawSafeOutputs[key]; exists {
+					topDefinedTypes[key] = struct {
+					}{}
+				}
+			} else if hasSafeOutputType(topSafeOutputs, key) {
+				topDefinedTypes[key] = struct {
+				}{}
 			}
 		}
 	}
 	importsLog.Printf("Top-level safe-outputs defines %d types", len(topDefinedTypes))
 
 	// Track types defined in imported configs for conflict detection
-	importedDefinedTypes := make(map[string]bool)
+	importedDefinedTypes := make(map[string]struct {
+	})
 
 	// Collect all imported configs. This includes configs with only meta fields (like allowed-domains,
 	// staged, env, github-token, max-patch-size, runs-on) as well as those defining safe output types.
 	// Meta fields can be imported even when no safe output types are defined.
 	var importedConfigs []map[string]any
+	// Collect protected-files exclude lists from type-conflicting imports so they can be
+	// merged as a set even when the importing config already defines the same handler type.
+	// These are keyed by handler type name (e.g. "create-pull-request").
+	accumulatedExclude := map[string][]string{}
+
 	for _, configJSON := range importedSafeOutputsJSON {
 		if configJSON == "" || configJSON == "{}" {
 			continue
@@ -375,19 +245,31 @@ func (c *Compiler) MergeSafeOutputs(topSafeOutputs *SafeOutputsConfig, importedS
 		}
 
 		// Check for conflicts and remove types already defined in top-level config
-		// Main workflow definitions take precedence over imports (override behavior)
+		// Main workflow definitions take precedence over imports (override behavior).
+		// Exception: protected-files.exclude is always extracted before deletion so that
+		// exclude lists from imported configs are merged as a set into the result.
 		for _, key := range typeKeys {
 			if _, exists := config[key]; exists {
-				if topDefinedTypes[key] {
-					// Main workflow overrides imported definition - remove from imported config
+				if setutil.Contains(topDefinedTypes, key) {
+					// Main workflow overrides imported definition — extract protected-files
+					// exclude lists before removing the type entry.
+					if handlerCfg, ok := config[key].(map[string]any); ok {
+						if pf, ok := handlerCfg["protected-files"].(map[string]any); ok {
+							if excludeFiles := parseStringSliceAny(pf["exclude"], importsLog); len(excludeFiles) > 0 {
+								accumulatedExclude[key] = sliceutil.MergeUnique(accumulatedExclude[key], excludeFiles...)
+								importsLog.Printf("Saved protected-files exclude from overridden import %s: %v", key, excludeFiles)
+							}
+						}
+					}
 					importsLog.Printf("Main workflow overrides imported safe-output: %s", key)
 					delete(config, key)
 					continue
 				}
-				if importedDefinedTypes[key] {
+				if setutil.Contains(importedDefinedTypes, key) {
 					return nil, fmt.Errorf("safe-outputs conflict: '%s' is defined in multiple imported workflows. Each safe-output type can only be defined once", key)
 				}
-				importedDefinedTypes[key] = true
+				importedDefinedTypes[key] = struct {
+				}{}
 			}
 		}
 
@@ -416,6 +298,30 @@ func (c *Compiler) MergeSafeOutputs(topSafeOutputs *SafeOutputsConfig, importedS
 		}
 	}
 
+	// Apply protected-files exclude lists accumulated from type-conflicting imports.
+	// These are merged as a set so that importing a base workflow can add to exclusions
+	// without completely replacing the main workflow's handler configuration.
+	if len(accumulatedExclude) > 0 {
+		if result.CreatePullRequests != nil {
+			if excludeFiles, ok := accumulatedExclude["create-pull-request"]; ok && len(excludeFiles) > 0 {
+				result.CreatePullRequests.ProtectedFilesExclude = sliceutil.MergeUnique(
+					result.CreatePullRequests.ProtectedFilesExclude,
+					excludeFiles...,
+				)
+				importsLog.Printf("Merged %d accumulated protected-files exclude(s) into create-pull-request", len(excludeFiles))
+			}
+		}
+		if result.PushToPullRequestBranch != nil {
+			if excludeFiles, ok := accumulatedExclude["push-to-pull-request-branch"]; ok && len(excludeFiles) > 0 {
+				result.PushToPullRequestBranch.ProtectedFilesExclude = sliceutil.MergeUnique(
+					result.PushToPullRequestBranch.ProtectedFilesExclude,
+					excludeFiles...,
+				)
+				importsLog.Printf("Merged %d accumulated protected-files exclude(s) into push-to-pull-request-branch", len(excludeFiles))
+			}
+		}
+	}
+
 	importsLog.Printf("Successfully merged safe-outputs from imports")
 	return result, nil
 }
@@ -426,64 +332,17 @@ func hasSafeOutputType(config *SafeOutputsConfig, key string) bool {
 		return false
 	}
 
-	switch key {
-	case "create-issue":
-		return config.CreateIssues != nil
-	case "create-discussion":
-		return config.CreateDiscussions != nil
-	case "close-discussion":
-		return config.CloseDiscussions != nil
-	case "close-issue":
-		return config.CloseIssues != nil
-	case "close-pull-request":
-		return config.ClosePullRequests != nil
-	case "add-comment":
-		return config.AddComments != nil
-	case "create-pull-request":
-		return config.CreatePullRequests != nil
-	case "create-pull-request-review-comment":
-		return config.CreatePullRequestReviewComments != nil
-	case "create-code-scanning-alert":
-		return config.CreateCodeScanningAlerts != nil
-	case "add-labels":
-		return config.AddLabels != nil
-	case "remove-labels":
-		return config.RemoveLabels != nil
-	case "add-reviewer":
-		return config.AddReviewer != nil
-	case "assign-milestone":
-		return config.AssignMilestone != nil
-	case "assign-to-agent":
-		return config.AssignToAgent != nil
-	case "update-issue":
-		return config.UpdateIssues != nil
-	case "update-pull-request":
-		return config.UpdatePullRequests != nil
-	case "push-to-pull-request-branch":
-		return config.PushToPullRequestBranch != nil
-	case "upload-asset":
-		return config.UploadAssets != nil
-	case "update-release":
-		return config.UpdateRelease != nil
-	case "create-agent-session":
-		return config.CreateAgentSessions != nil
-	case "create-agent-task": // Backward compatibility
-		return config.CreateAgentSessions != nil
-	case "update-project":
-		return config.UpdateProjects != nil
-	case "missing-tool":
-		return config.MissingTool != nil
-	case "noop":
-		return config.NoOp != nil
-	case "threat-detection":
-		return config.ThreatDetection != nil
-	default:
+	handler, ok := getSafeOutputHandlerByKey(key)
+	if !ok {
 		return false
 	}
+
+	return hasSafeOutputFieldSet(config, handler.StructField)
 }
 
 // mergeSafeOutputConfig merges a single imported config map into the result SafeOutputsConfig
 func mergeSafeOutputConfig(result *SafeOutputsConfig, config map[string]any, c *Compiler) (*SafeOutputsConfig, error) {
+	importsLog.Printf("Merging imported safe-output config: key_count=%d", len(config))
 	// Create a frontmatter-like structure for extractSafeOutputsConfig
 	frontmatter := map[string]any{
 		"safe-outputs": config,
@@ -492,116 +351,87 @@ func mergeSafeOutputConfig(result *SafeOutputsConfig, config map[string]any, c *
 	// Use the existing extraction logic to parse the config
 	importedConfig := c.extractSafeOutputsConfig(frontmatter)
 	if importedConfig == nil {
+		importsLog.Print("Imported safe-output config extracted no fields, skipping merge")
 		return result, nil
 	}
 
-	// Merge each safe output type (only set if nil in result)
-	if result.CreateIssues == nil && importedConfig.CreateIssues != nil {
-		result.CreateIssues = importedConfig.CreateIssues
+	// Merge each safe output type (only set if nil in result).
+	// Types with custom merge semantics are handled below.
+	specialMergeFields := map[string]struct {
+	}{
+		"CreatePullRequests":      {},
+		"PushToPullRequestBranch": {},
+		"MissingTool":             {},
+		"MissingData":             {},
+		"NoOp":                    {},
+		"ReportIncomplete":        {},
+		"ThreatDetection":         {},
 	}
-	if result.CreateDiscussions == nil && importedConfig.CreateDiscussions != nil {
-		result.CreateDiscussions = importedConfig.CreateDiscussions
+	for _, handler := range safeOutputHandlers {
+		if setutil.Contains(specialMergeFields, handler.StructField) {
+			continue
+		}
+		mergeSafeOutputFieldIfNil(result, importedConfig, handler.StructField)
 	}
-	if result.UpdateDiscussions == nil && importedConfig.UpdateDiscussions != nil {
-		result.UpdateDiscussions = importedConfig.UpdateDiscussions
-	}
-	if result.CloseDiscussions == nil && importedConfig.CloseDiscussions != nil {
-		result.CloseDiscussions = importedConfig.CloseDiscussions
-	}
-	if result.CloseIssues == nil && importedConfig.CloseIssues != nil {
-		result.CloseIssues = importedConfig.CloseIssues
-	}
-	if result.ClosePullRequests == nil && importedConfig.ClosePullRequests != nil {
-		result.ClosePullRequests = importedConfig.ClosePullRequests
-	}
-	if result.MarkPullRequestAsReadyForReview == nil && importedConfig.MarkPullRequestAsReadyForReview != nil {
-		result.MarkPullRequestAsReadyForReview = importedConfig.MarkPullRequestAsReadyForReview
-	}
-	if result.AddComments == nil && importedConfig.AddComments != nil {
-		result.AddComments = importedConfig.AddComments
-	}
+
 	if result.CreatePullRequests == nil && importedConfig.CreatePullRequests != nil {
 		result.CreatePullRequests = importedConfig.CreatePullRequests
-	}
-	if result.CreatePullRequestReviewComments == nil && importedConfig.CreatePullRequestReviewComments != nil {
-		result.CreatePullRequestReviewComments = importedConfig.CreatePullRequestReviewComments
-	}
-	if result.CreateCodeScanningAlerts == nil && importedConfig.CreateCodeScanningAlerts != nil {
-		result.CreateCodeScanningAlerts = importedConfig.CreateCodeScanningAlerts
-	}
-	if result.AutofixCodeScanningAlert == nil && importedConfig.AutofixCodeScanningAlert != nil {
-		result.AutofixCodeScanningAlert = importedConfig.AutofixCodeScanningAlert
-	}
-	if result.AddLabels == nil && importedConfig.AddLabels != nil {
-		result.AddLabels = importedConfig.AddLabels
-	}
-	if result.RemoveLabels == nil && importedConfig.RemoveLabels != nil {
-		result.RemoveLabels = importedConfig.RemoveLabels
-	}
-	if result.AddReviewer == nil && importedConfig.AddReviewer != nil {
-		result.AddReviewer = importedConfig.AddReviewer
-	}
-	if result.AssignMilestone == nil && importedConfig.AssignMilestone != nil {
-		result.AssignMilestone = importedConfig.AssignMilestone
-	}
-	if result.AssignToAgent == nil && importedConfig.AssignToAgent != nil {
-		result.AssignToAgent = importedConfig.AssignToAgent
-	}
-	if result.AssignToUser == nil && importedConfig.AssignToUser != nil {
-		result.AssignToUser = importedConfig.AssignToUser
-	}
-	if result.UpdateIssues == nil && importedConfig.UpdateIssues != nil {
-		result.UpdateIssues = importedConfig.UpdateIssues
-	}
-	if result.UpdatePullRequests == nil && importedConfig.UpdatePullRequests != nil {
-		result.UpdatePullRequests = importedConfig.UpdatePullRequests
+	} else if result.CreatePullRequests != nil && importedConfig.CreatePullRequests != nil {
+		// Merge protected-files exclude lists as a set so that imports can extend exclusions
+		// without replacing the top-level configuration entirely.
+		result.CreatePullRequests.ProtectedFilesExclude = sliceutil.MergeUnique(
+			result.CreatePullRequests.ProtectedFilesExclude,
+			importedConfig.CreatePullRequests.ProtectedFilesExclude...,
+		)
 	}
 	if result.PushToPullRequestBranch == nil && importedConfig.PushToPullRequestBranch != nil {
 		result.PushToPullRequestBranch = importedConfig.PushToPullRequestBranch
+	} else if result.PushToPullRequestBranch != nil && importedConfig.PushToPullRequestBranch != nil {
+		// Merge protected-files exclude lists as a set so that imports can extend exclusions
+		// without replacing the top-level configuration entirely.
+		result.PushToPullRequestBranch.ProtectedFilesExclude = sliceutil.MergeUnique(
+			result.PushToPullRequestBranch.ProtectedFilesExclude,
+			importedConfig.PushToPullRequestBranch.ProtectedFilesExclude...,
+		)
 	}
-	if result.UploadAssets == nil && importedConfig.UploadAssets != nil {
-		result.UploadAssets = importedConfig.UploadAssets
-	}
-	if result.UpdateRelease == nil && importedConfig.UpdateRelease != nil {
-		result.UpdateRelease = importedConfig.UpdateRelease
-	}
-	if result.CreateAgentSessions == nil && importedConfig.CreateAgentSessions != nil {
-		result.CreateAgentSessions = importedConfig.CreateAgentSessions
-	}
-	if result.UpdateProjects == nil && importedConfig.UpdateProjects != nil {
-		result.UpdateProjects = importedConfig.UpdateProjects
-	}
-	if result.CreateProjects == nil && importedConfig.CreateProjects != nil {
-		result.CreateProjects = importedConfig.CreateProjects
-	}
-	if result.CreateProjectStatusUpdates == nil && importedConfig.CreateProjectStatusUpdates != nil {
-		result.CreateProjectStatusUpdates = importedConfig.CreateProjectStatusUpdates
-	}
-	if result.LinkSubIssue == nil && importedConfig.LinkSubIssue != nil {
-		result.LinkSubIssue = importedConfig.LinkSubIssue
-	}
-	if result.HideComment == nil && importedConfig.HideComment != nil {
-		result.HideComment = importedConfig.HideComment
-	}
-	if result.DispatchWorkflow == nil && importedConfig.DispatchWorkflow != nil {
-		result.DispatchWorkflow = importedConfig.DispatchWorkflow
-	}
-	if result.MissingTool == nil && importedConfig.MissingTool != nil {
+	// missing-tool, missing-data, noop, and report-incomplete are auto-defaulted by
+	// extractSafeOutputsConfig whenever any safe-outputs are present, even when the user
+	// has not explicitly configured those types. This means result.X can be non-nil (the
+	// auto-default) even though the main workflow never explicitly set it. We therefore use
+	// the presence of the key in the raw imported config map as the authoritative signal:
+	// if the import explicitly carries the key, its value wins over any auto-default in result.
+	// The "|| result.X == nil" arm preserves the legacy path where result has no value at all.
+	_, hasMissingTool := config["missing-tool"]
+	if (hasMissingTool || result.MissingTool == nil) && importedConfig.MissingTool != nil {
 		result.MissingTool = importedConfig.MissingTool
 	}
-	if result.MissingData == nil && importedConfig.MissingData != nil {
+	_, hasMissingData := config["missing-data"]
+	if (hasMissingData || result.MissingData == nil) && importedConfig.MissingData != nil {
 		result.MissingData = importedConfig.MissingData
 	}
-	if result.NoOp == nil && importedConfig.NoOp != nil {
+	_, hasNoop := config["noop"]
+	if (hasNoop || result.NoOp == nil) && importedConfig.NoOp != nil {
 		result.NoOp = importedConfig.NoOp
 	}
-	if result.ThreatDetection == nil && importedConfig.ThreatDetection != nil {
+	_, hasReportIncomplete := config["report-incomplete"]
+	if (hasReportIncomplete || result.ReportIncomplete == nil) && importedConfig.ReportIncomplete != nil {
+		result.ReportIncomplete = importedConfig.ReportIncomplete
+	}
+	// ThreatDetection is also auto-defaulted by extractSafeOutputsConfig; apply the same
+	// pattern — the import's explicit threat-detection key takes precedence over the result's
+	// auto-default empty struct (which is not user-authored). If the main workflow explicitly
+	// defined threat-detection, MergeSafeOutputs will have already removed it from the import
+	// config (via topDefinedTypes), so config["threat-detection"] won't exist in that case.
+	if _, hasTD := config["threat-detection"]; hasTD && importedConfig.ThreatDetection != nil {
 		result.ThreatDetection = importedConfig.ThreatDetection
 	}
 
 	// Merge meta-configuration fields (only set if empty/zero in result)
 	if len(result.AllowedDomains) == 0 && len(importedConfig.AllowedDomains) > 0 {
 		result.AllowedDomains = importedConfig.AllowedDomains
+	}
+	if result.URLs == "" && importedConfig.URLs != "" {
+		result.URLs = importedConfig.URLs
 	}
 	if !result.Staged && importedConfig.Staged {
 		result.Staged = importedConfig.Staged
@@ -612,11 +442,17 @@ func mergeSafeOutputConfig(result *SafeOutputsConfig, config map[string]any, c *
 	if result.GitHubToken == "" && importedConfig.GitHubToken != "" {
 		result.GitHubToken = importedConfig.GitHubToken
 	}
+	if result.GitHubApp == nil && importedConfig.GitHubApp != nil {
+		result.GitHubApp = importedConfig.GitHubApp
+	}
 	if result.MaximumPatchSize == 0 && importedConfig.MaximumPatchSize > 0 {
 		result.MaximumPatchSize = importedConfig.MaximumPatchSize
 	}
-	if result.RunsOn == "" && importedConfig.RunsOn != "" {
+	if isEmptyRunsOnValue(result.RunsOn) && !isEmptyRunsOnValue(importedConfig.RunsOn) {
 		result.RunsOn = importedConfig.RunsOn
+	}
+	if len(importedConfig.Needs) > 0 {
+		result.Needs = sliceutil.MergeUnique(result.Needs, importedConfig.Needs...)
 	}
 
 	// Merge Messages configuration at field level (main workflow entries override imported entries)
@@ -630,11 +466,37 @@ func mergeSafeOutputConfig(result *SafeOutputsConfig, config map[string]any, c *
 		}
 	}
 
+	// Merge additional meta-configuration fields
+	if result.Footer == nil && importedConfig.Footer != nil {
+		result.Footer = importedConfig.Footer
+	}
+	if len(result.AllowGitHubReferences) == 0 && len(importedConfig.AllowGitHubReferences) > 0 {
+		result.AllowGitHubReferences = importedConfig.AllowGitHubReferences
+	}
+	if !result.GroupReports && importedConfig.GroupReports {
+		result.GroupReports = true
+	}
+	if result.FailureIssueRepo == "" && importedConfig.FailureIssueRepo != "" {
+		result.FailureIssueRepo = importedConfig.FailureIssueRepo
+	}
+	if result.MaxBotMentions == nil && importedConfig.MaxBotMentions != nil {
+		result.MaxBotMentions = importedConfig.MaxBotMentions
+	}
+	if result.Mentions == nil && importedConfig.Mentions != nil {
+		result.Mentions = importedConfig.Mentions
+	}
+
+	// Merge steps: concatenate imported steps after main workflow's steps
+	if len(importedConfig.Steps) > 0 {
+		result.Steps = append(result.Steps, importedConfig.Steps...)
+	}
+
 	// NOTE: Jobs are NOT merged here. They are handled separately in compiler_orchestrator.go
 	// via mergeSafeJobsFromIncludedConfigs and extractSafeJobsFromFrontmatter.
 	// The Jobs field is managed independently from other safe-output types to support
 	// complex merge scenarios and conflict detection across multiple imports.
 
+	importsLog.Print("Safe-output config merge completed")
 	return result, nil
 }
 
@@ -646,6 +508,12 @@ func mergeMessagesConfig(result, imported *SafeOutputMessagesConfig) *SafeOutput
 	}
 	if result.FooterInstall == "" && imported.FooterInstall != "" {
 		result.FooterInstall = imported.FooterInstall
+	}
+	if result.FooterWorkflowRecompile == "" && imported.FooterWorkflowRecompile != "" {
+		result.FooterWorkflowRecompile = imported.FooterWorkflowRecompile
+	}
+	if result.FooterWorkflowRecompileComment == "" && imported.FooterWorkflowRecompileComment != "" {
+		result.FooterWorkflowRecompileComment = imported.FooterWorkflowRecompileComment
 	}
 	if result.StagedTitle == "" && imported.StagedTitle != "" {
 		result.StagedTitle = imported.StagedTitle
@@ -662,5 +530,100 @@ func mergeMessagesConfig(result, imported *SafeOutputMessagesConfig) *SafeOutput
 	if result.RunFailure == "" && imported.RunFailure != "" {
 		result.RunFailure = imported.RunFailure
 	}
+	if result.DetectionFailure == "" && imported.DetectionFailure != "" {
+		result.DetectionFailure = imported.DetectionFailure
+	}
+	if result.AgentFailureIssue == "" && imported.AgentFailureIssue != "" {
+		result.AgentFailureIssue = imported.AgentFailureIssue
+	}
+	if result.AgentFailureComment == "" && imported.AgentFailureComment != "" {
+		result.AgentFailureComment = imported.AgentFailureComment
+	}
+	if !result.AppendOnlyComments && imported.AppendOnlyComments {
+		result.AppendOnlyComments = imported.AppendOnlyComments
+	}
+	if result.ActivationComments == "" && imported.ActivationComments != "" {
+		result.ActivationComments = imported.ActivationComments
+	}
+	if result.PullRequestCreated == "" && imported.PullRequestCreated != "" {
+		result.PullRequestCreated = imported.PullRequestCreated
+	}
+	if result.IssueCreated == "" && imported.IssueCreated != "" {
+		result.IssueCreated = imported.IssueCreated
+	}
+	if result.CommitPushed == "" && imported.CommitPushed != "" {
+		result.CommitPushed = imported.CommitPushed
+	}
 	return result
+}
+
+// MergeFeatures merges features configurations from imports with top-level features
+// Features from top-level take precedence over imported features
+func (c *Compiler) MergeFeatures(topFeatures map[string]any, importedFeatures []map[string]any) (map[string]any, error) {
+	importsLog.Print("Merging features from imports")
+
+	// If no imported features, return top-level features as-is
+	if len(importedFeatures) == 0 {
+		importsLog.Print("No imported features to merge")
+		return topFeatures, nil
+	}
+
+	// Start with top-level features or create a new map
+	result := make(map[string]any)
+	if topFeatures != nil {
+		maps.Copy(result, topFeatures)
+		importsLog.Printf("Starting with %d top-level features", len(topFeatures))
+	}
+
+	// Process each imported features map
+	importsLog.Printf("Processing %d imported feature maps", len(importedFeatures))
+
+	for _, importedFeaturesMap := range importedFeatures {
+		// Merge features - top-level features take precedence over imported ones
+		for featureName, featureValue := range importedFeaturesMap {
+			// Only add feature if it's not already defined in top-level
+			if _, exists := result[featureName]; !exists {
+				importsLog.Printf("Merging feature from import: %s", featureName)
+				result[featureName] = featureValue
+			} else {
+				importsLog.Printf("Skipping imported feature (top-level takes precedence): %s", featureName)
+			}
+		}
+	}
+
+	importsLog.Printf("Successfully merged features: total=%d", len(result))
+	return result, nil
+}
+
+// mergeEnv merges env var configurations from imports with top-level env vars.
+// Top-level env vars take precedence over imported env vars.
+// Conflicts between imports (same key in two different imported files) are detected
+// earlier in the importAccumulator and fail compilation before mergeEnv is called.
+func mergeEnv(topEnv map[string]any, importedEnvJSON string) (map[string]any, error) {
+	importsLog.Printf("Merging env: topEnv=%d", len(topEnv))
+	result := make(map[string]any)
+
+	// Merge imported env vars first (newline-separated JSON objects, each from a distinct import)
+	if importedEnvJSON != "" {
+		lines := strings.SplitSeq(strings.TrimSpace(importedEnvJSON), "\n")
+		for line := range lines {
+			line = strings.TrimSpace(line)
+			if line == "" || line == "{}" {
+				continue
+			}
+
+			var importedEnv map[string]any
+			if err := json.Unmarshal([]byte(line), &importedEnv); err != nil {
+				return nil, fmt.Errorf("failed to parse imported env JSON: %w", err)
+			}
+
+			maps.Copy(result, importedEnv)
+		}
+	}
+
+	// Top-level env vars take precedence: copy last so they override any imported values
+	maps.Copy(result, topEnv)
+
+	importsLog.Printf("Merged %d total env vars", len(result))
+	return result, nil
 }

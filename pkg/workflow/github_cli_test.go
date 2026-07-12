@@ -4,9 +4,15 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"os"
+	"os/exec"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestExecGH(t *testing.T) {
@@ -81,33 +87,25 @@ func TestExecGH(t *testing.T) {
 			cmd := ExecGH("api", "/user")
 
 			// Verify the command
-			if cmd.Path != "gh" && !strings.HasSuffix(cmd.Path, "/gh") {
-				t.Errorf("Expected command path to be 'gh', got: %s", cmd.Path)
-			}
+			require.NotNil(t, cmd, "Command should not be nil")
+			assert.True(t, cmd.Path == "gh" || strings.HasSuffix(cmd.Path, "/gh"), "Expected command path to be 'gh', got: %s", cmd.Path)
 
 			// Verify arguments
-			if len(cmd.Args) != 3 || cmd.Args[1] != "api" || cmd.Args[2] != "/user" {
-				t.Errorf("Expected args [gh api /user], got: %v", cmd.Args)
-			}
+			require.Len(t, cmd.Args, 3, "Expected 3 args, got: %v", cmd.Args)
+			assert.Equal(t, "api", cmd.Args[1], "Expected second arg to be 'api'")
+			assert.Equal(t, "/user", cmd.Args[2], "Expected third arg to be '/user'")
 
 			// Verify environment
 			if tt.expectGHToken {
 				found := false
 				expectedEnv := "GH_TOKEN=" + tt.expectValue
-				for _, env := range cmd.Env {
-					if env == expectedEnv {
-						found = true
-						break
-					}
+				if slices.Contains(cmd.Env, expectedEnv) {
+					found = true
 				}
-				if !found {
-					t.Errorf("Expected environment to contain %s, but it wasn't found", expectedEnv)
-				}
+				assert.True(t, found, "Expected environment to contain %s, but it wasn't found", expectedEnv)
 			} else {
 				// When GH_TOKEN is already set or neither token is set, cmd.Env should be nil (uses parent process env)
-				if cmd.Env != nil {
-					t.Errorf("Expected cmd.Env to be nil (inherit parent environment), got: %v", cmd.Env)
-				}
+				assert.Nil(t, cmd.Env, "Expected cmd.Env to be nil (inherit parent environment), got: %v", cmd.Env)
 			}
 		})
 	}
@@ -130,33 +128,20 @@ func TestExecGHWithMultipleArgs(t *testing.T) {
 	cmd := ExecGH("api", "repos/owner/repo/git/ref/tags/v1.0", "--jq", ".object.sha")
 
 	// Verify command
-	if cmd.Path != "gh" && !strings.HasSuffix(cmd.Path, "/gh") {
-		t.Errorf("Expected command path to be 'gh', got: %s", cmd.Path)
-	}
+	require.NotNil(t, cmd, "Command should not be nil")
+	assert.True(t, cmd.Path == "gh" || strings.HasSuffix(cmd.Path, "/gh"), "Expected command path to be 'gh', got: %s", cmd.Path)
 
 	// Verify all arguments are preserved
 	expectedArgs := []string{"gh", "api", "repos/owner/repo/git/ref/tags/v1.0", "--jq", ".object.sha"}
-	if len(cmd.Args) != len(expectedArgs) {
-		t.Errorf("Expected %d args, got %d: %v", len(expectedArgs), len(cmd.Args), cmd.Args)
-	}
+	require.Len(t, cmd.Args, len(expectedArgs), "Expected %d args, got %d: %v", len(expectedArgs), len(cmd.Args), cmd.Args)
 
 	for i, expected := range expectedArgs {
-		if i >= len(cmd.Args) || cmd.Args[i] != expected {
-			t.Errorf("Arg %d: expected %s, got %s", i, expected, cmd.Args[i])
-		}
+		assert.Equal(t, expected, cmd.Args[i], "Arg %d: expected %s, got %s", i, expected, cmd.Args[i])
 	}
 
 	// Verify environment contains GH_TOKEN
-	found := false
-	for _, env := range cmd.Env {
-		if env == "GH_TOKEN=test-token" {
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Errorf("Expected environment to contain GH_TOKEN=test-token")
-	}
+	found := slices.Contains(cmd.Env, "GH_TOKEN=test-token")
+	assert.True(t, found, "Expected environment to contain GH_TOKEN=test-token")
 }
 
 func TestExecGHContext(t *testing.T) {
@@ -225,33 +210,299 @@ func TestExecGHContext(t *testing.T) {
 			cmd := ExecGHContext(ctx, "api", "/user")
 
 			// Verify the command
-			if cmd.Path != "gh" && !strings.HasSuffix(cmd.Path, "/gh") {
-				t.Errorf("Expected command path to be 'gh', got: %s", cmd.Path)
-			}
+			require.NotNil(t, cmd, "Command should not be nil")
+			assert.True(t, cmd.Path == "gh" || strings.HasSuffix(cmd.Path, "/gh"), "Expected command path to be 'gh', got: %s", cmd.Path)
 
 			// Verify arguments
-			if len(cmd.Args) != 3 || cmd.Args[1] != "api" || cmd.Args[2] != "/user" {
-				t.Errorf("Expected args [gh api /user], got: %v", cmd.Args)
-			}
+			require.Len(t, cmd.Args, 3, "Expected 3 args, got: %v", cmd.Args)
+			assert.Equal(t, "api", cmd.Args[1], "Expected second arg to be 'api'")
+			assert.Equal(t, "/user", cmd.Args[2], "Expected third arg to be '/user'")
 
 			// Verify environment
 			if tt.expectGHToken {
 				found := false
 				expectedEnv := "GH_TOKEN=" + tt.expectValue
-				for _, env := range cmd.Env {
-					if env == expectedEnv {
-						found = true
-						break
-					}
+				if slices.Contains(cmd.Env, expectedEnv) {
+					found = true
 				}
-				if !found {
-					t.Errorf("Expected environment to contain %s, but it wasn't found", expectedEnv)
-				}
+				assert.True(t, found, "Expected environment to contain %s, but it wasn't found", expectedEnv)
 			} else {
-				if cmd.Env != nil {
-					t.Errorf("Expected cmd.Env to be nil (inherit parent environment), got: %v", cmd.Env)
-				}
+				assert.Nil(t, cmd.Env, "Expected cmd.Env to be nil (inherit parent environment), got: %v", cmd.Env)
 			}
 		})
 	}
+}
+
+// TestSetupGHCommand tests the core setupGHCommand function directly
+func TestSetupGHCommand(t *testing.T) {
+	tests := []struct {
+		name          string
+		ghToken       string
+		githubToken   string
+		useContext    bool
+		expectGHToken bool
+		expectValue   string
+	}{
+		{
+			name:          "Without context, no tokens",
+			ghToken:       "",
+			githubToken:   "",
+			useContext:    false,
+			expectGHToken: false,
+			expectValue:   "",
+		},
+		{
+			name:          "With context, no tokens",
+			ghToken:       "",
+			githubToken:   "",
+			useContext:    true,
+			expectGHToken: false,
+			expectValue:   "",
+		},
+		{
+			name:          "Without context, GITHUB_TOKEN only",
+			ghToken:       "",
+			githubToken:   "github-token-123",
+			useContext:    false,
+			expectGHToken: true,
+			expectValue:   "github-token-123",
+		},
+		{
+			name:          "With context, GITHUB_TOKEN only",
+			ghToken:       "",
+			githubToken:   "github-token-456",
+			useContext:    true,
+			expectGHToken: true,
+			expectValue:   "github-token-456",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Save original environment
+			originalGHToken, ghTokenWasSet := os.LookupEnv("GH_TOKEN")
+			originalGitHubToken, githubTokenWasSet := os.LookupEnv("GITHUB_TOKEN")
+			defer func() {
+				if ghTokenWasSet {
+					os.Setenv("GH_TOKEN", originalGHToken)
+				} else {
+					os.Unsetenv("GH_TOKEN")
+				}
+				if githubTokenWasSet {
+					os.Setenv("GITHUB_TOKEN", originalGitHubToken)
+				} else {
+					os.Unsetenv("GITHUB_TOKEN")
+				}
+			}()
+
+			// Set up test environment
+			if tt.ghToken != "" {
+				os.Setenv("GH_TOKEN", tt.ghToken)
+			} else {
+				os.Unsetenv("GH_TOKEN")
+			}
+			if tt.githubToken != "" {
+				os.Setenv("GITHUB_TOKEN", tt.githubToken)
+			} else {
+				os.Unsetenv("GITHUB_TOKEN")
+			}
+
+			// Execute setupGHCommand with or without context
+			var cmd *exec.Cmd
+			if tt.useContext {
+				ctx := context.Background()
+				cmd = setupGHCommand(ctx, "api", "/user")
+			} else {
+				//nolint:staticcheck // Testing nil context is intentional
+				cmd = setupGHCommand(nil, "api", "/user")
+			}
+
+			// Verify the command
+			require.NotNil(t, cmd, "Command should not be nil")
+			assert.True(t, cmd.Path == "gh" || strings.HasSuffix(cmd.Path, "/gh"), "Expected command path to be 'gh', got: %s", cmd.Path)
+
+			// Verify arguments
+			require.Len(t, cmd.Args, 3, "Expected 3 args, got: %v", cmd.Args)
+			assert.Equal(t, "api", cmd.Args[1], "Expected second arg to be 'api'")
+			assert.Equal(t, "/user", cmd.Args[2], "Expected third arg to be '/user'")
+
+			// Verify environment
+			if tt.expectGHToken {
+				found := false
+				expectedEnv := "GH_TOKEN=" + tt.expectValue
+				if slices.Contains(cmd.Env, expectedEnv) {
+					found = true
+				}
+				assert.True(t, found, "Expected environment to contain %s", expectedEnv)
+			} else {
+				assert.Nil(t, cmd.Env, "Expected cmd.Env to be nil")
+			}
+		})
+	}
+}
+
+// TestRunGHFunctions tests that RunGH and RunGHCombined delegate correctly to their context variants.
+func TestRunGHFunctions(t *testing.T) {
+	// Save original environment
+	originalGHToken := os.Getenv("GH_TOKEN")
+	originalGitHubToken := os.Getenv("GITHUB_TOKEN")
+	defer func() {
+		os.Setenv("GH_TOKEN", originalGHToken)
+		os.Setenv("GITHUB_TOKEN", originalGitHubToken)
+	}()
+
+	// Set up test environment with no tokens to keep behavior deterministic for unit tests.
+	os.Unsetenv("GH_TOKEN")
+	os.Unsetenv("GITHUB_TOKEN")
+
+	t.Run("RunGH matches RunGHContext", func(t *testing.T) {
+		gotOut, gotErr := RunGH("Test spinner...", "auth", "status")
+		wantOut, wantErr := RunGHContext(context.Background(), "Test spinner...", "auth", "status")
+
+		assert.Equal(t, wantOut, gotOut, "RunGH should return the same output as RunGHContext")
+		if wantErr == nil {
+			assert.NoError(t, gotErr, "RunGH should match RunGHContext error behavior")
+		} else {
+			require.Error(t, gotErr, "RunGH should match RunGHContext error behavior")
+			assert.Equal(t, wantErr.Error(), gotErr.Error(), "RunGH should return the same error text as RunGHContext")
+		}
+	})
+
+	t.Run("RunGHCombined matches RunGHCombinedContext", func(t *testing.T) {
+		gotOut, gotErr := RunGHCombined("Test spinner...", "auth", "status")
+		wantOut, wantErr := RunGHCombinedContext(context.Background(), "Test spinner...", "auth", "status")
+
+		assert.Equal(t, wantOut, gotOut, "RunGHCombined should return the same output as RunGHCombinedContext")
+		if wantErr == nil {
+			assert.NoError(t, gotErr, "RunGHCombined should match RunGHCombinedContext error behavior")
+		} else {
+			require.Error(t, gotErr, "RunGHCombined should match RunGHCombinedContext error behavior")
+			assert.Equal(t, wantErr.Error(), gotErr.Error(), "RunGHCombined should return the same error text as RunGHCombinedContext")
+		}
+	})
+}
+
+// TestEnrichGHError tests that enrichGHError appends stderr from *exec.ExitError
+func TestEnrichGHError(t *testing.T) {
+	t.Run("nil error unchanged", func(t *testing.T) {
+		assert.NoError(t, enrichGHError(nil), "nil error should remain nil")
+	})
+
+	t.Run("non-ExitError unchanged", func(t *testing.T) {
+		err := errors.New("plain error")
+		assert.Equal(t, err, enrichGHError(err), "non-ExitError should be returned unchanged")
+	})
+
+	t.Run("ExitError with no stderr unchanged", func(t *testing.T) {
+		// Run a command that exits non-zero without producing stderr
+		cmd := exec.Command("sh", "-c", "exit 1")
+		_, cmdErr := cmd.Output()
+		require.Error(t, cmdErr, "command should fail")
+		enriched := enrichGHError(cmdErr)
+		// With no stderr, the error should be equivalent to the original
+		assert.Equal(t, cmdErr.Error(), enriched.Error(), "ExitError with empty stderr should match original error message")
+	})
+
+	t.Run("ExitError with stderr gets stderr appended", func(t *testing.T) {
+		// Run a command that exits non-zero and writes to stderr
+		cmd := exec.Command("sh", "-c", "echo 'not found' >&2; exit 1")
+		_, cmdErr := cmd.Output()
+		require.Error(t, cmdErr, "command should fail")
+		enriched := enrichGHError(cmdErr)
+		assert.Contains(t, enriched.Error(), "not found", "enriched error should contain stderr output")
+		assert.Contains(t, enriched.Error(), "exit status 1", "enriched error should still contain original error")
+	})
+}
+
+func TestSetGHHostEnv(t *testing.T) {
+	tests := []struct {
+		name       string
+		host       string
+		expectSet  bool
+		initialEnv []string
+	}{
+		{
+			name:      "github.com is a no-op",
+			host:      "github.com",
+			expectSet: false,
+		},
+		{
+			name:      "empty host is a no-op",
+			host:      "",
+			expectSet: false,
+		},
+		{
+			name:      "GHES host sets GH_HOST",
+			host:      "myorg.ghe.com",
+			expectSet: true,
+		},
+		{
+			name:      "Proxima host sets GH_HOST",
+			host:      "verizon.ghe.com",
+			expectSet: true,
+		},
+		{
+			name:       "appends to existing env",
+			host:       "myorg.ghe.com",
+			expectSet:  true,
+			initialEnv: []string{"FOO=bar"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := exec.Command("echo", "test")
+			if tt.initialEnv != nil {
+				cmd.Env = tt.initialEnv
+			}
+
+			SetGHHostEnv(cmd, tt.host)
+
+			if !tt.expectSet {
+				if tt.initialEnv == nil {
+					assert.Nil(t, cmd.Env, "Env should remain nil for %s", tt.host)
+				}
+				return
+			}
+
+			require.NotNil(t, cmd.Env, "Env should be set for host %s", tt.host)
+			found := slices.ContainsFunc(cmd.Env, func(e string) bool {
+				return e == "GH_HOST="+tt.host
+			})
+			assert.True(t, found, "GH_HOST=%s should be in cmd.Env", tt.host)
+		})
+	}
+}
+
+func TestSetupGHCommandUsesDefaultGHHost(t *testing.T) {
+	originalDefaultHost := getDefaultGHHost()
+	defer SetDefaultGHHost(originalDefaultHost)
+
+	t.Run("applies default host when GH_HOST is not set", func(t *testing.T) {
+		originalHost, hadOriginalHost := os.LookupEnv("GH_HOST")
+		require.NoError(t, os.Unsetenv("GH_HOST"))
+		t.Cleanup(func() {
+			if hadOriginalHost {
+				require.NoError(t, os.Setenv("GH_HOST", originalHost))
+				return
+			}
+			require.NoError(t, os.Unsetenv("GH_HOST"))
+		})
+		SetDefaultGHHost("myorg.ghe.com")
+
+		cmd := setupGHCommand(context.Background(), "auth", "status")
+		require.NotNil(t, cmd.Env)
+		assert.Contains(t, cmd.Env, "GH_HOST=myorg.ghe.com")
+	})
+
+	t.Run("does not apply default host when GH_HOST is already set", func(t *testing.T) {
+		t.Setenv("GH_HOST", "explicit.ghe.com")
+		SetDefaultGHHost("myorg.ghe.com")
+
+		cmd := setupGHCommand(context.Background(), "auth", "status")
+		if cmd.Env == nil {
+			return
+		}
+		assert.NotContains(t, cmd.Env, "GH_HOST=myorg.ghe.com")
+	})
 }

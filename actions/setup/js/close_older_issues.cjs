@@ -1,27 +1,19 @@
 // @ts-check
 /// <reference types="@actions/github-script" />
 
-const { getErrorMessage } = require("./error_helpers.cjs");
-const { getWorkflowIdMarkerContent } = require("./generate_footer.cjs");
+const { sanitizeContent } = require("./sanitize_content.cjs");
+const { closeOlderEntities, MAX_CLOSE_COUNT: SHARED_MAX_CLOSE_COUNT } = require("./close_older_entities.cjs");
+const { buildMarkerSearchQuery, filterByMarker, logFilterSummary } = require("./close_older_search_helpers.cjs");
 
 /**
  * Maximum number of older issues to close
  */
-const MAX_CLOSE_COUNT = 10;
+const MAX_CLOSE_COUNT = SHARED_MAX_CLOSE_COUNT;
 
 /**
  * Delay between API calls in milliseconds to avoid rate limiting
  */
 const API_DELAY_MS = 500;
-
-/**
- * Delay execution for a specified number of milliseconds
- * @param {number} ms - Milliseconds to delay
- * @returns {Promise<void>}
- */
-function delay(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
 
 /**
  * Search for open issues with a matching workflow-id marker
@@ -30,26 +22,33 @@ function delay(ms) {
  * @param {string} repo - Repository name
  * @param {string} workflowId - Workflow ID to match in the marker
  * @param {number} excludeNumber - Issue number to exclude (the newly created one)
- * @returns {Promise<Array<{number: number, title: string, html_url: string, labels: Array<{name: string}>}>>} Matching issues
+ * @param {string} [callerWorkflowId] - Optional calling workflow identity for precise filtering.
+ *   When set, filters by the `gh-aw-workflow-call-id` marker so callers sharing the same
+ *   reusable workflow do not close each other's issues. Falls back to `gh-aw-workflow-id`
+ *   when not provided (backward compat for issues created before this fix).
+ * @param {string} [closeOlderKey] - Optional explicit deduplication key. When set, the
+ *   `gh-aw-close-key` marker is used as the primary search term and exact filter instead
+ *   of the workflow-id / workflow-call-id markers.
+ * @returns {Promise<Array<{number: number, title: string, html_url: string, labels: Array<{name: string}>, created_at: string}>>} Matching issues
  */
-async function searchOlderIssues(github, owner, repo, workflowId, excludeNumber) {
+async function searchOlderIssues(github, owner, repo, workflowId, excludeNumber, callerWorkflowId, closeOlderKey) {
   core.info(`Starting search for older issues in ${owner}/${repo}`);
   core.info(`  Workflow ID: ${workflowId || "(none)"}`);
   core.info(`  Exclude issue number: ${excludeNumber}`);
 
-  if (!workflowId) {
-    core.info("No workflow ID provided - cannot search for older issues");
+  if (!workflowId && !closeOlderKey) {
+    core.info("No workflow ID or close-older-key provided - cannot search for older issues");
     return [];
   }
 
-  // Build REST API search query
-  // Search for open issues with the workflow-id marker in the body
-  const workflowIdMarker = getWorkflowIdMarkerContent(workflowId);
-  // Escape quotes in workflow ID to prevent query injection
-  const escapedMarker = workflowIdMarker.replace(/"/g, '\\"');
-  const searchQuery = `repo:${owner}/${repo} is:issue is:open "${escapedMarker}" in:body`;
-
-  core.info(`  Added workflow-id marker filter to query: "${escapedMarker}" in:body`);
+  const { searchQuery, exactMarker } = buildMarkerSearchQuery({
+    owner,
+    repo,
+    workflowId,
+    callerWorkflowId,
+    closeOlderKey,
+    entityQualifier: "is:issue",
+  });
   core.info(`Executing GitHub search with query: ${searchQuery}`);
 
   const result = await github.rest.search.issuesAndPullRequests({
@@ -64,44 +63,35 @@ async function searchOlderIssues(github, owner, repo, workflowId, excludeNumber)
     return [];
   }
 
-  // Filter results:
-  // 1. Must not be the excluded issue (newly created one)
-  // 2. Must not be a pull request
   core.info("Filtering search results...");
-  let filteredCount = 0;
-  let pullRequestCount = 0;
-  let excludedCount = 0;
 
-  const filtered = result.data.items
-    .filter(item => {
-      // Exclude pull requests
+  const { filtered: filteredItems, counters } = filterByMarker({
+    items: result.data.items,
+    excludeNumber,
+    exactMarker,
+    entityType: "issue",
+    additionalFilter: (item, extra) => {
       if (item.pull_request) {
-        pullRequestCount++;
+        extra.pullRequestCount = (extra.pullRequestCount || 0) + 1;
         return false;
       }
-
-      // Exclude the newly created issue
-      if (item.number === excludeNumber) {
-        excludedCount++;
-        core.info(`  Excluding issue #${item.number} (the newly created issue)`);
-        return false;
-      }
-
-      filteredCount++;
-      core.info(`  ✓ Issue #${item.number} matches criteria: ${item.title}`);
       return true;
-    })
-    .map(item => ({
-      number: item.number,
-      title: item.title,
-      html_url: item.html_url,
-      labels: item.labels || [],
-    }));
+    },
+  });
 
-  core.info(`Filtering complete:`);
-  core.info(`  - Matched issues: ${filteredCount}`);
-  core.info(`  - Excluded pull requests: ${pullRequestCount}`);
-  core.info(`  - Excluded new issue: ${excludedCount}`);
+  const filtered = filteredItems.map(item => ({
+    number: item.number,
+    title: item.title,
+    html_url: item.html_url,
+    labels: item.labels || [],
+    created_at: item.created_at,
+  }));
+
+  logFilterSummary({
+    entityTypePlural: "issues",
+    counters,
+    extraLabels: [["pullRequestCount", "Excluded pull requests"]],
+  });
 
   return filtered;
 }
@@ -123,7 +113,7 @@ async function addIssueComment(github, owner, repo, issueNumber, message) {
     owner,
     repo,
     issue_number: issueNumber,
-    body: message,
+    body: sanitizeContent(message),
   });
 
   core.info(`  ✓ Comment created successfully with ID: ${result.data.id}`);
@@ -191,109 +181,37 @@ function getCloseOlderIssueMessage({ newIssueUrl, newIssueNumber, workflowName, 
  * @param {{number: number, html_url: string}} newIssue - The newly created issue
  * @param {string} workflowName - Name of the workflow
  * @param {string} runUrl - URL of the workflow run
+ * @param {string} [callerWorkflowId] - Optional calling workflow identity for precise filtering
+ * @param {string} [closeOlderKey] - Optional explicit deduplication key for close-older matching
  * @returns {Promise<Array<{number: number, html_url: string}>>} List of closed issues
  */
-async function closeOlderIssues(github, owner, repo, workflowId, newIssue, workflowName, runUrl) {
-  core.info("=".repeat(70));
-  core.info("Starting closeOlderIssues operation");
-  core.info("=".repeat(70));
+async function closeOlderIssues(github, owner, repo, workflowId, newIssue, workflowName, runUrl, callerWorkflowId, closeOlderKey) {
+  const result = await closeOlderEntities(github, owner, repo, workflowId, newIssue, workflowName, runUrl, {
+    entityType: "issue",
+    entityTypePlural: "issues",
+    // Use a closure so callerWorkflowId and closeOlderKey are forwarded to searchOlderIssues
+    // without going through the closeOlderEntities extraArgs mechanism (which appends
+    // excludeNumber last)
+    searchOlderEntities: (gh, o, r, wid, excludeNumber) => searchOlderIssues(gh, o, r, wid, excludeNumber, callerWorkflowId, closeOlderKey),
+    getCloseMessage: params =>
+      getCloseOlderIssueMessage({
+        newIssueUrl: params.newEntityUrl,
+        newIssueNumber: params.newEntityNumber,
+        workflowName: params.workflowName,
+        runUrl: params.runUrl,
+      }),
+    addComment: addIssueComment,
+    closeEntity: closeIssueAsNotPlanned,
+    delayMs: API_DELAY_MS,
+    getEntityId: entity => entity.number,
+    getEntityUrl: entity => entity.html_url,
+  });
 
-  core.info(`Search criteria: workflow-id marker: "${getWorkflowIdMarkerContent(workflowId)}"`);
-  core.info(`New issue reference: #${newIssue.number} (${newIssue.html_url})`);
-  core.info(`Workflow: ${workflowName}`);
-  core.info(`Run URL: ${runUrl}`);
-  core.info("");
-
-  const olderIssues = await searchOlderIssues(github, owner, repo, workflowId, newIssue.number);
-
-  if (olderIssues.length === 0) {
-    core.info("✓ No older issues found to close - operation complete");
-    core.info("=".repeat(70));
-    return [];
-  }
-
-  core.info("");
-  core.info(`Found ${olderIssues.length} older issue(s) matching the criteria`);
-  for (const issue of olderIssues) {
-    core.info(`  - Issue #${issue.number}: ${issue.title}`);
-    core.info(`    Labels: ${issue.labels.map(l => l.name).join(", ") || "(none)"}`);
-    core.info(`    URL: ${issue.html_url}`);
-  }
-
-  // Limit to MAX_CLOSE_COUNT issues
-  const issuesToClose = olderIssues.slice(0, MAX_CLOSE_COUNT);
-
-  if (olderIssues.length > MAX_CLOSE_COUNT) {
-    core.warning("");
-    core.warning(`⚠️  Found ${olderIssues.length} older issues, but only closing the first ${MAX_CLOSE_COUNT}`);
-    core.warning(`    The remaining ${olderIssues.length - MAX_CLOSE_COUNT} issue(s) will be processed in subsequent runs`);
-  }
-
-  core.info("");
-  core.info(`Preparing to close ${issuesToClose.length} issue(s)...`);
-  core.info("");
-
-  const closedIssues = [];
-
-  for (let i = 0; i < issuesToClose.length; i++) {
-    const issue = issuesToClose[i];
-    core.info("-".repeat(70));
-    core.info(`Processing issue ${i + 1}/${issuesToClose.length}: #${issue.number}`);
-    core.info(`  Title: ${issue.title}`);
-    core.info(`  URL: ${issue.html_url}`);
-
-    try {
-      // Generate closing message
-      const closingMessage = getCloseOlderIssueMessage({
-        newIssueUrl: newIssue.html_url,
-        newIssueNumber: newIssue.number,
-        workflowName,
-        runUrl,
-      });
-
-      core.info(`  Message length: ${closingMessage.length} characters`);
-      core.info("");
-
-      // Add comment first
-      await addIssueComment(github, owner, repo, issue.number, closingMessage);
-
-      // Then close the issue as "not planned"
-      await closeIssueAsNotPlanned(github, owner, repo, issue.number);
-
-      closedIssues.push({
-        number: issue.number,
-        html_url: issue.html_url,
-      });
-
-      core.info("");
-      core.info(`✓ Successfully closed issue #${issue.number}`);
-    } catch (error) {
-      core.info("");
-      core.error(`✗ Failed to close issue #${issue.number}`);
-      core.error(`  Error: ${getErrorMessage(error)}`);
-      if (error instanceof Error && error.stack) {
-        core.error(`  Stack trace: ${error.stack}`);
-      }
-      // Continue with other issues even if one fails
-    }
-
-    // Add delay between API operations to avoid rate limiting (except for the last item)
-    if (i < issuesToClose.length - 1) {
-      core.info("");
-      core.info(`Waiting ${API_DELAY_MS}ms before processing next issue to avoid rate limiting...`);
-      await delay(API_DELAY_MS);
-    }
-  }
-
-  core.info("");
-  core.info("=".repeat(70));
-  core.info(`Closed ${closedIssues.length} of ${issuesToClose.length} issue(s) successfully`);
-  if (closedIssues.length < issuesToClose.length) {
-    core.warning(`Failed to close ${issuesToClose.length - closedIssues.length} issue(s) - check logs above for details`);
-  }
-  core.info("=".repeat(70));
-
-  return closedIssues;
+  // Map to issue-specific return type
+  return result.map(item => ({
+    number: item.number,
+    html_url: item.html_url || "",
+  }));
 }
 
 module.exports = {

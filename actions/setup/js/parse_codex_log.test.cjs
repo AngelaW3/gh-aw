@@ -41,6 +41,8 @@ describe("parse_codex_log.cjs", () => {
   });
 
   describe("parseCodexLog function", () => {
+    const getEventData = (entries, eventType) => entries.filter(e => e.type === eventType).map(e => e.data || {});
+
     it("should parse basic tool call with success", () => {
       const logContent = `tool github.list_pull_requests({"state":"open"})
 github.list_pull_requests(...) success in 123ms:
@@ -48,10 +50,10 @@ github.list_pull_requests(...) success in 123ms:
 
       const result = parseCodexLog(logContent);
 
-      expect(result).toContain("## 🤖 Reasoning");
-      expect(result).toContain("## 🤖 Commands and Tools");
-      expect(result).toContain("github::list_pull_requests");
-      expect(result).toContain("✅");
+      expect(result.markdown).toContain("## 🤖 Reasoning");
+      expect(result.markdown).toContain("## 🤖 Commands and Tools");
+      expect(result.markdown).toContain("github::list_pull_requests");
+      expect(result.markdown).toContain("✅");
     });
 
     it("should parse tool call with failure", () => {
@@ -61,8 +63,8 @@ github.create_issue(...) failed in 456ms:
 
       const result = parseCodexLog(logContent);
 
-      expect(result).toContain("github::create_issue");
-      expect(result).toContain("❌");
+      expect(result.markdown).toContain("github::create_issue");
+      expect(result.markdown).toContain("❌");
     });
 
     it("should parse thinking sections", () => {
@@ -72,9 +74,20 @@ Let me start by listing the files in the root directory`;
 
       const result = parseCodexLog(logContent);
 
-      expect(result).toContain("## 🤖 Reasoning");
-      expect(result).toContain("I need to analyze the repository structure");
-      expect(result).toContain("Let me start by listing the files");
+      expect(result.markdown).toContain("## 🤖 Reasoning");
+      expect(result.markdown).toContain("I need to analyze the repository structure");
+      expect(result.markdown).toContain("Let me start by listing the files");
+    });
+
+    it("should render thinking sections with open circle icon and italic styling", () => {
+      const logContent = `thinking
+I need to analyze the repository structure to understand the codebase`;
+
+      const result = parseCodexLog(logContent);
+
+      // Thinking content should be wrapped in italic markup with open circle icon
+      expect(result.markdown).toContain("◐");
+      expect(result.markdown).toContain("<em>I need to analyze the repository structure");
     });
 
     it("should skip metadata lines", () => {
@@ -88,10 +101,10 @@ This is actual thinking content`;
 
       const result = parseCodexLog(logContent);
 
-      expect(result).not.toContain("OpenAI Codex");
-      expect(result).not.toContain("workdir");
-      expect(result).not.toContain("model:");
-      expect(result).toContain("This is actual thinking content");
+      expect(result.markdown).not.toContain("OpenAI Codex");
+      expect(result.markdown).not.toContain("workdir");
+      expect(result.markdown).not.toContain("model:");
+      expect(result.markdown).toContain("This is actual thinking content");
     });
 
     it("should skip debug and timestamp lines", () => {
@@ -103,9 +116,9 @@ Actual thinking content that is long enough to be included`;
 
       const result = parseCodexLog(logContent);
 
-      expect(result).not.toContain("DEBUG codex");
-      expect(result).not.toContain("INFO codex");
-      expect(result).toContain("Actual thinking content");
+      expect(result.markdown).not.toContain("DEBUG codex");
+      expect(result.markdown).not.toContain("INFO codex");
+      expect(result.markdown).toContain("Actual thinking content");
     });
 
     it("should parse bash commands", () => {
@@ -116,8 +129,8 @@ total 8
 
       const result = parseCodexLog(logContent);
 
-      expect(result).toContain("bash: ls -la");
-      expect(result).toContain("✅");
+      expect(result.markdown).toContain("bash: ls -la");
+      expect(result.markdown).toContain("✅");
     });
 
     it("should extract total tokens from log", () => {
@@ -128,9 +141,9 @@ tokens used
 
       const result = parseCodexLog(logContent);
 
-      expect(result).toContain("📊 Information");
-      expect(result).toContain("Total Tokens Used");
-      expect(result).toContain("1,500");
+      expect(result.markdown).toContain("📊 Information");
+      expect(result.markdown).toContain("Total Tokens Used");
+      expect(result.markdown).toContain("1,500");
     });
 
     it("should count tool calls", () => {
@@ -140,23 +153,23 @@ ToolCall: github__add_labels {}`;
 
       const result = parseCodexLog(logContent);
 
-      expect(result).toContain("**Tool Calls:** 3");
+      expect(result.markdown).toContain("**Tool Calls:** 3");
     });
 
     it("should handle empty log content", () => {
       const result = parseCodexLog("");
 
-      expect(result).toContain("## 🤖 Reasoning");
-      expect(result).toContain("## 🤖 Commands and Tools");
+      expect(result.markdown).toContain("## 🤖 Reasoning");
+      expect(result.markdown).toContain("## 🤖 Commands and Tools");
     });
 
     it("should handle log with errors gracefully", () => {
       const malformedLog = null;
       const result = parseCodexLog(malformedLog);
 
-      expect(result).toContain("No log content provided");
-      expect(result).toContain("## 🤖 Commands and Tools");
-      expect(result).toContain("## 🤖 Reasoning");
+      expect(result.markdown).toContain("No log content provided");
+      expect(result.markdown).toContain("## 🤖 Commands and Tools");
+      expect(result.markdown).toContain("## 🤖 Reasoning");
     });
 
     it("should handle tool calls without responses", () => {
@@ -164,8 +177,8 @@ ToolCall: github__add_labels {}`;
 
       const result = parseCodexLog(logContent);
 
-      expect(result).toContain("github::list_issues");
-      expect(result).toContain("❓"); // Unknown status
+      expect(result.markdown).toContain("github::list_issues");
+      expect(result.markdown).toContain("❓"); // Unknown status
     });
 
     it("should filter out short lines in thinking sections", () => {
@@ -176,9 +189,9 @@ x`;
 
       const result = parseCodexLog(logContent);
 
-      expect(result).toContain("This is a long enough line");
-      expect(result).not.toContain("Short\n\n");
-      expect(result).not.toContain("x\n\n");
+      expect(result.markdown).toContain("This is a long enough line");
+      expect(result.markdown).not.toContain("Short\n\n");
+      expect(result.markdown).not.toContain("x\n\n");
     });
 
     it("should handle ToolCall format", () => {
@@ -186,8 +199,53 @@ x`;
 
       const result = parseCodexLog(logContent);
 
-      expect(result).toContain("📊 Information");
-      expect(result).toContain("**Tool Calls:** 1");
+      expect(result.markdown).toContain("📊 Information");
+      expect(result.markdown).toContain("**Tool Calls:** 1");
+    });
+
+    it("should populate logEntries for new-format tool calls without timestamps", () => {
+      const logContent = `thinking
+I will list the open pull requests
+tool github.list_pull_requests({"state":"open"})
+github.list_pull_requests(...) success in 123ms:
+{"items": [{"number": 1, "title": "Test PR"}]}`;
+
+      const result = parseCodexLog(logContent);
+
+      expect(result.logEntries).toBeDefined();
+      expect(result.logEntries.length).toBeGreaterThan(0);
+
+      const toolStarts = getEventData(result.logEntries, "tool.execution_start");
+      expect(toolStarts.length).toBeGreaterThan(0);
+      expect(toolStarts[0].toolName).toBe("github__list_pull_requests");
+    });
+
+    it("should populate logEntries with response for new-format tool calls", () => {
+      const logContent = `tool github.create_issue({"title":"Bug report"})
+github.create_issue(...) success in 200ms:
+{"id": 42, "number": 5}`;
+
+      const result = parseCodexLog(logContent);
+
+      expect(result.logEntries.length).toBeGreaterThan(0);
+
+      const toolCompletes = getEventData(result.logEntries, "tool.execution_complete");
+      expect(toolCompletes.length).toBeGreaterThan(0);
+      expect(toolCompletes[0].success).toBe(true);
+    });
+
+    it("should mark failed new-format tool calls as errors in logEntries", () => {
+      const logContent = `tool github.create_issue({"title":"Test"})
+github.create_issue(...) failed in 100ms:
+{"error": "permission denied"}`;
+
+      const result = parseCodexLog(logContent);
+
+      expect(result.logEntries.length).toBeGreaterThan(0);
+
+      const toolCompletes = getEventData(result.logEntries, "tool.execution_complete");
+      expect(toolCompletes.length).toBeGreaterThan(0);
+      expect(toolCompletes[0].success).toBe(false);
     });
 
     it("should handle tokens with commas in final count", () => {
@@ -196,7 +254,7 @@ x`;
 
       const result = parseCodexLog(logContent);
 
-      expect(result).toContain("12,345");
+      expect(result.markdown).toContain("12,345");
     });
   });
 
@@ -467,14 +525,14 @@ I will now use the GitHub API to list issues`;
 
       const result = parseCodexLog(logContent);
 
-      expect(result).toContain("## 🚀 Initialization");
-      expect(result).toContain("**MCP Servers:**");
-      expect(result).toContain("Total: 2");
-      expect(result).toContain("Connected: 2");
-      expect(result).toContain("✅");
-      expect(result).toContain("github");
-      expect(result).toContain("safe_outputs");
-      expect(result).toContain("## 🤖 Reasoning");
+      expect(result.markdown).toContain("## 🚀 Initialization");
+      expect(result.markdown).toContain("**MCP Servers:**");
+      expect(result.markdown).toContain("Total: 2");
+      expect(result.markdown).toContain("Connected: 2");
+      expect(result.markdown).toContain("✅");
+      expect(result.markdown).toContain("github");
+      expect(result.markdown).toContain("safe_outputs");
+      expect(result.markdown).toContain("## 🤖 Reasoning");
     });
 
     it("should skip initialization section when no MCP info present", () => {
@@ -484,8 +542,223 @@ I will analyze the code`;
 
       const result = parseCodexLog(logContent);
 
-      expect(result).not.toContain("## 🚀 Initialization");
-      expect(result).toContain("## 🤖 Reasoning");
+      expect(result.markdown).not.toContain("## 🚀 Initialization");
+      expect(result.markdown).toContain("## 🤖 Reasoning");
+    });
+  });
+
+  describe("extractCodexErrorMessages function", () => {
+    let extractCodexErrorMessages;
+
+    beforeEach(async () => {
+      const module = await import("./parse_codex_log.cjs");
+      extractCodexErrorMessages = module.extractCodexErrorMessages;
+    });
+
+    it("should extract ERROR: lines", () => {
+      const lines = [
+        "thinking",
+        "Some thinking content here",
+        "ERROR: stream disconnected before completion: This user's access to gpt-5.3-codex has been temporarily limited for potentially suspicious activity related to cybersecurity. Learn more about our safety mitigations: https://platform.openai.com/docs/guides/safety-checks/cybersecurity",
+      ];
+
+      const result = extractCodexErrorMessages(lines);
+
+      expect(result.hasErrors).toBe(true);
+      expect(result.messages).toHaveLength(1);
+      expect(result.messages[0]).toContain("stream disconnected before completion");
+      expect(result.messages[0]).toContain("cyber");
+    });
+
+    it("should extract Reconnecting messages with error details", () => {
+      const lines = [
+        "Reconnecting... 1/5 (stream disconnected before completion: This user's access to gpt-5.3-codex has been temporarily limited for potentially suspicious activity related to cybersecurity. Learn more about our safety mitigations: https://platform.openai.com/docs/guides/safety-checks/cybersecurity)",
+        "Reconnecting... 2/5 (stream disconnected before completion: This user's access to gpt-5.3-codex has been temporarily limited for potentially suspicious activity related to cybersecurity. Learn more about our safety mitigations: https://platform.openai.com/docs/guides/safety-checks/cybersecurity)",
+      ];
+
+      const result = extractCodexErrorMessages(lines);
+
+      expect(result.hasErrors).toBe(true);
+      expect(result.messages).toHaveLength(1); // De-duplicated
+      expect(result.reconnectCount).toBe(2);
+      expect(result.maxReconnects).toBe(5);
+    });
+
+    it("should de-duplicate identical error messages from retries", () => {
+      const errorMsg = "stream disconnected before completion: This user's access to gpt-5.3-codex has been temporarily limited";
+      const lines = [`Reconnecting... 1/5 (${errorMsg})`, `Reconnecting... 2/5 (${errorMsg})`, `Reconnecting... 3/5 (${errorMsg})`, `ERROR: ${errorMsg}`];
+
+      const result = extractCodexErrorMessages(lines);
+
+      expect(result.hasErrors).toBe(true);
+      expect(result.messages).toHaveLength(1);
+      expect(result.reconnectCount).toBe(3);
+    });
+
+    it("should return no errors for normal log lines", () => {
+      const lines = ["thinking", "I will list the open pull requests", "tool github.list_pull_requests({})"];
+
+      const result = extractCodexErrorMessages(lines);
+
+      expect(result.hasErrors).toBe(false);
+      expect(result.messages).toHaveLength(0);
+      expect(result.reconnectCount).toBe(0);
+      expect(result.maxReconnects).toBe(0);
+    });
+
+    it("should handle empty lines array", () => {
+      const result = extractCodexErrorMessages([]);
+
+      expect(result.hasErrors).toBe(false);
+      expect(result.messages).toHaveLength(0);
+    });
+  });
+
+  describe("parseCodexLog with model access errors", () => {
+    it("should include Errors section when ERROR: line is present", () => {
+      const logContent = `2026-02-27T14:06:41.886993Z  INFO session_loop: codex_core::codex: Turn error: stream disconnected before completion: This user's access to gpt-5.3-codex has been temporarily limited for potentially suspicious activity related to cybersecurity. Learn more about our safety mitigations: https://platform.openai.com/docs/guides/safety-checks/cybersecurity
+ERROR: stream disconnected before completion: This user's access to gpt-5.3-codex has been temporarily limited for potentially suspicious activity related to cybersecurity. Learn more about our safety mitigations: https://platform.openai.com/docs/guides/safety-checks/cybersecurity`;
+
+      const result = parseCodexLog(logContent);
+
+      expect(result.markdown).toContain("## ⚠️ Errors");
+      expect(result.markdown).toContain("stream disconnected before completion");
+      expect(result.markdown).toContain("cybersecurity");
+    });
+
+    it("should include Errors section with reconnect count when retries occurred", () => {
+      const logContent = `Reconnecting... 1/5 (stream disconnected before completion: This user's access to gpt-5.3-codex has been temporarily limited for potentially suspicious activity related to cybersecurity)
+Reconnecting... 2/5 (stream disconnected before completion: This user's access to gpt-5.3-codex has been temporarily limited for potentially suspicious activity related to cybersecurity)
+Reconnecting... 3/5 (stream disconnected before completion: This user's access to gpt-5.3-codex has been temporarily limited for potentially suspicious activity related to cybersecurity)
+ERROR: stream disconnected before completion: This user's access to gpt-5.3-codex has been temporarily limited for potentially suspicious activity related to cybersecurity`;
+
+      const result = parseCodexLog(logContent);
+
+      expect(result.markdown).toContain("## ⚠️ Errors");
+      expect(result.markdown).toContain("Reconnect attempts: 3/5");
+    });
+
+    it("should not include Errors section for normal logs", () => {
+      const logContent = `thinking
+I will list the open pull requests
+tool github.list_pull_requests({"state":"open"})
+github.list_pull_requests(...) success in 123ms:
+{"items": []}`;
+
+      const result = parseCodexLog(logContent);
+
+      expect(result.markdown).not.toContain("## ⚠️ Errors");
+    });
+
+    it("should place Errors section before Reasoning section", () => {
+      const logContent = `ERROR: This user's access to gpt-5.3-codex has been temporarily limited`;
+
+      const result = parseCodexLog(logContent);
+
+      const errorsIndex = result.markdown.indexOf("## ⚠️ Errors");
+      const reasoningIndex = result.markdown.indexOf("## 🤖 Reasoning");
+      expect(errorsIndex).toBeGreaterThan(-1);
+      expect(reasoningIndex).toBeGreaterThan(-1);
+      expect(errorsIndex).toBeLessThan(reasoningIndex);
+    });
+  });
+
+  describe("session preview (logEntries always populated)", () => {
+    let extractCodexModel;
+
+    beforeEach(async () => {
+      const module = await import("./parse_codex_log.cjs");
+      extractCodexModel = module.extractCodexModel;
+    });
+
+    it("should always include a system init entry", () => {
+      const result = parseCodexLog("thinking\nsome thinking here");
+
+      const initEntry = result.logEntries.find(e => e.type === "session.init");
+      expect(initEntry).toBeDefined();
+    });
+
+    it("should extract model from Codex log header", () => {
+      const logContent = `OpenAI Codex v1.0
+--------
+workdir: /tmp/test
+model: o4-mini
+provider: openai`;
+
+      const model = extractCodexModel(logContent);
+      expect(model).toBe("o4-mini");
+    });
+
+    it("should include model in system init entry when present in log", () => {
+      const logContent = `model: gpt-4o
+thinking
+Some analysis here`;
+
+      const result = parseCodexLog(logContent);
+
+      const initEntry = result.logEntries.find(e => e.type === "session.init");
+      expect(initEntry).toBeDefined();
+      expect(initEntry.data?.model).toBe("gpt-4o");
+    });
+
+    it("should still include system init entry when model is absent from log", () => {
+      const logContent = `thinking
+Some analysis here`;
+
+      const result = parseCodexLog(logContent);
+
+      const initEntry = result.logEntries.find(e => e.type === "session.init");
+      expect(initEntry).toBeDefined();
+      expect(initEntry.data?.model).toBeUndefined();
+    });
+
+    it("should add error messages as assistant entries when there are no tool calls", () => {
+      const logContent = `model: o4-mini
+ERROR: cyber_policy_violation`;
+
+      const result = parseCodexLog(logContent);
+
+      const assistantMessages = result.logEntries.filter(e => e.type === "assistant.message");
+      expect(assistantMessages.length).toBeGreaterThan(0);
+      expect(assistantMessages[0].data?.content).toContain("cyber_policy_violation");
+    });
+
+    it("should add reconnect count as assistant entry when no tool calls and reconnects occurred", () => {
+      const logContent = `Reconnecting... 1/3 (connection lost)
+Reconnecting... 2/3 (connection lost)
+ERROR: connection lost`;
+
+      const result = parseCodexLog(logContent);
+
+      const assistantMessages = result.logEntries.filter(e => e.type === "assistant.message");
+      const reconnectEntry = assistantMessages.find(c => (c.data?.content || "").includes("Reconnect attempts:"));
+      expect(reconnectEntry).toBeDefined();
+      expect(reconnectEntry.data?.content).toContain("2/3");
+    });
+
+    it("should not add error assistant entries when tool calls are present", () => {
+      const logContent = `ERROR: some error
+tool github.list_issues({})
+github.list_issues(...) success in 50ms:
+{"items":[]}`;
+
+      const result = parseCodexLog(logContent);
+
+      const toolUseEntries = result.logEntries.filter(e => e.type === "tool.execution_start");
+      expect(toolUseEntries.length).toBeGreaterThan(0);
+
+      // Error messages should NOT be added as extra assistant text entries
+      const errorTextEntries = result.logEntries.filter(e => e.type === "assistant.message" && (e.data?.content || "").includes("some error"));
+      expect(errorTextEntries.length).toBe(0);
+    });
+
+    it("should have non-empty logEntries for a failed run with only error output", () => {
+      const logContent = `model: o4-mini
+ERROR: This user's access to o4-mini has been temporarily limited`;
+
+      const result = parseCodexLog(logContent);
+
+      expect(result.logEntries.length).toBeGreaterThan(0);
     });
   });
 });

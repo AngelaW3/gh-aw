@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🔬"
 description: Performs web research on any topic using Tavily search and creates a discussion with findings
 on:
   workflow_dispatch:
@@ -23,17 +25,21 @@ network:
 sandbox:
   agent: awf  # Firewall enabled (migrated from network.firewall)
 imports:
-  - shared/mood.md
   - shared/mcp/tavily.md
   - shared/reporting.md
 
+  - shared/otlp.md
 safe-outputs:
   create-discussion:
+    expires: 1d
     category: "research"
     max: 1
 
 timeout-minutes: 10
 strict: true
+tools:
+  cli-proxy: true
+
 ---
 
 # Basic Research Agent
@@ -62,3 +68,5 @@ Create a GitHub discussion with your research summary including:
 - Relevant sources and links
 
 Keep your summary concise and focused on the most important information.
+
+{{#runtime-import shared/noop-reminder.md}}

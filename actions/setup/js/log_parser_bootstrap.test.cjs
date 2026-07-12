@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+const { ERR_API, ERR_CONFIG, ERR_VALIDATION } = require("./error_codes.cjs");
 const __filename = fileURLToPath(import.meta.url),
   __dirname = path.dirname(__filename);
 describe("log_parser_bootstrap.cjs", () => {
@@ -45,7 +46,7 @@ describe("log_parser_bootstrap.cjs", () => {
           (runLogParser({ parseLog: mockParseLog, parserName: "TestParser" }),
             expect(mockParseLog).toHaveBeenCalledWith("Test log content"),
             expect(mockCore.info).toHaveBeenCalledWith("TestParser log parsed successfully"),
-            expect(mockCore.summary.addRaw).toHaveBeenCalledWith("<details open>\n<summary>🤖 TestParser CLI Session</summary>\n\n## Parsed Log\n\nSuccess!\n</details>"),
+            expect(mockCore.summary.addRaw).toHaveBeenCalledWith("<details open>\n<summary>Agentic Conversation</summary>\n\n## Parsed Log\n\nSuccess!\n</details>"),
             expect(mockCore.summary.write).toHaveBeenCalled(),
             fs.unlinkSync(logFile),
             fs.rmdirSync(tmpDir));
@@ -57,10 +58,24 @@ describe("log_parser_bootstrap.cjs", () => {
           const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: [], maxTurnsHit: !1 });
           (runLogParser({ parseLog: mockParseLog, parserName: "TestParser" }),
             expect(mockCore.info).toHaveBeenCalledWith("TestParser log parsed successfully"),
-            expect(mockCore.summary.addRaw).toHaveBeenCalledWith("<details open>\n<summary>🤖 TestParser CLI Session</summary>\n\n## Result\n\n</details>"),
+            expect(mockCore.summary.addRaw).toHaveBeenCalledWith("<details open>\n<summary>Agentic Conversation</summary>\n\n## Result\n\n</details>"),
             expect(mockCore.setFailed).not.toHaveBeenCalled(),
             fs.unlinkSync(logFile),
             fs.rmdirSync(tmpDir));
+        }),
+        it("should fail Claude runs when no structured log entries are parsed", () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          try {
+            fs.writeFileSync(logFile, "unstructured log output");
+            process.env.GH_AW_AGENT_OUTPUT = logFile;
+            const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: [], maxTurnsHit: false, logEntries: [] });
+            runLogParser({ parseLog: mockParseLog, parserName: "Claude" });
+            expect(mockCore.setFailed).toHaveBeenCalledWith(`${ERR_CONFIG}: Claude execution failed: no structured log entries were produced. This usually indicates a startup or configuration error before tool execution.`);
+          } finally {
+            fs.unlinkSync(logFile);
+            fs.rmdirSync(tmpDir);
+          }
         }),
         it("should generate plain text summary when logEntries are available", () => {
           const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-")),
@@ -83,7 +98,7 @@ describe("log_parser_bootstrap.cjs", () => {
           (expect(summaryCall).toBeDefined(),
             expect(summaryCall[0]).toContain("```"),
             expect(summaryCall[0]).toContain("Conversation:"),
-            expect(summaryCall[0]).toContain("Agent: Hello"),
+            expect(summaryCall[0]).toContain("◆ Hello"),
             expect(summaryCall[0]).toContain("Statistics:"),
             expect(summaryCall[0]).toContain("  Turns: 2"),
             expect(summaryCall[0]).toContain("  Duration: 5s"),
@@ -95,7 +110,26 @@ describe("log_parser_bootstrap.cjs", () => {
             logFile = path.join(tmpDir, "test.log");
           (fs.writeFileSync(logFile, "content"), (process.env.GH_AW_AGENT_OUTPUT = logFile));
           const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: ["server1", "server2"], maxTurnsHit: !1 });
-          (runLogParser({ parseLog: mockParseLog, parserName: "TestParser" }), expect(mockCore.setFailed).toHaveBeenCalledWith("MCP server(s) failed to launch: server1, server2"), fs.unlinkSync(logFile), fs.rmdirSync(tmpDir));
+          (runLogParser({ parseLog: mockParseLog, parserName: "TestParser" }), expect(mockCore.setFailed).toHaveBeenCalledWith(`${ERR_API}: MCP server(s) failed to launch: server1, server2`), fs.unlinkSync(logFile), fs.rmdirSync(tmpDir));
+        }),
+        it("should warn instead of failing MCP failures when safe outputs exist", () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          const safeOutputsFile = path.join(tmpDir, "safe-outputs.jsonl");
+
+          fs.writeFileSync(logFile, "content");
+          fs.writeFileSync(safeOutputsFile, `  ${JSON.stringify({ type: "create_issue", title: "Test", body: "Test body" })}\r\n`);
+          process.env.GH_AW_AGENT_OUTPUT = logFile;
+          process.env.GH_AW_SAFE_OUTPUTS = safeOutputsFile;
+
+          const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: ["server1"], maxTurnsHit: !1 });
+
+          (runLogParser({ parseLog: mockParseLog, parserName: "TestParser" }),
+            expect(mockCore.warning).toHaveBeenCalledWith("MCP server(s) failed to launch (server1), but agent completed with 1 safe output entry"),
+            expect(mockCore.setFailed).not.toHaveBeenCalled(),
+            fs.unlinkSync(logFile),
+            fs.unlinkSync(safeOutputsFile),
+            fs.rmdirSync(tmpDir));
         }),
         it("should handle max-turns limit reached", () => {
           const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-")),
@@ -103,7 +137,7 @@ describe("log_parser_bootstrap.cjs", () => {
           (fs.writeFileSync(logFile, "content"), (process.env.GH_AW_AGENT_OUTPUT = logFile));
           const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: [], maxTurnsHit: !0 });
           (runLogParser({ parseLog: mockParseLog, parserName: "TestParser" }),
-            expect(mockCore.setFailed).toHaveBeenCalledWith("Agent execution stopped: max-turns limit reached. The agent did not complete its task successfully."),
+            expect(mockCore.setFailed).toHaveBeenCalledWith(`${ERR_VALIDATION}: Agent execution stopped: max-turns limit reached. The agent did not complete its task successfully.`),
             fs.unlinkSync(logFile),
             fs.rmdirSync(tmpDir));
         }),
@@ -145,7 +179,7 @@ describe("log_parser_bootstrap.cjs", () => {
           const mockParseLog = vi.fn().mockImplementation(() => {
             throw new Error("Parser error");
           });
-          (runLogParser({ parseLog: mockParseLog, parserName: "TestParser" }), expect(mockCore.setFailed).toHaveBeenCalledWith(expect.any(Error)), fs.unlinkSync(logFile), fs.rmdirSync(tmpDir));
+          (runLogParser({ parseLog: mockParseLog, parserName: "TestParser" }), expect(mockCore.setFailed).toHaveBeenCalledWith(`${ERR_API}: Parser error`), fs.unlinkSync(logFile), fs.rmdirSync(tmpDir));
         }),
         it("should handle failed parse (empty result)", () => {
           const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-")),
@@ -204,39 +238,88 @@ describe("log_parser_bootstrap.cjs", () => {
           const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: [], maxTurnsHit: false });
           (runLogParser({ parseLog: mockParseLog, parserName: "TestParser" }), expect(mockCore.warning).not.toHaveBeenCalled(), fs.unlinkSync(logFile), fs.rmdirSync(tmpDir));
         }),
-        it("should transform conversation.md headers for Copilot parser", () => {
+        it("should write result entry to agent-stdio.log when logEntries has a result entry", () => {
           const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
-          const conversationMd = path.join(tmpDir, "conversation.md");
-          const conversationContent = `# Main Title
-
-## Section 1
-
-Some content here.
-
-### Subsection
-
-More content.`;
-
-          fs.writeFileSync(conversationMd, conversationContent);
-          process.env.GH_AW_AGENT_OUTPUT = tmpDir;
-
-          const mockParseLog = vi.fn();
-          runLogParser({ parseLog: mockParseLog, parserName: "Copilot", supportsDirectories: true });
-
-          // Should transform headers (# to ##, ## to ###, etc.)
-          const summaryCall = mockCore.summary.addRaw.mock.calls[0];
-          expect(summaryCall).toBeDefined();
-          expect(summaryCall[0]).toContain("## Main Title");
-          expect(summaryCall[0]).toContain("### Section 1");
-          expect(summaryCall[0]).toContain("#### Subsection");
-          // Verify the original header level was transformed (check start of line)
-          expect(summaryCall[0].split("\n")[0]).toBe("## Main Title");
-
-          // Parser should not be called since conversation.md is used directly
-          expect(mockParseLog).not.toHaveBeenCalled();
-
-          fs.unlinkSync(conversationMd);
-          fs.rmdirSync(tmpDir);
+          const logFile = path.join(tmpDir, "test.log");
+          const stdioLogPath = "/tmp/gh-aw/agent-stdio.log";
+          try {
+            fs.writeFileSync(logFile, "content");
+            process.env.GH_AW_AGENT_OUTPUT = logFile;
+            fs.mkdirSync(path.dirname(stdioLogPath), { recursive: true });
+            if (fs.existsSync(stdioLogPath)) fs.unlinkSync(stdioLogPath);
+            const mockParseLog = vi.fn().mockReturnValue({
+              markdown: "## Result\n",
+              mcpFailures: [],
+              maxTurnsHit: false,
+              logEntries: [{ type: "result", num_turns: 5, usage: { input_tokens: 100, output_tokens: 50 } }],
+            });
+            runLogParser({ parseLog: mockParseLog, parserName: "Copilot" });
+            expect(fs.existsSync(stdioLogPath)).toBe(true);
+            const parsed = JSON.parse(fs.readFileSync(stdioLogPath, "utf8").trim());
+            expect(parsed).toEqual({
+              type: "result",
+              num_turns: 5,
+              usage: { input_tokens: 100, output_tokens: 50 },
+            });
+            expect(mockCore.info).toHaveBeenCalledWith("[log-parser] Wrote Copilot result entry to agent-stdio.log: num_turns=5");
+          } finally {
+            fs.unlinkSync(logFile);
+            fs.rmdirSync(tmpDir);
+            if (fs.existsSync(stdioLogPath)) fs.unlinkSync(stdioLogPath);
+          }
+        }),
+        it("should not overwrite result entry when agent-stdio.log already has one in JSON array line", () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          const stdioLogPath = "/tmp/gh-aw/agent-stdio.log";
+          try {
+            fs.writeFileSync(logFile, "content");
+            process.env.GH_AW_AGENT_OUTPUT = logFile;
+            fs.mkdirSync(path.dirname(stdioLogPath), { recursive: true });
+            fs.writeFileSync(stdioLogPath, `[ {"type":"result","num_turns":3} ]\n`);
+            const mockParseLog = vi.fn().mockReturnValue({
+              markdown: "## Result\n",
+              mcpFailures: [],
+              maxTurnsHit: false,
+              logEntries: [{ type: "result", num_turns: 5, usage: { input_tokens: 100, output_tokens: 50 } }],
+            });
+            runLogParser({ parseLog: mockParseLog, parserName: "Copilot" });
+            const written = fs.readFileSync(stdioLogPath, "utf8");
+            expect(written.trim().split("\n")).toHaveLength(1);
+            expect(JSON.parse(written.trim())[0].num_turns).toBe(3);
+            expect(mockCore.info).not.toHaveBeenCalledWith(expect.stringContaining("[log-parser] Wrote"));
+          } finally {
+            fs.unlinkSync(logFile);
+            fs.rmdirSync(tmpDir);
+            if (fs.existsSync(stdioLogPath)) fs.unlinkSync(stdioLogPath);
+          }
+        }),
+        it("should warn (non-fatal) when writing to agent-stdio.log fails", () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          const stdioLogPath = "/tmp/gh-aw/agent-stdio.log";
+          try {
+            fs.writeFileSync(logFile, "content");
+            process.env.GH_AW_AGENT_OUTPUT = logFile;
+            fs.mkdirSync(path.dirname(stdioLogPath), { recursive: true });
+            if (fs.existsSync(stdioLogPath)) fs.unlinkSync(stdioLogPath);
+            vi.spyOn(fs, "appendFileSync").mockImplementationOnce(() => {
+              throw new Error("Permission denied");
+            });
+            const mockParseLog = vi.fn().mockReturnValue({
+              markdown: "## Result\n",
+              mcpFailures: [],
+              maxTurnsHit: false,
+              logEntries: [{ type: "result", num_turns: 5, usage: { input_tokens: 100, output_tokens: 50 } }],
+            });
+            runLogParser({ parseLog: mockParseLog, parserName: "Copilot" });
+            expect(mockCore.warning).toHaveBeenCalledWith("[log-parser] Failed to enrich agent-stdio.log with result entry: Permission denied");
+            expect(mockCore.setFailed).not.toHaveBeenCalled();
+          } finally {
+            fs.unlinkSync(logFile);
+            fs.rmdirSync(tmpDir);
+            if (fs.existsSync(stdioLogPath)) fs.unlinkSync(stdioLogPath);
+          }
         }));
     }));
 });

@@ -58,14 +58,31 @@ package workflow
 
 import (
 	"regexp"
-
-	"github.com/github/gh-aw/pkg/logger"
+	"strings"
 )
 
-var expressionPatternsLog = logger.New("workflow:expression_patterns")
+// hasExpressionMarker reports whether s contains a GitHub Actions expression opening marker.
+// This is a permissive check used in scenarios where partial expressions should be treated
+// as dynamic values.
+func hasExpressionMarker(s string) bool {
+	return strings.Contains(s, "${{")
+}
 
-func init() {
-	expressionPatternsLog.Print("Initializing expression pattern regex compilation")
+// containsExpression reports whether s contains a complete non-empty GitHub Actions expression.
+// A complete expression has a "${{" marker that appears before a closing "}}" marker
+// with at least one character between them.
+func containsExpression(s string) bool {
+	_, afterOpen, found := strings.Cut(s, "${{")
+	if !found {
+		return false
+	}
+	closeIdx := strings.Index(afterOpen, "}}")
+	return closeIdx > 0
+}
+
+// isExpression reports whether the entire string s is a GitHub Actions expression.
+func isExpression(s string) bool {
+	return strings.HasPrefix(s, "${{") && strings.HasSuffix(s, "}}")
 }
 
 // Core Expression Patterns
@@ -101,6 +118,17 @@ var (
 	// Used for extraction rather than validation
 	AWInputsExpressionPattern = regexp.MustCompile(`\$\{\{\s*github\.aw\.inputs\.([a-zA-Z0-9_-]+)\s*\}\}`)
 
+	// AWImportInputsPattern matches github.aw.import-inputs.* patterns for import-schema form.
+	// Supports both scalar inputs and one-level deep object sub-keys:
+	//   github.aw.import-inputs.count
+	//   github.aw.import-inputs.config.apiKey
+	AWImportInputsPattern = regexp.MustCompile(`^github\.aw\.import-inputs\.[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)?$`)
+
+	// AWImportInputsExpressionPattern matches full ${{ github.aw.import-inputs.* }} expressions.
+	// Captures the full dotted path after "import-inputs." (e.g. "count" or "config.apiKey").
+	// Used for substitution of values provided via the 'with' key in import specifications.
+	AWImportInputsExpressionPattern = regexp.MustCompile(`\$\{\{\s*github\.aw\.import-inputs\.([a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)?)\s*\}\}`)
+
 	// EnvPattern matches env.* patterns
 	// Example: env.NODE_VERSION
 	EnvPattern = regexp.MustCompile(`^env\.[a-zA-Z0-9_-]+$`)
@@ -128,7 +156,23 @@ var (
 
 	// TemplateIfPattern matches {{#if condition }} template conditionals
 	// Captures the condition expression (which may contain ${{ ... }})
-	TemplateIfPattern = regexp.MustCompile(`\{\{#if\s+((?:\$\{\{[^\}]*\}\}|[^\}])*)\s*\}\}`)
+	//
+	// Expression group: (?:\$\{\{[^\}]*\}\}|[^\}\{]|\{[^\{])*
+	//   - \$\{\{[^\}]*\}\}  — already-wrapped ${{ ... }} expression
+	//   - [^\}\{]           — any character that is not } or {
+	//   - \{[^\{]           — a { not immediately followed by another { (handles ${ env refs)
+	// Using [^\}\{] (instead of [^\}]) prevents the pattern from greedily consuming
+	// {{ sequences that start a nested template tag, which would embed a raw {{elseif
+	// or similar token inside the wrapped ${{ }} expression and confuse later validation.
+	TemplateIfPattern = regexp.MustCompile(`\{\{#if\s+((?:\$\{\{[^\}]*\}\}|[^\}\{]|\{[^\{])*)\s*\}\}`)
+
+	// TemplateElseIfPattern matches elseif/else-if/else_if template conditionals in all supported
+	// syntax variants:
+	//   {{#elseif expr}}  {{#else-if expr}}  {{#else_if expr}}
+	//   {{elseif expr}}   {{else-if expr}}   {{else_if expr}}
+	// Captures the condition expression (which may contain ${{ ... }})
+	// See TemplateIfPattern for the expression group design rationale.
+	TemplateElseIfPattern = regexp.MustCompile(`\{\{#?else[-_]?if\s+((?:\$\{\{[^\}]*\}\}|[^\}\{]|\{[^\{])*)\s*\}\}`)
 )
 
 // Comparison and Literal Patterns

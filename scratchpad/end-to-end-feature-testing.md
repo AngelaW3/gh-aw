@@ -6,7 +6,7 @@ This document describes how human developers can test new features end-to-end us
 
 When developing a new feature, you can test it end-to-end by:
 
-1. Having GitHub Copilot agent modify the `dev.md` agentic workflow to use the new feature
+1. Having GitHub Copilot coding agent modify the `dev.md` agentic workflow to use the new feature
 2. Triggering the Dev workflow in the PR branch via CLI or web UI
 3. Waiting for the Dev workflow to finish and for Dev Hawk to analyze the results
 4. Iterating based on the feedback
@@ -21,14 +21,14 @@ The `dev.md` workflow is located at `.github/workflows/dev.md` and serves as a t
 
 **How to request changes:**
 
-In your pull request, instruct the GitHub Copilot agent to modify the `dev.md` workflow to exercise your new feature. For example:
+In your pull request, instruct the GitHub Copilot coding agent to modify the `dev.md` workflow to exercise your new feature. For example:
 
 ```text
 @copilot please update the dev.md workflow to test the new <feature-name> feature by:
 - Adding the necessary configuration in the frontmatter
 - Updating the task description to use the feature
 - Including validation steps to verify the feature works correctly
-```text
+```
 
 **What the agent should do:**
 
@@ -53,7 +53,7 @@ gh workflow run dev.md --ref your-branch-name
 
 # Check the workflow run status
 gh run list --workflow=dev.md --limit 5
-```text
+```
 
 #### Option B: Using the GitHub Web UI
 
@@ -110,7 +110,7 @@ Based on the results:
 
 - Review Dev Hawk's analysis in the PR comment
 - Examine the specific error messages and recommendations
-- Instruct the GitHub Copilot agent to fix the issues:
+- Instruct the GitHub Copilot coding agent to fix the issues:
   ```
   @copilot the dev workflow failed with [error]. Please fix the dev.md workflow to address this issue.
   ```
@@ -120,7 +120,7 @@ Based on the results:
 
 ```text
 Modify dev.md → Recompile → Trigger workflow → Review results → Iterate
-```text
+```
 
 Continue this cycle until the workflow succeeds and the feature works as expected.
 
@@ -139,7 +139,7 @@ tools:
 # Test New Tool Integration
 
 Use the new-tool to perform [specific task] and verify the results.
-```text
+```
 
 ### Example 2: Testing New Engine Features
 
@@ -152,7 +152,7 @@ new_feature_flag: true
 # Test New Engine Feature
 
 Demonstrate the new engine feature by [description of test].
-```text
+```
 
 ### Example 3: Testing Safe Output Enhancements
 
@@ -168,7 +168,7 @@ safe-outputs:
 # Test New Safe Output Type
 
 Create multiple instances of the new output type to verify rate limiting and targeting work correctly.
-```text
+```
 
 ## Best Practices
 

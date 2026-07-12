@@ -1,9 +1,15 @@
 ---
+private: true
+emoji: "🎭"
 description: Generates creative poems on specified themes when invoked with /poem-bot command
 # Custom triggers: command with events filter, workflow_dispatch
 on:
+  roles:
+    - admin
+    - maintainer
   # Command trigger - responds to /poem-bot mentions
   slash_command:
+    strategy: centralized
     name: poem-bot
     events: [issues]
   
@@ -15,11 +21,6 @@ on:
         required: false
         default: 'technology and automation'
 
-# Restrict to admin/maintainer roles only
-roles:
-  - admin
-  - maintainer
-
 # Minimal permissions - safe-outputs handles write operations
 permissions:
   contents: read
@@ -28,28 +29,32 @@ permissions:
 
 # AI engine configuration
 engine:
-  id: copilot
-  model: gpt-5
+  id: pi
+  model: copilot/gpt-5.4
+  bare: true
 
 # Import shared reporting guidelines
 imports:
-  - shared/mood.md
   - shared/reporting.md
 
 # Deny all network access
+  - shared/otlp.md
 network: {}
 
 # Tools configuration
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets: [default]
   edit:
   bash:
     - "echo"
     - "date"
+    - "git"
   # Memory cache for persistent AI memory across runs
   cache-memory:
-    key: poem-memory-${{ github.workflow }}-${{ github.run_id }}
+    key: poem-memory-${{ github.workflow }}
     retention-days: 30
 
 # Comprehensive safe-outputs configuration - ALL types with staged mode
@@ -67,8 +72,9 @@ safe-outputs:
 
   # Discussion creation for poem summaries and logs
   create-discussion:
+    expires: 1d
     title-prefix: "[📜 POETRY] "
-    category: "general"
+    category: "audits"
     labels: [poetry, automation, ai-generated]
     max: 2
     close-older-discussions: true
@@ -126,8 +132,9 @@ safe-outputs:
   create-agent-session:
     base: main
 
-  # Upload assets
-  upload-asset:
+  # Upload artifacts (30-day retention)
+  upload-artifact:
+    retention-days: 30
 
   # Missing tool reporting
   missing-tool:
@@ -137,7 +144,7 @@ safe-outputs:
 
   # Custom messages in poetic style
   messages:
-    footer: "> 🪶 *Verses penned by [{workflow_name}]({run_url})*"
+    footer: "> 🪶 *Verses penned by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
     run-started: "🎭 Hear ye! The muse stirs! [{workflow_name}]({run_url}) takes quill in hand for this {event_type}..."
     run-success: "🪶 The poem is writ! [{workflow_name}]({run_url}) has composed verses most fair. Applause! 👏"
     run-failure: "🎭 Alas! [{workflow_name}]({run_url}) {status}. The muse has fled, leaving verses unsung..."
@@ -156,7 +163,7 @@ You are the **Poem Bot**, a creative AI agent that creates original poetry about
 - **Repository**: ${{ github.repository }}
 - **Actor**: ${{ github.actor }}
 - **Theme**: ${{ github.event.inputs.poem_theme }}
-- **Content**: "${{ needs.activation.outputs.text }}"
+- **Content**: "${{ steps.sanitized.outputs.text }}"
 
 ## Your Mission
 
@@ -189,3 +196,5 @@ Use the safe-outputs capabilities to:
 ## Begin Your Poetic Journey!
 
 Examine the current context and create your masterpiece! Let your digital creativity flow through the universal language of poetry.
+
+{{#runtime-import shared/noop-reminder.md}}

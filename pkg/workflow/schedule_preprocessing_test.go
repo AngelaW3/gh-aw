@@ -990,6 +990,13 @@ func TestSlashCommandShorthand(t *testing.T) {
 // TestFuzzyScheduleScatteringWithRepositorySlug verifies that the repository slug (org/repo)
 // is properly included in the hash computation for schedule scattering across an organization
 func TestFuzzyScheduleScatteringWithRepositorySlug(t *testing.T) {
+	// Save and restore the global isReleaseBuild flag
+	oldIsRelease := IsRelease()
+	defer SetIsRelease(oldIsRelease)
+
+	// This test verifies release mode behavior (using repo slugs)
+	SetIsRelease(true)
+
 	tests := []struct {
 		name               string
 		workflowIdentifier string
@@ -1104,6 +1111,13 @@ func TestFuzzyScheduleScatteringWithRepositorySlug(t *testing.T) {
 // TestFuzzyScheduleScatteringAcrossOrganization verifies that workflows with the same name
 // in different repositories get different scattered schedules
 func TestFuzzyScheduleScatteringAcrossOrganization(t *testing.T) {
+	// Save and restore the global isReleaseBuild flag
+	oldIsRelease := IsRelease()
+	defer SetIsRelease(oldIsRelease)
+
+	// This test verifies release mode behavior (using repo slugs)
+	SetIsRelease(true)
+
 	// Simulate multiple repositories in an organization with same workflow name
 	repositories := []struct {
 		slug         string
@@ -1182,8 +1196,15 @@ func TestFuzzyScheduleScatteringAcrossOrganization(t *testing.T) {
 }
 
 // TestFuzzyScheduleScatteringWarningWithoutRepoSlug verifies that a warning is shown
-// when fuzzy schedule scattering occurs without repository slug
+// when fuzzy schedule scattering occurs without repository slug (in release mode)
 func TestFuzzyScheduleScatteringWarningWithoutRepoSlug(t *testing.T) {
+	// Save and restore the global isReleaseBuild flag
+	oldIsRelease := IsRelease()
+	defer SetIsRelease(oldIsRelease)
+
+	// This test verifies release mode behavior (warnings when repo slug is missing)
+	SetIsRelease(true)
+
 	frontmatter := map[string]any{
 		"on": map[string]any{
 			"schedule": []any{
@@ -1342,4 +1363,666 @@ func TestFriendlyFormatDeterminism(t *testing.T) {
 	if result1 != result3 {
 		t.Errorf("expected identical results for same workflow, got:\n===First===\n%s\n===Third===\n%s", result1, result3)
 	}
+}
+
+// TestFuzzyScheduleDevModeVsReleaseMode tests that fuzzy schedules use different seeds
+// in dev mode vs release mode
+func TestFuzzyScheduleDevModeVsReleaseMode(t *testing.T) {
+	workflowID := "test-workflow.md"
+	repoSlug := "github/gh-aw"
+
+	tests := []struct {
+		name          string
+		isRelease     bool
+		repoSlug      string
+		expectedSeed  string
+		expectWarning bool
+	}{
+		{
+			name:          "dev mode with repo slug - uses dev prefix",
+			isRelease:     false,
+			repoSlug:      repoSlug,
+			expectedSeed:  "dev/" + workflowID,
+			expectWarning: false,
+		},
+		{
+			name:          "dev mode without repo slug - uses dev prefix",
+			isRelease:     false,
+			repoSlug:      "",
+			expectedSeed:  "dev/" + workflowID,
+			expectWarning: false,
+		},
+		{
+			name:          "release mode with repo slug - uses repo slug",
+			isRelease:     true,
+			repoSlug:      repoSlug,
+			expectedSeed:  repoSlug + "/" + workflowID,
+			expectWarning: false,
+		},
+		{
+			name:          "release mode without repo slug - uses workflow ID only with warning",
+			isRelease:     true,
+			repoSlug:      "",
+			expectedSeed:  workflowID,
+			expectWarning: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Save and restore the global isReleaseBuild flag
+			oldIsRelease := IsRelease()
+			defer SetIsRelease(oldIsRelease)
+
+			// Set the isRelease flag for this test
+			SetIsRelease(tt.isRelease)
+
+			// Create compiler and set identifiers
+			compiler := NewCompiler()
+			compiler.SetWorkflowIdentifier(workflowID)
+			if tt.repoSlug != "" {
+				compiler.SetRepositorySlug(tt.repoSlug)
+			}
+
+			// Create a frontmatter with a fuzzy daily schedule
+			frontmatter := map[string]any{
+				"on": map[string]any{
+					"schedule": "daily",
+				},
+			}
+
+			// Process the schedule
+			err := compiler.preprocessScheduleFields(frontmatter, "", "")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			// Check for warnings
+			if tt.expectWarning && len(compiler.scheduleWarnings) == 0 {
+				t.Error("expected warning about missing repository slug, got none")
+			}
+			if !tt.expectWarning && len(compiler.scheduleWarnings) > 0 {
+				t.Errorf("unexpected warning: %v", compiler.scheduleWarnings)
+			}
+
+			// Extract the scattered cron expression
+			onMap := frontmatter["on"].(map[string]any)
+			scheduleArray := onMap["schedule"].([]any)
+			firstSchedule := scheduleArray[0].(map[string]any)
+			actualCron := firstSchedule["cron"].(string)
+
+			// Verify it's a valid scattered cron (not fuzzy)
+			if strings.HasPrefix(actualCron, "FUZZY:") {
+				t.Errorf("expected scattered cron, got fuzzy: %s", actualCron)
+			}
+
+			// Store the result for comparison
+			result := actualCron
+
+			// Now verify that the same seed produces the same result
+			compiler2 := NewCompiler()
+			compiler2.SetWorkflowIdentifier(workflowID)
+			if tt.repoSlug != "" {
+				compiler2.SetRepositorySlug(tt.repoSlug)
+			}
+
+			frontmatter2 := map[string]any{
+				"on": map[string]any{
+					"schedule": "daily",
+				},
+			}
+
+			err = compiler2.preprocessScheduleFields(frontmatter2, "", "")
+			if err != nil {
+				t.Fatalf("unexpected error on second compilation: %v", err)
+			}
+
+			onMap2 := frontmatter2["on"].(map[string]any)
+			scheduleArray2 := onMap2["schedule"].([]any)
+			firstSchedule2 := scheduleArray2[0].(map[string]any)
+			result2 := firstSchedule2["cron"].(string)
+
+			// Results should be identical (deterministic)
+			if result != result2 {
+				t.Errorf("scattering not deterministic: first=%s, second=%s", result, result2)
+			}
+		})
+	}
+}
+
+// TestFuzzyScheduleDevModeDifferentFromReleaseMode tests that the same workflow
+// produces different scattered times in dev mode vs release mode
+func TestFuzzyScheduleDevModeDifferentFromReleaseMode(t *testing.T) {
+	workflowID := "test-workflow.md"
+	repoSlug := "github/gh-aw"
+
+	// Save and restore the global isReleaseBuild flag
+	oldIsRelease := IsRelease()
+	defer SetIsRelease(oldIsRelease)
+
+	// Test in dev mode
+	SetIsRelease(false)
+	compilerDev := NewCompiler()
+	compilerDev.SetWorkflowIdentifier(workflowID)
+	compilerDev.SetRepositorySlug(repoSlug)
+
+	frontmatterDev := map[string]any{
+		"on": map[string]any{
+			"schedule": "daily",
+		},
+	}
+
+	err := compilerDev.preprocessScheduleFields(frontmatterDev, "", "")
+	if err != nil {
+		t.Fatalf("unexpected error in dev mode: %v", err)
+	}
+
+	onMapDev := frontmatterDev["on"].(map[string]any)
+	scheduleArrayDev := onMapDev["schedule"].([]any)
+	firstScheduleDev := scheduleArrayDev[0].(map[string]any)
+	devResult := firstScheduleDev["cron"].(string)
+
+	// Test in release mode
+	SetIsRelease(true)
+	compilerRelease := NewCompiler()
+	compilerRelease.SetWorkflowIdentifier(workflowID)
+	compilerRelease.SetRepositorySlug(repoSlug)
+
+	frontmatterRelease := map[string]any{
+		"on": map[string]any{
+			"schedule": "daily",
+		},
+	}
+
+	err = compilerRelease.preprocessScheduleFields(frontmatterRelease, "", "")
+	if err != nil {
+		t.Fatalf("unexpected error in release mode: %v", err)
+	}
+
+	onMapRelease := frontmatterRelease["on"].(map[string]any)
+	scheduleArrayRelease := onMapRelease["schedule"].([]any)
+	firstScheduleRelease := scheduleArrayRelease[0].(map[string]any)
+	releaseResult := firstScheduleRelease["cron"].(string)
+
+	// Results should be different because different seeds are used
+	// Dev mode uses "dev/test-workflow.md" and release mode uses "github/gh-aw/test-workflow.md"
+	if devResult == releaseResult {
+		t.Errorf("expected different scattered times for dev vs release mode, both got: %s", devResult)
+	}
+
+	t.Logf("Dev mode result: %s", devResult)
+	t.Logf("Release mode result: %s", releaseResult)
+}
+
+// TestLabelTriggerShorthandPreprocessing verifies that preprocessScheduleFields correctly
+// expands label trigger shorthands (e.g. "on: pull_request labeled my-label") into a
+// structured frontmatter with workflow_dispatch.inputs.item_number. These tests cover
+// the parsing side of the HasDispatchItemNumber feature so that extractDispatchItemNumber
+// can reliably detect the presence of item_number from the in-memory map.
+func TestLabelTriggerShorthandPreprocessing(t *testing.T) {
+	tests := []struct {
+		name             string
+		onValue          string
+		wantTriggerKey   string   // e.g. "pull_request", "issues", "discussion"
+		wantLabelNames   []string // label names expected in trigger config
+		wantEntitySubstr string   // substring expected in item_number description
+		wantItemNumber   bool     // whether extractDispatchItemNumber should return true
+	}{
+		{
+			name:             "pull_request labeled single label",
+			onValue:          "pull_request labeled needs-review",
+			wantTriggerKey:   "pull_request",
+			wantLabelNames:   []string{"needs-review"},
+			wantEntitySubstr: "pull request",
+			wantItemNumber:   true,
+		},
+		{
+			name:             "pull_request labeled multiple labels",
+			onValue:          "pull_request labeled bug fix",
+			wantTriggerKey:   "pull_request",
+			wantLabelNames:   []string{"bug", "fix"},
+			wantEntitySubstr: "pull request",
+			wantItemNumber:   true,
+		},
+		{
+			name:             "issue labeled single label",
+			onValue:          "issue labeled bug",
+			wantTriggerKey:   "issues",
+			wantLabelNames:   []string{"bug"},
+			wantEntitySubstr: "issue",
+			wantItemNumber:   true,
+		},
+		{
+			name:             "discussion labeled single label",
+			onValue:          "discussion labeled question",
+			wantTriggerKey:   "discussion",
+			wantLabelNames:   []string{"question"},
+			wantEntitySubstr: "discussion",
+			wantItemNumber:   true,
+		},
+		{
+			name:             "pull-request (hyphen) labeled single label",
+			onValue:          "pull-request labeled needs-review",
+			wantTriggerKey:   "pull_request",
+			wantLabelNames:   []string{"needs-review"},
+			wantEntitySubstr: "pull request",
+			wantItemNumber:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			frontmatter := map[string]any{"on": tt.onValue}
+			compiler := NewCompiler()
+			compiler.SetWorkflowIdentifier("test-workflow.md")
+
+			err := compiler.preprocessScheduleFields(frontmatter, "", "")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			// The "on" field should now be a map
+			onValue, exists := frontmatter["on"]
+			if !exists {
+				t.Fatal("expected 'on' field to exist after preprocessing")
+			}
+			onMap, ok := onValue.(map[string]any)
+			if !ok {
+				t.Fatalf("expected 'on' to be a map after preprocessing, got %T", onValue)
+			}
+
+			// Trigger key (e.g. pull_request, issues, discussion) must be present
+			triggerVal, hasTrigger := onMap[tt.wantTriggerKey]
+			if !hasTrigger {
+				t.Errorf("expected trigger key %q in 'on' map, got keys: %v", tt.wantTriggerKey, onMap)
+			} else {
+				triggerMap, ok := triggerVal.(map[string]any)
+				if !ok {
+					t.Errorf("expected trigger %q to be a map, got %T", tt.wantTriggerKey, triggerVal)
+				} else {
+					// types: [labeled]
+					types, _ := triggerMap["types"].([]any)
+					if len(types) != 1 || types[0] != "labeled" {
+						t.Errorf("expected types=[labeled], got %v", types)
+					}
+					// names must match the expected labels
+					namesRaw, _ := triggerMap["names"].([]any)
+					var names []string
+					for _, n := range namesRaw {
+						if s, isStr := n.(string); isStr {
+							names = append(names, s)
+						}
+					}
+					if !slicesEqual(names, tt.wantLabelNames) {
+						t.Errorf("expected names %v, got %v", tt.wantLabelNames, names)
+					}
+				}
+			}
+
+			// workflow_dispatch must be present with inputs.item_number
+			wdVal, hasWD := onMap["workflow_dispatch"]
+			if !hasWD {
+				t.Fatal("expected workflow_dispatch in 'on' map")
+			}
+			wdMap, ok := wdVal.(map[string]any)
+			if !ok {
+				t.Fatalf("expected workflow_dispatch to be a map, got %T", wdVal)
+			}
+			inputsVal, hasInputs := wdMap["inputs"]
+			if !hasInputs {
+				t.Fatal("expected inputs in workflow_dispatch")
+			}
+			inputsMap, ok := inputsVal.(map[string]any)
+			if !ok {
+				t.Fatalf("expected inputs to be a map, got %T", inputsVal)
+			}
+			itemNumberVal, hasItemNumber := inputsMap["item_number"]
+			if !hasItemNumber {
+				t.Fatal("expected item_number in workflow_dispatch.inputs")
+			}
+			itemNumberMap, ok := itemNumberVal.(map[string]any)
+			if !ok {
+				t.Fatalf("expected item_number to be a map, got %T", itemNumberVal)
+			}
+			desc, _ := itemNumberMap["description"].(string)
+			if !strings.Contains(desc, tt.wantEntitySubstr) {
+				t.Errorf("expected item_number description to contain %q, got %q", tt.wantEntitySubstr, desc)
+			}
+
+			// Full pipeline: extractDispatchItemNumber must return true
+			got := extractDispatchItemNumber(frontmatter)
+			if got != tt.wantItemNumber {
+				t.Errorf("extractDispatchItemNumber() = %v, want %v", got, tt.wantItemNumber)
+			}
+		})
+	}
+}
+
+// TestLabelTriggerShorthandPreprocessingErrors verifies that invalid label trigger
+// shorthands produce the expected errors, and that incomplete patterns fall through
+// without being treated as label triggers.
+func TestLabelTriggerShorthandPreprocessingErrors(t *testing.T) {
+	t.Run("pull_request labeled with only empty labels (comma-only)", func(t *testing.T) {
+		// A comma-only token is parsed as empty labels → error
+		frontmatter := map[string]any{"on": "pull_request labeled ,"}
+		compiler := NewCompiler()
+		err := compiler.preprocessScheduleFields(frontmatter, "", "")
+		if err == nil {
+			t.Error("expected an error for label trigger with empty label names, got nil")
+			return
+		}
+		if !strings.Contains(err.Error(), "label trigger shorthand requires at least one label name") {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("pull_request labeled with no labels (2 tokens - parsed as PR activity trigger, no item_number)", func(t *testing.T) {
+		// "pull_request labeled" has only 2 tokens so it doesn't match the
+		// label trigger shorthand (which needs >= 3). It is parsed instead as a
+		// plain pull_request activity-type trigger (types: [labeled]) with a bare
+		// workflow_dispatch (no inputs). extractDispatchItemNumber must return false.
+		frontmatter := map[string]any{"on": "pull_request labeled"}
+		compiler := NewCompiler()
+		err := compiler.preprocessScheduleFields(frontmatter, "", "")
+		if err != nil {
+			t.Errorf("unexpected error: %v", err)
+			return
+		}
+		onMap, ok := frontmatter["on"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected 'on' to be a map, got %T", frontmatter["on"])
+		}
+		// workflow_dispatch should exist but have no item_number input
+		if _, hasWD := onMap["workflow_dispatch"]; !hasWD {
+			t.Error("expected workflow_dispatch in 'on' map")
+		}
+		// extractDispatchItemNumber must be false — no item_number input was added
+		if extractDispatchItemNumber(frontmatter) {
+			t.Error("extractDispatchItemNumber() should be false: workflow_dispatch has no item_number inputs")
+		}
+	})
+}
+
+// TestScheduleTimezoneField verifies that the optional timezone field in schedule items
+// is validated and preserved in the output, supporting the GitHub Actions on.schedule timezone syntax.
+func TestScheduleTimezoneField(t *testing.T) {
+	tests := []struct {
+		name             string
+		frontmatter      map[string]any
+		expectedCron     string
+		expectedTimezone string
+		expectedError    bool
+		errorSubstring   string
+	}{
+		{
+			name: "schedule with valid IANA timezone",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"schedule": []any{
+						map[string]any{
+							"cron":     "30 5 * * 1-5",
+							"timezone": "America/New_York",
+						},
+					},
+				},
+			},
+			expectedCron:     "30 5 * * 1-5",
+			expectedTimezone: "America/New_York",
+		},
+		{
+			name: "schedule with UTC timezone",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"schedule": []any{
+						map[string]any{
+							"cron":     "0 2 * * *",
+							"timezone": "UTC",
+						},
+					},
+				},
+			},
+			expectedCron:     "0 2 * * *",
+			expectedTimezone: "UTC",
+		},
+		{
+			name: "schedule without timezone (backward compatible)",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"schedule": []any{
+						map[string]any{
+							"cron": "0 9 * * 1",
+						},
+					},
+				},
+			},
+			expectedCron:     "0 9 * * 1",
+			expectedTimezone: "",
+		},
+		{
+			name: "multiple schedules with mixed timezone usage",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"schedule": []any{
+						map[string]any{
+							"cron":     "30 5 * * 1-4",
+							"timezone": "America/New_York",
+						},
+						map[string]any{
+							"cron":     "30 17 * * 2,4",
+							"timezone": "Europe/London",
+						},
+					},
+				},
+			},
+			// Second schedule item checked separately in the test body below
+			expectedCron:     "30 5 * * 1-4",
+			expectedTimezone: "America/New_York",
+		},
+		{
+			name: "timezone field must be a string - non-string rejected",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"schedule": []any{
+						map[string]any{
+							"cron":     "0 2 * * *",
+							"timezone": 123,
+						},
+					},
+				},
+			},
+			expectedError:  true,
+			errorSubstring: "'timezone' field must be a string",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			compiler := NewCompiler()
+			compiler.SetWorkflowIdentifier("test-workflow.md")
+
+			err := compiler.preprocessScheduleFields(tt.frontmatter, "", "")
+
+			if tt.expectedError {
+				if err == nil {
+					t.Errorf("expected error containing '%s', got nil", tt.errorSubstring)
+					return
+				}
+				if !strings.Contains(err.Error(), tt.errorSubstring) {
+					t.Errorf("expected error containing '%s', got '%s'", tt.errorSubstring, err.Error())
+				}
+				return
+			}
+
+			if err != nil {
+				t.Errorf("unexpected error: %v", err)
+				return
+			}
+
+			onMap := tt.frontmatter["on"].(map[string]any)
+			scheduleArray := onMap["schedule"].([]any)
+			firstSchedule := scheduleArray[0].(map[string]any)
+
+			actualCron, ok := firstSchedule["cron"].(string)
+			if !ok {
+				t.Errorf("expected cron to be string, got %T", firstSchedule["cron"])
+				return
+			}
+			if actualCron != tt.expectedCron {
+				t.Errorf("expected cron '%s', got '%s'", tt.expectedCron, actualCron)
+			}
+
+			if tt.expectedTimezone != "" {
+				actualTimezone, ok := firstSchedule["timezone"].(string)
+				if !ok {
+					t.Errorf("expected timezone field to be preserved as string, got %T", firstSchedule["timezone"])
+					return
+				}
+				if actualTimezone != tt.expectedTimezone {
+					t.Errorf("expected timezone '%s', got '%s'", tt.expectedTimezone, actualTimezone)
+				}
+			} else {
+				if _, hasTimezone := firstSchedule["timezone"]; hasTimezone {
+					t.Errorf("expected no timezone field, but it was present: %v", firstSchedule["timezone"])
+				}
+			}
+
+			// Verify second schedule item for mixed timezone test
+			if tt.name == "multiple schedules with mixed timezone usage" && len(scheduleArray) > 1 {
+				secondSchedule, ok := scheduleArray[1].(map[string]any)
+				if !ok {
+					t.Errorf("expected second schedule to be map, got %T", scheduleArray[1])
+					return
+				}
+				if cron, ok := secondSchedule["cron"].(string); !ok || cron != "30 17 * * 2,4" {
+					t.Errorf("expected second cron '30 17 * * 2,4', got '%v'", secondSchedule["cron"])
+				}
+				if tz, ok := secondSchedule["timezone"].(string); !ok || tz != "Europe/London" {
+					t.Errorf("expected second timezone 'Europe/London', got '%v'", secondSchedule["timezone"])
+				}
+			}
+		})
+	}
+}
+
+// TestTriggerShorthandConditionPropagation verifies that job-level conditions from trigger
+// shorthands (e.g. deployment state filtering) are propagated into the frontmatter if: field.
+func TestTriggerShorthandConditionPropagation(t *testing.T) {
+	tests := []struct {
+		name        string
+		frontmatter map[string]any
+		wantEvent   string // expected event in on map (empty = check wantIf only)
+		wantIf      string // expected if condition (bare expression, no ${{ }})
+		wantErr     bool
+	}{
+		{
+			name: "deployment failed sets if condition",
+			frontmatter: map[string]any{
+				"on": "deployment failed",
+			},
+			wantEvent: "deployment_status",
+			wantIf:    "github.event_name != 'deployment_status' || (github.event.deployment_status.state == 'failure')",
+		},
+		{
+			name: "deployment error sets if condition",
+			frontmatter: map[string]any{
+				"on": "deployment error",
+			},
+			wantEvent: "deployment_status",
+			wantIf:    "github.event_name != 'deployment_status' || (github.event.deployment_status.state == 'error')",
+		},
+		{
+			name: "deployment failed or error sets combined if condition",
+			frontmatter: map[string]any{
+				"on": "deployment failed or error",
+			},
+			wantEvent: "deployment_status",
+			wantIf:    "github.event_name != 'deployment_status' || (github.event.deployment_status.state == 'failure' || github.event.deployment_status.state == 'error')",
+		},
+		{
+			name: "deployment failed merges with existing bare if condition",
+			frontmatter: map[string]any{
+				"on": "deployment failed",
+				"if": "github.actor != 'bot'",
+			},
+			wantEvent: "deployment_status",
+			wantIf:    "(github.actor != 'bot') && (github.event_name != 'deployment_status' || (github.event.deployment_status.state == 'failure'))",
+		},
+		{
+			name: "deployment failed merges with wrapped ${{ }} if condition",
+			frontmatter: map[string]any{
+				"on": "deployment failed",
+				"if": "${{ github.actor != 'bot' }}",
+			},
+			wantEvent: "deployment_status",
+			wantIf:    "(github.actor != 'bot') && (github.event_name != 'deployment_status' || (github.event.deployment_status.state == 'failure'))",
+		},
+		{
+			name: "deployment failed merges with if: prefix condition",
+			frontmatter: map[string]any{
+				"on": "deployment failed",
+				"if": "if: github.actor != 'bot'",
+			},
+			wantEvent: "deployment_status",
+			// if: prefix is not stripped in schedule_preprocessing, only in extractIfCondition
+			// the merge wraps the raw existing value (after wrapper strip)
+			wantIf: "(if: github.actor != 'bot') && (github.event_name != 'deployment_status' || (github.event.deployment_status.state == 'failure'))",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			compiler := NewCompiler()
+			compiler.SetWorkflowIdentifier("test-workflow.md")
+
+			err := compiler.preprocessScheduleFields(tt.frontmatter, "", "")
+			if tt.wantErr {
+				if err == nil {
+					t.Error("expected error but got none")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			// Verify event is set in on map
+			if tt.wantEvent != "" {
+				onValue, exists := tt.frontmatter["on"]
+				if !exists {
+					t.Fatal("expected 'on' field to exist")
+				}
+				onMap, ok := onValue.(map[string]any)
+				if !ok {
+					t.Fatalf("expected 'on' to be a map, got %T", onValue)
+				}
+				if _, hasEvent := onMap[tt.wantEvent]; !hasEvent {
+					t.Errorf("expected event %q in on map, got keys: %v", tt.wantEvent, mapKeys(onMap))
+				}
+			}
+
+			// Verify if condition
+			if tt.wantIf != "" {
+				ifValue, exists := tt.frontmatter["if"]
+				if !exists {
+					t.Fatal("expected 'if' field to exist in frontmatter")
+				}
+				ifStr, ok := ifValue.(string)
+				if !ok {
+					t.Fatalf("expected 'if' to be string, got %T", ifValue)
+				}
+				if ifStr != tt.wantIf {
+					t.Errorf("if condition mismatch:\n  got  %q\n  want %q", ifStr, tt.wantIf)
+				}
+			}
+		})
+	}
+}
+
+// mapKeys returns the keys of a map for use in error messages
+func mapKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	return keys
 }

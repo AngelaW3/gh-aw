@@ -43,14 +43,12 @@ on:
   issues:
     types: [opened]
 permissions:
-  issues: write
+  issues: read
   pull-requests: read
 tools:
   github:
     toolsets: [issues, pull_requests]
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 ---`,
 			expectedHasCheckout: true,
@@ -64,14 +62,12 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 tools:
   github:
     toolsets: [repos, issues, pull_requests]
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 ---`,
 			expectedHasCheckout: true,
@@ -85,7 +81,7 @@ on:
     types: [opened]
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: read
 steps:
   - name: Custom checkout
@@ -98,8 +94,6 @@ tools:
   github:
     toolsets: [issues]
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 ---`,
 			expectedHasCheckout: false,
@@ -152,31 +146,27 @@ strict: false
 				}
 			} else {
 				// For other test cases, check if checkout step is present in the agent job
-				// Extract the agent job section
-				agentJobStart := strings.Index(lockContentStr, "agent:")
-				if agentJobStart == -1 {
+				// Extract the agent job section using exact YAML job marker
+				agentJobMarker := "\n  agent:\n"
+				markerIdx := strings.Index(lockContentStr, agentJobMarker)
+				if markerIdx == -1 {
 					t.Fatalf("Agent job not found in compiled workflow")
 				}
+				agentJobStart := markerIdx + len("\n  ") // point to "agent:\n"
 
 				// Find the next job or end of file to bound the agent job section
 				agentJobEnd := len(lockContentStr)
-				nextJobIdx := strings.Index(lockContentStr[agentJobStart+6:], "\n  ")
-				if nextJobIdx != -1 {
-					// Look for the start of the next job (a line starting with two spaces followed by a word and colon)
-					searchStart := agentJobStart + 6 + nextJobIdx
-					for idx := searchStart; idx < len(lockContentStr); idx++ {
-						if lockContentStr[idx] == '\n' {
-							// Check if the next line starts a new job (at same indentation level as "agent:")
-							lineStart := idx + 1
-							if lineStart < len(lockContentStr) && lineStart+2 < len(lockContentStr) {
-								if lockContentStr[lineStart:lineStart+2] == "  " && lockContentStr[lineStart+2] != ' ' {
-									// Found a line that starts with exactly 2 spaces (not more)
-									// and has a non-space character after, indicating a new job
-									colonIdx := strings.Index(lockContentStr[lineStart:], ":")
-									if colonIdx > 0 && colonIdx < 50 { // Job names are typically short
-										agentJobEnd = idx
-										break
-									}
+				// Search for next top-level job (line starting with exactly 2 spaces + non-space)
+				searchStart := markerIdx + len(agentJobMarker)
+				for idx := searchStart; idx < len(lockContentStr); idx++ {
+					if lockContentStr[idx] == '\n' {
+						lineStart := idx + 1
+						if lineStart+2 < len(lockContentStr) {
+							if lockContentStr[lineStart:lineStart+2] == "  " && lockContentStr[lineStart+2] != ' ' {
+								colonIdx := strings.Index(lockContentStr[lineStart:], ":")
+								if colonIdx > 0 && colonIdx < 50 {
+									agentJobEnd = idx
+									break
 								}
 							}
 						}
@@ -217,13 +207,13 @@ func TestShouldAddCheckoutStep(t *testing.T) {
 		},
 		{
 			name:        "contents write permission specified, no custom steps",
-			permissions: "permissions:\n  contents: write",
+			permissions: "permissions:\n  contents: read",
 			customSteps: "",
 			expected:    true,
 		},
 		{
 			name:        "no contents permission specified, no custom steps - checkout added for .github access",
-			permissions: "permissions:\n  issues: write",
+			permissions: "permissions:\n  issues: read",
 			customSteps: "",
 			expected:    true,
 		},

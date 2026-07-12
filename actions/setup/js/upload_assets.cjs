@@ -6,11 +6,12 @@ const path = require("path");
 const crypto = require("crypto");
 const { loadAgentOutput } = require("./load_agent_output.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
+const { ERR_API, ERR_CONFIG, ERR_SYSTEM, ERR_VALIDATION } = require("./error_codes.cjs");
 
 /**
  * Normalizes a branch name to be a valid git branch name.
  *
- * IMPORTANT: Keep this function in sync with the normalizeBranchName function in safe_outputs_mcp_server.cjs
+ * IMPORTANT: Keep this function in sync with the normalizeBranchName function in normalize_branch_name.cjs
  *
  * Valid characters: alphanumeric (a-z, A-Z, 0-9), dash (-), underscore (_), forward slash (/), dot (.)
  * Max length: 128 characters
@@ -21,7 +22,6 @@ const { getErrorMessage } = require("./error_helpers.cjs");
  * 3. Removes leading and trailing dashes
  * 4. Truncates to 128 characters
  * 5. Removes trailing dashes after truncation
- * 6. Converts to lowercase
  *
  * @param {string} branchName - The branch name to normalize
  * @returns {string} The normalized branch name
@@ -49,9 +49,6 @@ function normalizeBranchName(branchName) {
   // Ensure it doesn't end with a dash after truncation
   normalized = normalized.replace(/-+$/, "");
 
-  // Convert to lowercase
-  normalized = normalized.toLowerCase();
-
   return normalized;
 }
 
@@ -62,7 +59,7 @@ async function main() {
   // Get the branch name from environment variable (required)
   const branchName = process.env.GH_AW_ASSETS_BRANCH;
   if (!branchName || typeof branchName !== "string") {
-    core.setFailed("GH_AW_ASSETS_BRANCH environment variable is required but not set");
+    core.setFailed(`${ERR_CONFIG}: GH_AW_ASSETS_BRANCH environment variable is required but not set`);
     return;
   }
 
@@ -89,14 +86,22 @@ async function main() {
 
   core.info(`Found ${uploadItems.length} upload-asset item(s)`);
 
+  // Read the staged-assets directory directly. The upload_assets job's
+  // download-artifact step writes the safe-outputs assets artifact to this exact
+  // directory, and the Go generator passes the same path via GH_AW_ASSETS_DIR, so
+  // producer and consumer can never disagree on the location. The literal fallback
+  // matches constants.TmpGhAwAssetsDir for robustness if the env var is unset.
+  const assetsDir = process.env.GH_AW_ASSETS_DIR || "/tmp/gh-aw/safeoutputs/assets";
+  core.info(`Reading staged assets from: ${assetsDir}`);
   let uploadCount = 0;
+  let missingAssetCount = 0;
   let hasChanges = false;
 
   try {
     // Check if orphaned branch already exists, if not create it
     try {
-      await exec.exec(`git rev-parse --verify origin/${normalizedBranchName}`);
-      await exec.exec(`git checkout -B ${normalizedBranchName} origin/${normalizedBranchName}`);
+      await exec.exec("git", ["rev-parse", "--verify", `origin/${normalizedBranchName}`]);
+      await exec.exec("git", ["checkout", "-B", normalizedBranchName, `origin/${normalizedBranchName}`]);
       core.info(`Checked out existing branch from origin: ${normalizedBranchName}`);
     } catch (originError) {
       // Validate that branch starts with "assets/" prefix before creating orphaned branch
@@ -111,9 +116,9 @@ async function main() {
 
       // Branch doesn't exist on origin and has valid prefix, create orphaned branch
       core.info(`Creating new orphaned branch: ${normalizedBranchName}`);
-      await exec.exec(`git checkout --orphan ${normalizedBranchName}`);
-      await exec.exec(`git rm -rf .`);
-      await exec.exec(`git clean -fdx`);
+      await exec.exec("git", ["checkout", "--orphan", normalizedBranchName]);
+      await exec.exec("git", ["rm", "-rf", "."]);
+      await exec.exec("git", ["clean", "-fdx"]);
     }
 
     // Process each asset
@@ -121,15 +126,16 @@ async function main() {
       const { fileName, sha, size, targetFileName } = asset;
 
       if (!fileName || !sha || !targetFileName) {
-        core.setFailed(`Invalid asset entry missing required fields: ${JSON.stringify(asset)}`);
+        core.setFailed(`${ERR_VALIDATION}: Invalid asset entry missing required fields: ${JSON.stringify(asset)}`);
         return;
       }
 
-      // Check if file exists in artifacts
-      const assetSourcePath = path.join("/tmp/gh-aw/safeoutputs/assets", fileName);
+      // Check if file exists in the staged-assets directory
+      const assetSourcePath = path.join(assetsDir, fileName);
       if (!fs.existsSync(assetSourcePath)) {
-        core.setFailed(`Asset file not found: ${assetSourcePath}`);
-        return;
+        core.warning(`${ERR_SYSTEM}: Asset file not found: ${assetSourcePath} — skipping`);
+        missingAssetCount++;
+        continue;
       }
 
       // Verify SHA matches
@@ -137,7 +143,7 @@ async function main() {
       const computedSha = crypto.createHash("sha256").update(fileContent).digest("hex");
 
       if (computedSha !== sha) {
-        core.setFailed(`SHA mismatch for ${fileName}: expected ${sha}, got ${computedSha}`);
+        core.setFailed(`${ERR_VALIDATION}: SHA mismatch for ${fileName}: expected ${sha}, got ${computedSha}`);
         return;
       }
 
@@ -152,16 +158,21 @@ async function main() {
         fs.copyFileSync(assetSourcePath, targetFileName);
 
         // Add to git
-        await exec.exec(`git add "${targetFileName}"`);
+        await exec.exec("git", ["add", targetFileName]);
 
         uploadCount++;
         hasChanges = true;
 
         core.info(`Added asset: ${targetFileName} (${size} bytes)`);
       } catch (error) {
-        core.setFailed(`Failed to process asset ${fileName}: ${getErrorMessage(error)}`);
+        core.setFailed(`${ERR_API}: Failed to process asset ${fileName}: ${getErrorMessage(error)}`);
         return;
       }
+    }
+
+    if (uploadCount === 0 && missingAssetCount > 0 && missingAssetCount === uploadItems.length) {
+      core.setFailed(`All ${missingAssetCount} declared assets were missing; no assets published.`);
+      return;
     }
 
     // Commit and push if there are changes (skip if staged)
@@ -169,9 +180,9 @@ async function main() {
       const commitMessage = `[skip-ci] Add ${uploadCount} asset(s)`;
       await exec.exec(`git`, [`commit`, `-m`, commitMessage]);
       if (isStaged) {
-        core.summary.addRaw("## Staged Asset Publication");
+        core.summary.addRaw("## 🎭 Staged Mode: Asset Publication Preview");
       } else {
-        await exec.exec(`git push origin ${normalizedBranchName}`);
+        await exec.exec("git", ["push", "origin", normalizedBranchName]);
         core.summary.addRaw("## Assets").addRaw(`Successfully uploaded **${uploadCount}** assets to branch \`${normalizedBranchName}\``).addRaw("");
         core.info(`Successfully uploaded ${uploadCount} assets to branch ${normalizedBranchName}`);
       }
@@ -186,7 +197,7 @@ async function main() {
       core.info("No new assets to upload");
     }
   } catch (error) {
-    core.setFailed(`Failed to upload assets: ${getErrorMessage(error)}`);
+    core.setFailed(`${ERR_API}: Failed to upload assets: ${getErrorMessage(error)}`);
     return;
   }
 

@@ -1,16 +1,24 @@
 ---
+private: true
+emoji: "🔧"
 timeout-minutes: 10
 strict: true
 on:
   schedule: daily
   workflow_dispatch:
+max-daily-ai-credits: 10000
 permissions:
   issues: read
   pull-requests: read
   contents: read
-engine: copilot
+  copilot-requests: write
+engine:
+  id: copilot
+  copilot-sdk: true
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets: [issues, pull_requests, repos]
 safe-outputs:
   assign-to-user:
@@ -18,7 +26,9 @@ safe-outputs:
   add-comment:
     target: "*"
 imports:
-  - shared/mood.md
+  - shared/otlp.md
+features:
+  gh-aw-detection: true
 ---
 
 {{#runtime-import? .github/shared-instructions.md}}
@@ -41,3 +51,5 @@ If you find a match:
 2. Use `add-comment` with a short explanation (1-2 sentences)
 
 If no unassigned issue exists, exit successfully without taking action.
+
+{{#runtime-import shared/noop-reminder.md}}

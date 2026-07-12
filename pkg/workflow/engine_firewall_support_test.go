@@ -3,39 +3,12 @@
 package workflow
 
 import (
+	"path"
 	"strings"
 	"testing"
+
+	"github.com/github/gh-aw/pkg/constants"
 )
-
-func TestSupportsFirewall(t *testing.T) {
-	t.Run("copilot engine supports firewall", func(t *testing.T) {
-		engine := NewCopilotEngine()
-		if !engine.SupportsFirewall() {
-			t.Error("Copilot engine should support firewall")
-		}
-	})
-
-	t.Run("claude engine supports firewall", func(t *testing.T) {
-		engine := NewClaudeEngine()
-		if !engine.SupportsFirewall() {
-			t.Error("Claude engine should support firewall")
-		}
-	})
-
-	t.Run("codex engine supports firewall", func(t *testing.T) {
-		engine := NewCodexEngine()
-		if !engine.SupportsFirewall() {
-			t.Error("Codex engine should support firewall")
-		}
-	})
-
-	t.Run("custom engine does not support firewall", func(t *testing.T) {
-		engine := NewCustomEngine()
-		if engine.SupportsFirewall() {
-			t.Error("Custom engine should not support firewall")
-		}
-	})
-}
 
 func TestHasNetworkRestrictions(t *testing.T) {
 	t.Run("nil permissions have no restrictions", func(t *testing.T) {
@@ -155,22 +128,6 @@ func TestCheckNetworkSupport_WithRestrictions(t *testing.T) {
 		}
 	})
 
-	t.Run("custom engine with restrictions - warning emitted", func(t *testing.T) {
-		compiler := NewCompiler()
-		engine := NewCustomEngine()
-		perms := &NetworkPermissions{
-			Allowed: []string{"example.com"},
-		}
-
-		initialWarnings := compiler.warningCount
-		err := compiler.checkNetworkSupport(engine, perms)
-		if err != nil {
-			t.Errorf("Expected no error, got: %v", err)
-		}
-		if compiler.warningCount != initialWarnings+1 {
-			t.Error("Should emit warning for custom engine with network restrictions")
-		}
-	})
 }
 
 func TestCheckNetworkSupport_StrictMode(t *testing.T) {
@@ -216,20 +173,6 @@ func TestCheckNetworkSupport_StrictMode(t *testing.T) {
 		}
 	})
 
-	t.Run("strict mode: custom engine with restrictions - error", func(t *testing.T) {
-		compiler := NewCompiler()
-		compiler.strictMode = true
-		engine := NewCustomEngine()
-		perms := &NetworkPermissions{
-			Allowed: []string{"example.com"},
-		}
-
-		err := compiler.checkNetworkSupport(engine, perms)
-		if err == nil {
-			t.Error("Expected error in strict mode for custom engine with restrictions")
-		}
-	})
-
 	t.Run("strict mode: no restrictions - no error", func(t *testing.T) {
 		compiler := NewCompiler()
 		compiler.strictMode = true
@@ -246,7 +189,6 @@ func TestCheckNetworkSupport_StrictMode(t *testing.T) {
 func TestCheckFirewallDisable(t *testing.T) {
 	t.Run("firewall enabled - no validation", func(t *testing.T) {
 		compiler := NewCompiler()
-		engine := NewCopilotEngine()
 		perms := &NetworkPermissions{
 			Allowed: []string{"example.com"},
 			Firewall: &FirewallConfig{
@@ -254,7 +196,7 @@ func TestCheckFirewallDisable(t *testing.T) {
 			},
 		}
 
-		err := compiler.checkFirewallDisable(engine, perms)
+		err := compiler.checkFirewallDisable(perms)
 		if err != nil {
 			t.Errorf("Expected no error when firewall is enabled, got: %v", err)
 		}
@@ -262,7 +204,6 @@ func TestCheckFirewallDisable(t *testing.T) {
 
 	t.Run("firewall disabled with no restrictions - no warning", func(t *testing.T) {
 		compiler := NewCompiler()
-		engine := NewCopilotEngine()
 		perms := &NetworkPermissions{
 			Firewall: &FirewallConfig{
 				Enabled: false,
@@ -270,7 +211,7 @@ func TestCheckFirewallDisable(t *testing.T) {
 		}
 
 		initialWarnings := compiler.warningCount
-		err := compiler.checkFirewallDisable(engine, perms)
+		err := compiler.checkFirewallDisable(perms)
 		if err != nil {
 			t.Errorf("Expected no error when firewall is disabled with no restrictions, got: %v", err)
 		}
@@ -281,7 +222,6 @@ func TestCheckFirewallDisable(t *testing.T) {
 
 	t.Run("firewall disabled with restrictions - warning emitted", func(t *testing.T) {
 		compiler := NewCompiler()
-		engine := NewCopilotEngine()
 		perms := &NetworkPermissions{
 			Allowed: []string{"example.com"},
 			Firewall: &FirewallConfig{
@@ -290,7 +230,7 @@ func TestCheckFirewallDisable(t *testing.T) {
 		}
 
 		initialWarnings := compiler.warningCount
-		err := compiler.checkFirewallDisable(engine, perms)
+		err := compiler.checkFirewallDisable(perms)
 		if err != nil {
 			t.Errorf("Expected no error in non-strict mode, got: %v", err)
 		}
@@ -302,7 +242,6 @@ func TestCheckFirewallDisable(t *testing.T) {
 	t.Run("strict mode: firewall disabled with restrictions - error", func(t *testing.T) {
 		compiler := NewCompiler()
 		compiler.strictMode = true
-		engine := NewCopilotEngine()
 		perms := &NetworkPermissions{
 			Allowed: []string{"example.com"},
 			Firewall: &FirewallConfig{
@@ -310,7 +249,7 @@ func TestCheckFirewallDisable(t *testing.T) {
 			},
 		}
 
-		err := compiler.checkFirewallDisable(engine, perms)
+		err := compiler.checkFirewallDisable(perms)
 		if err == nil {
 			t.Error("Expected error in strict mode when firewall is disabled with restrictions")
 		}
@@ -319,34 +258,30 @@ func TestCheckFirewallDisable(t *testing.T) {
 		}
 	})
 
-	t.Run("strict mode: firewall disabled with unsupported engine - error", func(t *testing.T) {
-		compiler := NewCompiler()
-		compiler.strictMode = true
-		engine := NewCustomEngine() // Custom engine doesn't support firewall
-		perms := &NetworkPermissions{
-			Firewall: &FirewallConfig{
-				Enabled: false,
-			},
-		}
-
-		err := compiler.checkFirewallDisable(engine, perms)
-		if err == nil {
-			t.Error("Expected error in strict mode when firewall is disabled with unsupported engine")
-		} else if !strings.Contains(err.Error(), "does not support firewall") {
-			t.Errorf("Error should mention firewall support, got: %v", err)
-		}
-	})
-
 	t.Run("nil firewall config - no validation", func(t *testing.T) {
 		compiler := NewCompiler()
-		engine := NewCopilotEngine()
 		perms := &NetworkPermissions{
 			Allowed: []string{"example.com"},
 		}
 
-		err := compiler.checkFirewallDisable(engine, perms)
+		err := compiler.checkFirewallDisable(perms)
 		if err != nil {
 			t.Errorf("Expected no error when firewall config is nil, got: %v", err)
 		}
 	})
+}
+
+func TestGenerateFirewallLogParsingStepFixesFirewallPermissions(t *testing.T) {
+	step := generateFirewallLogParsingStep("test-workflow")
+	stepContent := strings.Join(step, "\n")
+	expectedLogsDir := constants.AWFProxyLogsDir
+	expectedFirewallDir := path.Dir(expectedLogsDir)
+
+	if !strings.Contains(stepContent, "AWF_LOGS_DIR: "+expectedLogsDir) {
+		t.Error("Expected firewall log parsing step to keep AWF_LOGS_DIR set to logs directory")
+	}
+
+	if !strings.Contains(stepContent, "sudo chmod -R a+rX "+expectedFirewallDir+" 2>/dev/null || true") {
+		t.Error("Expected firewall log parsing step to chmod the parent firewall directory for logs and audit upload")
+	}
 }

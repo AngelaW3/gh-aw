@@ -5,170 +5,103 @@ sidebar:
   order: 200
 ---
 
-This reference documents frequently encountered issues when working with GitHub Agentic Workflows, organized by workflow stage and component.
+Frequently encountered issues, organized by workflow stage and component.
 
 ## Installation Issues
 
 ### Extension Installation Fails
 
-If `gh extension install github/gh-aw` fails with authentication or permission errors (common in Codespaces outside the githubnext organization), use the standalone installer:
+If `gh extension install github/gh-aw` fails, use the standalone installer (works in Codespaces and restricted networks). Pass a tag as the second argument to pin a version ([releases](https://github.com/github/gh-aw/releases)). Verify with `gh extension list`.
 
 ```bash wrap
 curl -sL https://raw.githubusercontent.com/github/gh-aw/main/install-gh-aw.sh | bash
+curl -sL https://raw.githubusercontent.com/github/gh-aw/main/install-gh-aw.sh | bash -s -- v0.40.0
 ```
-
-After installation, the binary is installed to `~/.local/share/gh/extensions/gh-aw/gh-aw` and can be used with `gh aw` commands just like the extension installation.
-
-> [!NOTE]
-> The install script works in restricted network environments (like GitHub Copilot agent runtime or corporate networks with MITM proxies) by using GitHub's "latest" release redirect, which doesn't require API access. Simply run the script without specifying a version to install the latest release.
-
-### Install Specific Version
-
-To install a specific version, pass the version tag as an argument:
-
-```bash wrap
-curl -sL https://raw.githubusercontent.com/github/gh-aw/main/install-gh-aw.sh | \
-  bash -s -- v0.40.0
-```
-
-Find available versions at the [releases page](https://github.com/github/gh-aw/releases).
-
-### Extension Not Found After Installation
-
-If you installed the extension but `gh aw` command is not found:
-
-1. Verify installation: `gh extension list`
-2. If not listed, reinstall: `gh extension install github/gh-aw`
-3. If issues persist, use the standalone installer (see above)
-
-### Codespace Authentication Issues
-
-GitHub Codespaces may have limited permissions for installing GitHub CLI extensions. If you encounter authentication errors:
-
-1. Try the standalone installer (recommended for Codespaces)
-2. Or grant additional permissions to your Codespace token
 
 ## Organization Policy Issues
 
 ### Custom Actions Not Allowed in Enterprise Organizations
 
-**Error Message:**
+**Error:** `The action github/gh-aw/actions/setup@... is not allowed in {ORG} because all actions must be from a repository owned by your enterprise, created by GitHub, or verified in the GitHub Marketplace.`
 
-```text
-The action github/gh-aw/actions/setup@a933c835b5e2d12ae4dead665a0fdba420a2d421 is not allowed in {ORG} because all actions must be from a repository owned by your enterprise, created by GitHub, or verified in the GitHub Marketplace.
-```
+**Cause:** Enterprise policies restrict which GitHub Actions can be used.
 
-**Cause:** Your enterprise organization has policies that restrict which GitHub Actions can be used. By default, workflows compiled by gh-aw use the custom action `github/gh-aw/actions/setup` which may not be allowed by your organization's policy.
-
-**Solution:** Enterprise administrators need to allow the `github/gh-aw` repository in the organization's action policies. There are two approaches:
-
-#### Option 1: Allow Specific Repositories (Recommended)
-
-Add `github/gh-aw` to your organization's allowed actions list:
-
-1. Navigate to your organization's settings: `https://github.com/organizations/YOUR_ORG/settings/actions`
-2. Under **Policies**, select **Allow select actions and reusable workflows**
-3. In the **Allow specified actions and reusable workflows** section, add:
-   ```text
-   github/gh-aw@*
-   ```
-4. Save the changes
-
-For more details, see GitHub's documentation on [managing GitHub Actions permissions for your organization](https://docs.github.com/en/organizations/managing-organization-settings/disabling-or-limiting-github-actions-for-your-organization#allowing-select-actions-and-reusable-workflows-to-run).
-
-#### Option 2: Configure Organization-Wide Policy File
-
-If your enterprise uses a centralized `policies/actions.yml` file, add the gh-aw repository to the allowlist:
+**Solution:** An admin must add `github/gh-aw@*` to the organization's allowed actions, either through Settings → Actions → Policies → "Allow select actions and reusable workflows" ([docs](https://docs.github.com/en/organizations/managing-organization-settings/disabling-or-limiting-github-actions-for-your-organization#allowing-select-actions-and-reusable-workflows-to-run)), or by editing a centralized `policies/actions.yml`:
 
 ```yaml
-# policies/actions.yml
 allowed_actions:
-  - "actions/*"  # GitHub-created actions
-  - "github/gh-aw@*"  # Allow gh-aw custom actions
+  - "actions/*"
+  - "github/gh-aw@*"
 ```
 
-Commit this file to your organization's `.github` repository. For more information about policy files, see GitHub's documentation on [creating a default community health file](https://docs.github.com/en/communities/setting-up-your-project-for-healthy-contributions/creating-a-default-community-health-file).
-
-#### Verification
-
-After updating the policy:
-
-1. Wait a few minutes for the policy to propagate
-2. Re-run your workflow
-3. If issues persist, verify the policy was applied: `https://github.com/organizations/YOUR_ORG/settings/actions`
+Wait a few minutes for policy propagation, then re-run.
 
 > [!TIP]
-> Security Consideration
-> The gh-aw custom actions are open source and can be audited at [github.com/github/gh-aw/tree/main/actions](https://github.com/github/gh-aw/tree/main/actions). The actions are pinned to specific commit SHAs in compiled workflows for security and reproducibility.
+> The gh-aw actions are open source at [github.com/github/gh-aw/tree/main/actions](https://github.com/github/gh-aw/tree/main/actions) and pinned to specific SHAs.
 
 ## Repository Configuration Issues
 
 ### Actions Restrictions Reported During Init
 
-When running `gh aw add-wizard` or `gh aw init`, you may encounter errors about repository Actions configuration. Agentic workflows compile to standard GitHub Actions YAML that depends on infrastructure actions like `actions/checkout`. If your repository blocks these, workflows won't execute.
+The CLI validates three permission layers. Fix restrictions in Repository Settings → Actions → General:
 
-The CLI validates three permission layers:
-
-**Actions completely turned off:** Your repo has Actions disabled entirely. Workflows upload successfully but never trigger. Fix: Repository Settings → Actions → General → toggle Actions on. Reference: [Managing Actions settings](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository).
-
-**Local-only restriction:** You've configured "Allow [owner] actions only", which blocks external actions including GitHub's own. Agentic workflows need `actions/checkout`, `actions/setup-node`, etc. Fix: Settings → Actions → General → switch to "Allow all actions" or "Allow select actions" with GitHub-created ones enabled. Reference: [Managing Actions permissions](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#managing-github-actions-permissions-for-your-repository).
-
-**Selective allowlist without GitHub:** You're using action allowlists but didn't check "Allow actions created by GitHub". Fix: Settings → Actions → General → Actions permissions → enable the GitHub checkbox. Reference: [Allowing specific actions](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#allowing-select-actions-and-reusable-workflows-to-run).
+1. **Actions disabled**: Enable Actions ([docs](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository))
+2. **Local-only**: Switch to "Allow all actions" or enable GitHub-created actions ([docs](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#managing-github-actions-permissions-for-your-repository))
+3. **Selective allowlist**: Enable "Allow actions created by GitHub" checkbox ([docs](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#allowing-select-actions-and-reusable-workflows-to-run))
 
 > [!NOTE]
-> Organization-owned repositories inherit org-level Actions policies that override repository settings. If settings appear grayed out, request changes from org admins.
+> Organization policies override repository settings. Contact admins if settings are grayed out.
 
 ## Workflow Compilation Issues
 
-### Workflow Won't Compile
+### Frontmatter Field Not Taking Effect
 
-If `gh aw compile` fails, check YAML frontmatter syntax (proper indentation with spaces, colons with spaces after them), verify required fields like `on:` are present, and ensure field types match the schema. Use `gh aw compile --verbose` for detailed error messages.
+If a frontmatter setting appears to be silently ignored, the field name may be misspelled. The compiler does not warn about unknown field names — they are silently discarded.
 
-### Lock File Not Generated
+> [!WARNING]
+> Common frontmatter field name mistakes:
+>
+> | Wrong | Correct |
+> |-------|---------|
+> | `agent:` | `engine:` |
+> | `mcp-servers:` | `tools:` (under which MCP servers are configured) |
+> | `tool-sets:` | `toolsets:` (under `tools.github:`) |
+> | `allowed_repos:` | `allowed-repos:` (under `tools.github:`) |
+> | `timeout:` | `timeout-minutes:` |
+>
+> Run `gh aw compile --verbose` to confirm which settings were parsed. If your setting is missing from the output, check the [Frontmatter Reference](/gh-aw/reference/frontmatter/) for the correct field name.
 
-If `.lock.yml` isn't created, fix compilation errors first (`gh aw compile 2>&1 | grep -i error`) and verify write permissions on `.github/workflows/`.
+### Compilation Failures
 
-### Orphaned Lock Files
-
-Remove old `.lock.yml` files after deleting `.md` files with `gh aw compile --purge`.
+- **Won't compile:** check YAML syntax (indentation, colons with spaces), required fields (`on:`), and types against the schema; use `gh aw compile --verbose`.
+- **Lock file not generated:** fix errors (`gh aw compile 2>&1 | grep -i error`) and check write permissions on `.github/workflows/`.
+- **Orphaned lock files:** clear stale `.lock.yml` files with `gh aw compile --purge` after deleting `.md` workflows.
 
 ## Import and Include Issues
 
-### Import File Not Found
-
-Import paths are relative to repository root. Verify the file exists and is committed (`git status`). Example paths: `.github/workflows/shared/tools.md` (from repo root) or `shared/security-notice.md` (relative to `.github/workflows/`).
-
-### Multiple Agent Files Error
-
-Import only one file from `.github/agents/` per workflow. Use other imports for shared content like tools.
-
-### Circular Import Dependencies
-
-If compilation hangs, check for import files that import each other. Remove circular references by reviewing the import chain.
+- **Import file not found:** import paths are relative to the repository root (e.g., `.github/workflows/shared/tools.md`); verify with `git status`.
+- **Multiple agent files error:** import only one `.github/agents/` file per workflow.
+- **Circular dependencies:** compilation hangs indicate circular imports — remove the circular reference.
 
 ## Tool Configuration Issues
 
 ### GitHub Tools Not Available
 
-Configure GitHub tools using `toolsets:` (recommended) or verify tool names from the [tools reference](/gh-aw/reference/tools/):
+Configure using `toolsets:` ([tools reference](/gh-aw/reference/github-tools/)):
 
 ```yaml wrap
 tools:
   github:
-    toolsets: [repos, issues]  # Recommended: use toolsets
+    toolsets: [repos, issues]
 ```
 
 ### Toolset Missing Expected Tools
 
-If tools you expect are not available after configuring toolsets:
-
-1. **Verify the right toolset**: Check the [toolset contents](/gh-aw/reference/tools/#toolset-contents) to find which toolset contains your tool
-2. **Add additional toolsets**: Combine toolsets as needed (e.g., `toolsets: [default, actions]`)
-3. **Inspect configuration**: Run `gh aw mcp inspect <workflow>` to see available tools
+Check [GitHub Toolsets](/gh-aw/reference/github-tools/), combine toolsets (`toolsets: [default, actions]`), or inspect with `gh aw mcp inspect <workflow>`.
 
 ### MCP Server Connection Failures
 
-Verify the MCP server package is installed and configuration syntax is valid. Ensure required environment variables are set:
+Verify package installation, syntax, and environment variables:
 
 ```yaml
 mcp-servers:
@@ -179,25 +112,106 @@ mcp-servers:
       API_KEY: "${{ secrets.MCP_API_KEY }}"
 ```
 
-### Playwright Network Access Denied
+### OpenCode/Crush MCP Tools Not Being Called
 
-Add blocked domains to the `allowed_domains` list:
+When integrating OpenCode-compatible engines (such as `crush`), runs can complete without ever invoking MCP or file tools. Use this `.crush.json`. Port `10004` is the local AWF API proxy port (with `--enable-api-proxy`); `MCP_GATEWAY_PORT` and `MCP_GATEWAY_API_KEY` are expanded from workflow env at runtime (substitute concrete values when running outside a workflow):
+
+```json
+{
+  "provider": {
+    "copilot-proxy": {
+      "name": "Copilot Proxy",
+      "type": "openai-compatible",
+      "baseURL": "http://host.docker.internal:10004",
+      "models": ["gpt-4.1", "claude-sonnet-4-6"]
+    }
+  },
+  "model": "copilot-proxy/claude-sonnet-4-6",
+  "mcp": {
+    "safeoutputs": {
+      "type": "http",
+      "url": "http://host.docker.internal:${MCP_GATEWAY_PORT}/mcp/safeoutputs",
+      "headers": { "Authorization": "${MCP_GATEWAY_API_KEY}" },
+      "disabled": false,
+      "timeout": 30000
+    }
+  },
+  "agent": {
+    "build": {
+      "permission": {
+        "bash": "allow", "edit": "allow", "read": "allow",
+        "glob": "allow", "grep": "allow", "write": "allow",
+        "external_directory": "allow"
+      }
+    }
+  }
+}
+```
+
+Key gotchas:
+
+- Crush/OpenCode does not auto-discover MCP servers — declare an explicit top-level `mcp` block with routed URLs (`http://host.docker.internal:${MCP_GATEWAY_PORT}/mcp/<server-name>`).
+- Use `agent.build.permission` (singular) — `permissions` is silently ignored, leaving tools unavailable.
+- `external_directory` defaults to `ask` in non-interactive mode, which becomes an implicit deny. Set it to `allow` only when access outside the workspace (e.g., `/tmp`, mounted dirs) is required.
+- For direct Copilot endpoints (`api.githubcopilot.com`), do **not** append `/v1`. For other OpenAI-compatible providers, use the provider's documented base path so `/chat/completions` is appended correctly. Keep the local proxy URL (`http://host.docker.internal:10004`) as-is.
+- When using `--enable-api-proxy`, pass `COPILOT_GITHUB_TOKEN` in the execute step's `env:` so the proxy can authenticate:
 
 ```yaml wrap
-tools:
-  playwright:
-    allowed_domains: ["github.com", "*.github.io"]
+- name: Execute
+  env:
+    COPILOT_GITHUB_TOKEN: ${{ steps.copilot-token.outputs.token }}
+  run: |
+    awf --enable-api-proxy <workflow-args> -- crush run "<prompt>"
 ```
+
+### Playwright Network Access Denied
+
+Add domains to `network.allowed`:
+
+```yaml wrap
+network:
+  allowed:
+    - github.com
+    - "*.github.io"
+```
+
+### Cannot Find Module 'playwright'
+
+`Error: Cannot find module 'playwright'` — Playwright is provided as MCP tools, not as an npm package. Use the MCP tools instead of `require('playwright')`:
+
+```javascript
+// ❌ Don't: const playwright = require('playwright')
+// ✅ Do: use MCP tools
+await mcp__playwright__browser_navigate({ url: "https://example.com" });
+await mcp__playwright__browser_snapshot();
+```
+
+See [Playwright Tool documentation](/gh-aw/reference/tools/#playwright-tool-playwright) for all available tools.
+
+### Playwright MCP Initialization Failure (EOF Error)
+
+`Failed to register tools error="initialize: EOF" name=playwright` — Chromium crashes before tool registration completes due to missing Docker security flags. Upgrade to 0.41.0+ with `gh extension upgrade gh-aw`.
 
 ## Permission Issues
 
 ### Write Operations Fail
 
-Use safe outputs, or ask for new safe output types if needed.
+All writes (issues, comments, PR updates) must go through the `safe-outputs` system — declare the types your workflow needs in frontmatter:
+
+```yaml wrap
+safe-outputs:
+  create-issue:
+    title-prefix: "[bot] "
+    labels: [automation]
+  add-comment:      # no configuration required; uses defaults
+  update-issue:     # no configuration required; uses defaults
+```
+
+If your operation isn't in the [Safe Outputs reference](/gh-aw/reference/safe-outputs/), it may not be supported yet. See the [Safe Outputs Specification](/gh-aw/specs/safe-outputs-specification/) for the full list.
 
 ### Safe Outputs Not Creating Issues
 
-Disable staged mode to create issues (not just preview):
+Disable staged mode:
 
 ```yaml wrap
 safe-outputs:
@@ -207,213 +221,199 @@ safe-outputs:
     labels: [automation]
 ```
 
-### Token Permission Errors
-
-Add permissions to `GITHUB_TOKEN` or use a custom token:
-
-```yaml wrap
-# Increase GITHUB_TOKEN permissions
-permissions:
-  contents: write
-  issues: write
-
-# Or use custom token
-safe-outputs:
-  github-token: ${{ secrets.CUSTOM_PAT }}
-  create-issue:
-```
-
 ### Project Field Type Errors
 
-If you receive errors like "The field of type repository is currently not supported" when using `update-project`:
-
-**Problem**: GitHub Projects has built-in field types (like REPOSITORY) that are reserved and cannot be created or updated via the API. Using field names that match these reserved types causes errors.
-
-**Solution**: Use different field names to avoid conflicts with GitHub's built-in types:
+GitHub Projects reserves field names like `REPOSITORY`. Use alternatives (`repo`, `source_repository`, `linked_repo`):
 
 ```yaml wrap
-# ❌ Wrong - "repository" conflicts with REPOSITORY built-in type
+# ❌ Wrong: repository
+# ✅ Correct: repo
 safe-outputs:
   update-project:
     fields:
-      repository: "myorg/myrepo"
-
-# ✅ Correct - Use alternative field names
-safe-outputs:
-  update-project:
-    fields:
-      repo: "myorg/myrepo"              # Short form
-      source_repository: "myorg/myrepo" # Descriptive
-      linked_repo: "myorg/myrepo"       # Clear alternative
+      repo: "myorg/myrepo"
 ```
 
-**Reserved field names to avoid**:
-
-- `repository` (REPOSITORY type - not supported via API)
-
-If a field already exists with an unsupported type, delete it in the GitHub Projects UI and recreate it with a different name.
+Delete conflicting fields in Projects UI and recreate.
 
 ## Engine-Specific Issues
 
-### Copilot CLI Not Found
+- **Copilot CLI not found:** verify compilation succeeded — compiled workflows include CLI installation steps.
+- **Model not available:** use the default (`engine: copilot`) or specify an available model (`engine: {id: copilot, model: gpt-4}`).
 
-The compiled workflow should automatically include CLI installation steps. If missing, verify compilation succeeded.
+### Copilot License or Inference Access Issues
 
-### Model Not Available
+If a workflow fails at the Copilot inference step despite a correctly configured `COPILOT_GITHUB_TOKEN` (authentication or quota errors), the PAT owner may lack a valid Copilot license or inference access. Test locally with the [Copilot CLI](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/use-copilot-cli):
 
-Use the default model or specify an available one:
+```bash
+export COPILOT_GITHUB_TOKEN="<your-github-pat>"
+copilot -p "write a haiku"
+```
 
-```yaml wrap
-engine: copilot  # Default model
+If this fails, contact your organization administrator to enable Copilot for the token owner.
 
-# Or specify model
+> [!NOTE]
+> `COPILOT_GITHUB_TOKEN` must belong to a user account with an active Copilot subscription. Org-managed licenses may impose additional restrictions on programmatic API access.
+
+## GitHub Enterprise Server Issues
+
+> [!TIP]
+> For a complete walkthrough of setting up and debugging workflows on **GHE Cloud with data residency** (`*.ghe.com`), see [Debugging GHE Cloud with Data Residency](/gh-aw/troubleshooting/debug-ghe/).
+
+### Copilot Engine Prerequisites on GHES
+
+Before running Copilot-based workflows on GHES, verify:
+
+- **Site admin:** GitHub Connect enabled (links GHES to github.com for Copilot cloud services), enterprise-level Copilot licensing activated, and outbound HTTPS allowed to `api.githubcopilot.com` and `api.enterprise.githubcopilot.com`.
+- **Enterprise/org admin:** a Copilot seat assigned to the `COPILOT_GITHUB_TOKEN` owner, and the org Copilot policy permits usage.
+- **Workflow config:**
+
+  ```aw wrap
+  engine:
+    id: copilot
+    api-target: api.enterprise.githubcopilot.com
+  network:
+    allowed:
+      - defaults
+      - api.enterprise.githubcopilot.com
+  ```
+
+See [Enterprise API Endpoint](/gh-aw/reference/engines/#enterprise-api-endpoint-api-target) for GHEC/GHES `api-target` values.
+
+### Copilot GHES: Common Error Messages
+
+| Error | Cause | Fix |
+|-------|-------|-----|
+| `Error loading models: 400 Bad Request` | Enterprise Copilot not licensed or GitHub Connect not enabled | Enable GitHub Connect and enterprise Copilot in site admin settings |
+| `403 "unauthorized: not licensed to use Copilot"` | No Copilot seat for PAT owner | Site admin enables Copilot; org admin assigns a seat to the token owner |
+| `403 "Resource not accessible by personal access token"` | Wrong token type or missing permissions | Use fine-grained PAT with **Copilot Requests: Read**, or classic PAT with `copilot` scope — see [`COPILOT_GITHUB_TOKEN`](/gh-aw/reference/auth/#copilot_github_token) |
+| `Could not resolve to a Repository` | `GH_HOST` not set in custom jobs | Recompile (`gh aw compile`), or set `GH_HOST=github.company.com` explicitly for local CLI commands |
+| Firewall blocking `api.<ghes-host>` | Domain not in allowed list | Add to `network.allowed` (see below) |
+| `gh aw add-wizard` creates PR on github.com | Not inside a GHES repo clone | Run from within GHES repo, or use `gh aw add` + `gh pr create` |
+
+For firewall issues, add the GHES domain to your workflow's allowed list:
+
+```aw wrap
 engine:
   id: copilot
-  model: gpt-4
+  api-target: api.company.ghe.com
+network:
+  allowed:
+    - defaults
+    - company.ghe.com
+    - api.company.ghe.com
 ```
 
 ## Context Expression Issues
 
-### Unauthorized Expression
-
-Use only [allowed expressions](/gh-aw/reference/templating/) like `github.event.issue.number`, `github.repository`, or `needs.activation.outputs.text`. Expressions like `secrets.GITHUB_TOKEN` or `env.MY_VAR` are not allowed.
-
-### Sanitized Context Empty
-
-`needs.activation.outputs.text` is only populated for issue, PR, or comment events (e.g., `on: issues:`) but not for other triggers like `push:`.
+- **Unauthorized expression:** use only [allowed expressions](/gh-aw/reference/templating/) (`github.event.issue.number`, `github.repository`, `steps.sanitized.outputs.text`). `secrets.*` and `env.*` are disallowed.
+- **Sanitized context empty:** `steps.sanitized.outputs.text` requires issue/PR/comment events (`on: issues:`), not `push:` or similar triggers.
 
 ## Build and Test Issues
 
-### Documentation Build Fails
-
-Install dependencies, check for malformed frontmatter or MDX syntax, and fix broken links:
-
-```bash wrap
-cd docs
-rm -rf node_modules package-lock.json
-npm install
-npm run build
-```
-
-### Tests Failing After Changes
-
-Format code and check for issues before running tests:
-
-```bash wrap
-make fmt
-make lint
-make test-unit
-```
+- **Documentation build fails:** clean install (`cd docs && rm -rf node_modules package-lock.json && npm install && npm run build`) and check for malformed frontmatter, MDX syntax errors, or broken links.
+- **Tests failing after changes:** run `make fmt && make lint && make test-unit` before iterating.
 
 ## Network and Connectivity Issues
 
 ### Firewall Denials for Package Registries
 
-If you're experiencing firewall denials when installing packages from npm, PyPI, Docker Hub, or other registries, add the appropriate ecosystem identifier to your network configuration:
+Add ecosystem identifiers ([Network Configuration Guide](/gh-aw/guides/network-configuration/)):
 
 ```yaml wrap
 network:
   allowed:
-    - defaults       # Basic infrastructure
-    - python        # For PyPI and pip
-    - node          # For npm, yarn, pnpm
-    - containers    # For Docker Hub, GHCR
-    - go            # For Go modules
+    - defaults    # Infrastructure
+    - python      # PyPI
+    - node        # npm
+    - containers  # Docker
+    - go          # Go modules
 ```
 
-See the [Network Configuration Guide](/gh-aw/guides/network-configuration/) for complete examples, ecosystem domain lists, and troubleshooting steps.
+### Other Network Issues
 
-### URLs Appearing as "(redacted)"
-
-If URLs in workflow outputs or sanitized content show as `(redacted)`, the domain is not in the allowed list. Content sanitization automatically filters URLs from untrusted domains to prevent data exfiltration.
-
-Add the domain to your workflow's `network:` configuration:
-
-```yaml wrap
-network:
-  allowed:
-    - defaults              # Basic infrastructure
-    - "api.example.com"     # Add your domain here
-```
-
-Default allowed domains include GitHub domains (`github.com`, `githubusercontent.com`, etc.). For more configuration options, see [Network Permissions](/gh-aw/reference/network/).
-
-### Cannot Download Remote Imports
-
-Verify network access and GitHub authentication:
-
-```bash wrap
-curl -I https://raw.githubusercontent.com/github/gh-aw/main/README.md
-gh auth status
-```
-
-### MCP Server Connection Timeout
-
-Use a local MCP server if HTTP connections timeout:
-
-```yaml wrap
-mcp-servers:
-  my-server:
-    command: "node"
-    args: ["./server.js"]
-```
+- **URLs appearing as `(redacted)`:** add domains to the allowed list ([Network Permissions](/gh-aw/reference/network/)) — e.g., `allowed: [defaults, "api.example.com"]`.
+- **Cannot download remote imports:** verify network (`curl -I https://raw.githubusercontent.com/github/gh-aw/main/README.md`) and auth (`gh auth status`).
+- **MCP server connection timeout:** use local servers (`command: "node"`, `args: ["./server.js"]`).
 
 ## Cache Issues
 
-### Cache Not Restoring
+- **Cache not restoring:** verify key patterns match (caches expire after 7 days) — `cache: { key: deps-${{ hashFiles('package-lock.json') }}, restore-keys: deps- }`.
+- **Cache memory not persisting:** configure the cache-memory MCP server — `tools.cache-memory.key: memory-${{ github.workflow }}-${{ github.run_id }}`.
 
-Verify cache key patterns match and note that caches expire after 7 days:
+## Integrity Filtering Blocking Expected Content
 
-```yaml wrap
-cache:
-  key: deps-${{ hashFiles('package-lock.json') }}
-  restore-keys: deps-
-```
+On public repositories, `min-integrity: approved` is applied automatically — restricting agent visibility to content from owners, members, and collaborators. As a result, workflows can't see issues, PRs, or comments from external contributors, and triage workflows don't process community contributions.
 
-### Cache Memory Not Persisting
-
-Configure cache properly for the memory MCP server:
+To allow all contributors (only safe when the workflow validates input and uses restrictive safe outputs):
 
 ```yaml wrap
 tools:
-  cache-memory:
-    key: memory-${{ github.workflow }}-${{ github.run_id }}
+  github:
+    min-integrity: none
 ```
+
+Use `min-integrity: unapproved` as a middle ground for community triage workflows. See [Integrity Filtering](/gh-aw/reference/integrity/) for details.
 
 ## Workflow Failures and Debugging
 
+### Timeout Errors
+
+GitHub Actions marks the run as `timed_out` when the job exceeds `timeout-minutes` (default: 20 min). The table below maps each engine's error patterns to the right fix; after updating frontmatter, recompile with `gh aw compile`. See [Long Build Times](/gh-aw/reference/sandbox/#long-build-times) for caching strategies and self-hosted runner recommendations.
+
+| Engine | Error Pattern | Fix Setting |
+|--------|--------------|-------------|
+| All | `The job has exceeded the maximum execution time of N minutes` | `timeout-minutes: N` in frontmatter |
+| Claude | `Bash tool timed out after 60 seconds` | `tools: timeout: N` (default: 60s) |
+| Claude | `Reached maximum number of turns (N). Stopping.` | `max-turns: N` |
+| Codex | `Tool call timed out after 120 seconds` | `tools: timeout: N` (default: 120s) |
+| Copilot | *(task incomplete, workflow succeeds)* | `max-continuations: N` |
+| Any | `Failed to register tools error="initialize: timeout"` | `tools: startup-timeout: N` |
+
+```yaml wrap
+timeout-minutes: 60      # job-level limit
+tools:
+  timeout: 600           # per-tool-call limit (seconds)
+  startup-timeout: 300   # MCP server startup limit (seconds)
+max-turns: 30            # Claude: max turns
+max-continuations: 5     # Copilot: autopilot continuations
+```
+
 ### Why Did My Workflow Fail?
 
-Common failure reasons include:
+Common causes: missing tokens, permission mismatches, network restrictions, disabled tools, or rate limits. The fastest path is to ask an agent with the run URL — it audits logs, identifies the root cause, and suggests fixes.
 
-- **Missing or incorrect tokens**: Verify `COPILOT_GITHUB_TOKEN` or engine-specific API keys are configured
-- **Permission mismatches**: Check `permissions:` section matches required operations
-- **Network restrictions**: Verify domains in `network.allowed` include all required endpoints
-- **Disabled tools**: Ensure needed tools are enabled in the `tools:` configuration
-- **AI API rate limits**: Check your AI provider's usage and quotas
+Using Copilot Chat (requires [agentic authoring setup](/gh-aw/guides/agentic-authoring/#configuring-your-repository)):
 
-Use `gh aw audit <run-id>` to investigate failures in detail.
+```text wrap
+agentic-workflows debug https://github.com/OWNER/REPO/actions/runs/RUN_ID
+```
 
-### How Do I Debug a Failing Workflow?
+Using any coding agent (no setup required):
 
-1. **Check workflow logs**: View in GitHub Actions UI or use `gh aw logs`
-2. **Audit the run**: Use `gh aw audit <run-id>` for detailed analysis
-3. **Inspect compiled workflow**: Check `.lock.yml` for unexpected configuration
-4. **Use Copilot Chat**: Run `/agent agentic-workflows debug` for guided debugging
-5. **Watch compilation**: Use `gh aw compile --watch` during development
+```text wrap
+Debug this workflow run using https://raw.githubusercontent.com/github/gh-aw/main/debug.md
+The failed workflow run is at https://github.com/OWNER/REPO/actions/runs/RUN_ID
+```
 
-### Debugging Strategies
+For manual investigation: `gh aw audit <run-id>`, `gh aw logs`, inspect `.lock.yml`. See the [Debugging Workflows](/gh-aw/troubleshooting/debugging/) guide for a full walkthrough.
 
-Enable verbose compilation (`gh aw compile --verbose`), set `ACTIONS_STEP_DEBUG = true` for debug logging, inspect generated lock files (`cat .github/workflows/my-workflow.lock.yml`), check MCP configuration (`gh aw mcp inspect my-workflow`), and review logs (`gh aw logs my-workflow` or `gh aw audit RUN_ID`).
+### Enable Debug Logging
+
+Enable verbose mode (`--verbose`), set `ACTIONS_STEP_DEBUG = true`, or inspect MCP config (`gh aw mcp inspect`). The `DEBUG` environment variable activates detailed internal logging for any `gh aw` command — output goes to `stderr` and each line shows the namespace (`workflow:compiler`), message, and time since the previous entry. Common namespaces: `cli:compile_command`, `workflow:compiler`, `workflow:expression_extraction`, `parser:frontmatter`. Wildcards match any suffix.
+
+```bash
+DEBUG=* gh aw compile                              # all logs
+DEBUG=workflow:* gh aw compile my-workflow         # specific package
+DEBUG=workflow:*,cli:* gh aw compile my-workflow   # multiple packages
+DEBUG=*,-workflow:test gh aw compile my-workflow   # exclude a logger
+DEBUG_COLORS=0 DEBUG=* gh aw compile 2>&1 | tee debug.log  # capture to file
+```
 
 ## Operational Runbooks
 
-For systematic investigation and resolution of workflow health issues, see:
-
-- [**Workflow Health Monitoring Runbook**](https://github.com/github/gh-aw/blob/main/.github/aw/runbooks/workflow-health.md) - Comprehensive guide for diagnosing missing-tool errors, authentication failures, and configuration issues
-
-The runbook includes step-by-step procedures, case studies from real incidents, and quick reference commands for workflow troubleshooting.
+See [Workflow Health Monitoring Runbook](https://github.com/github/gh-aw/blob/main/.github/aw/runbooks/workflow-health.md) for diagnosing errors.
 
 ## Getting Help
 
-Review [reference docs](/gh-aw/reference/workflow-structure/), search [existing issues](https://github.com/github/gh-aw/issues), enable debugging with verbose flags, or create a new issue with reproduction steps. See also: [Error Reference](/gh-aw/troubleshooting/errors/) and [Frontmatter Reference](/gh-aw/reference/frontmatter/).
+Review [reference docs](/gh-aw/reference/workflow-structure/), search [existing issues](https://github.com/github/gh-aw/issues), or create an issue. See [Error Reference](/gh-aw/troubleshooting/errors/) and [Frontmatter Reference](/gh-aw/reference/frontmatter/).

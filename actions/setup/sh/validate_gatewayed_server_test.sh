@@ -1,4 +1,6 @@
 #!/bin/bash
+set +o histexpand
+
 # Test script for validate_gatewayed_server.sh
 set -e
 
@@ -289,7 +291,7 @@ test_mixed_servers() {
   "mcpServers": {
     "safeinputs": {
       "command": "gh",
-      "args": ["aw", "mcp-server", "--mode", "safe-inputs"]
+      "args": ["aw", "mcp-server", "--mode", "mcp-scripts"]
     },
     "safeoutputs": {
       "command": "gh",

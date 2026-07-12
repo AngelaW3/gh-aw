@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "📝"
 name: Documentation Noob Tester
 description: Tests documentation as a new user would, identifying confusing or broken steps in getting started guides
 on:
@@ -8,27 +10,94 @@ permissions:
   contents: read
   issues: read
   pull-requests: read
-engine: copilot
+  copilot-requests: write
+engine:
+  id: copilot
+  copilot-sdk: true
 timeout-minutes: 30
+runtimes:
+  node:
+    version: "22"
 tools:
+  cli-proxy: true
+  timeout: 120  # Playwright navigation on Astro dev server can take >60s; increase to 120s
   playwright:
+    mode: cli
   edit:
   bash:
     - "*"
 safe-outputs:
   upload-asset:
-  create-discussion:
-    category: "general"
-    close-older-discussions: true
-
+    max: 10
+    allowed-exts: [.png, .jpg, .jpeg, .svg]
 network:
   allowed:
     - defaults
     - node
 
 imports:
-  - shared/mood.md
+  - uses: shared/daily-audit-base.md
+    with:
+      title-prefix: "[docs-noob-tester] "
+      expires: 1d
   - shared/docs-server-lifecycle.md
+  - shared/keep-it-short.md
+  - shared/otlp.md
+pre-agent-steps:
+  - name: Start docs server
+    env:
+      EXPR_GITHUB_WORKSPACE: ${{ github.workspace }}
+    run: |
+      cd "$EXPR_GITHUB_WORKSPACE"
+      nohup make dev-docs > /tmp/gh-aw/agent/preview.log 2>&1 &
+      PID=$!
+      echo $PID > /tmp/gh-aw/agent/server.pid
+      echo "Server PID: $PID"
+  - name: Wait for server readiness
+    run: |
+      MAX_WAIT=135  # 45 attempts × 3s = 135s max wait
+      WAITED=0
+      until (echo > /dev/tcp/127.0.0.1/4321) > /dev/null 2>&1; do
+        # Check if the server process has already died
+        if [ -f /tmp/gh-aw/agent/server.pid ] && ! kill -0 "$(cat /tmp/gh-aw/agent/server.pid)" 2>/dev/null; then
+          echo "::error::Documentation server process died before opening port 4321. Server log:"
+          cat /tmp/gh-aw/agent/preview.log
+          exit 1
+        fi
+        WAITED=$((WAITED + 3))
+        if [ $WAITED -ge $MAX_WAIT ]; then
+          echo "::error::Documentation server port 4321 did not open after ${MAX_WAIT}s. Server log:"
+          cat /tmp/gh-aw/agent/preview.log
+          exit 1
+        fi
+        echo "Waiting for docs port... ($WAITED/${MAX_WAIT}s)"
+        sleep 3
+      done
+      WAITED=0
+      until curl -sf http://localhost:4321/gh-aw/ > /dev/null 2>&1; do
+        # Check if the server process has already died
+        if [ -f /tmp/gh-aw/agent/server.pid ] && ! kill -0 "$(cat /tmp/gh-aw/agent/server.pid)" 2>/dev/null; then
+          echo "::error::Documentation server process died before becoming ready. Server log:"
+          cat /tmp/gh-aw/agent/preview.log
+          exit 1
+        fi
+        WAITED=$((WAITED + 3))
+        if [ $WAITED -ge $MAX_WAIT ]; then
+          echo "::error::Documentation server did not start after ${MAX_WAIT}s. Server log:"
+          cat /tmp/gh-aw/agent/preview.log
+          exit 1
+        fi
+        echo "Waiting for server... ($WAITED/${MAX_WAIT}s)"
+        sleep 3
+      done
+      echo "Server ready at http://localhost:4321/gh-aw/!"
+  - name: Write server URL for agent
+    run: |
+      mkdir -p /tmp/gh-aw/agent
+      echo "http://localhost:4321/gh-aw/" > /tmp/gh-aw/agent/server-url.txt
+      echo "Server URL: http://localhost:4321/gh-aw/"
+features:
+  gh-aw-detection: true
 ---
 
 # Documentation Noob Testing
@@ -43,32 +112,33 @@ You are a brand new user trying to get started with GitHub Agentic Workflows for
 
 ## Your Mission
 
-Act as a complete beginner who has never used GitHub Agentic Workflows before. Build and navigate the documentation site, follow tutorials step-by-step, and document any issues you encounter.
+Act as a complete beginner who has never used GitHub Agentic Workflows before. Navigate the documentation site, follow tutorials step-by-step, and document any issues you encounter.
 
-## Step 1: Build and Serve Documentation Site
+> The workflow started the documentation server and verified readiness. It is running at `http://localhost:4321/gh-aw/`.
 
-Navigate to the docs folder and build the documentation site using the steps from docs.yml:
+## Step 1: Navigate Documentation as a Noob
 
+**Using Playwright CLI in gh-aw Workflows**
+
+- ✅ **Correct**: Use `playwright-cli browser_navigate --url "http://localhost:4321/gh-aw/"` to navigate
+- ✅ **Correct**: Use `playwright-cli browser_run_code --code "async (page) => { await page.goto('http://localhost:4321/gh-aw/', { waitUntil: 'domcontentloaded', timeout: 30000 }); ... }"` for custom code
+- ❌ **Incorrect**: Using bridge IP detection — in CLI mode, `localhost` reaches the dev server directly
+
+**⚠️ CRITICAL: Navigation Timeout Prevention** — Always use `waitUntil: 'domcontentloaded'` to prevent timeout on the Astro development server.
+
+Using Playwright, visit exactly these 3 pages and stop:
+
+Before taking screenshots, create the screenshots directory:
 ```bash
-cd ${{ github.workspace }}/docs
-npm install
-npm run build
+mkdir -p /tmp/gh-aw/agent/screenshots
 ```
 
-Follow the shared **Documentation Server Lifecycle Management** instructions:
-1. Start the preview server (section "Starting the Documentation Preview Server")
-2. Wait for server readiness (section "Waiting for Server Readiness")
-
-## Step 2: Navigate Documentation as a Noob
-
-Using Playwright, navigate through the documentation site as if you're a complete beginner:
-
-1. **Visit the home page** at http://localhost:4321/gh-aw/
-   - Take a screenshot
+1. **Visit the home page** (`http://localhost:4321/gh-aw/`)
+   - Take a screenshot: `playwright-cli browser_navigate --url "http://localhost:4321/gh-aw/" && playwright-cli browser_take_screenshot --filename /tmp/gh-aw/agent/screenshots/home.png`
    - Note: Is it immediately clear what this tool does?
    - Note: Can you quickly find the "Get Started" or "Quick Start" link?
 
-2. **Follow the Quick Start Guide** at http://localhost:4321/gh-aw/setup/quick-start/
+2. **Follow the Quick Start Guide** (`http://localhost:4321/gh-aw/setup/quick-start/`)
    - Take screenshots of each major section
    - Try to understand each step from a beginner's perspective
    - Questions to consider:
@@ -78,22 +148,14 @@ Using Playwright, navigate through the documentation site as if you're a complet
      - Do code examples work as shown?
      - Are error messages explained?
 
-3. **Check the CLI Commands page** at http://localhost:4321/gh-aw/setup/cli/
+3. **Check the CLI Commands page** (`http://localhost:4321/gh-aw/setup/cli/`)
    - Take a screenshot
    - Note: Are the most important commands highlighted?
    - Note: Are examples provided for common use cases?
 
-4. **Explore Creating Workflows guide** at http://localhost:4321/gh-aw/setup/creating-workflows/
-   - Take screenshots of confusing sections
-   - Note: Is the workflow format explained clearly?
-   - Note: Are there enough examples?
+After visiting all 3 pages, immediately proceed to the report.
 
-5. **Browse Examples section**
-   - Visit at least 2-3 example pages
-   - Take screenshots if explanations are unclear
-   - Note: Can you understand how to adapt examples to your own use case?
-
-## Step 3: Identify Pain Points
+## Step 2: Identify Pain Points
 
 As you navigate, specifically look for:
 
@@ -119,14 +181,16 @@ As you navigate, specifically look for:
 - Useful screenshots or diagrams
 - Logical flow
 
-## Step 4: Take Screenshots
+## Step 3: Take Screenshots
 
 For each confusing or broken area:
 - Take a screenshot showing the issue
-- Name the screenshot descriptively (e.g., "confusing-quick-start-step-3.png")
+- Save it to a descriptive filename (e.g., "confusing-quick-start-step-3.png") in `/tmp/gh-aw/agent/screenshots/`
 - Note the page URL and specific section
+- Upload the screenshot by calling the `upload_asset` safe-output tool with the absolute file path `path: "/tmp/gh-aw/agent/screenshots/<filename>.png"`.
+  Record the returned asset URL.
 
-## Step 5: Create Discussion Report
+## Step 4: Create Discussion Report
 
 Create a GitHub discussion titled "📚 Documentation Noob Test Report - [Date]" with:
 
@@ -150,11 +214,14 @@ Create a GitHub discussion titled "📚 Documentation Noob Test Report - [Date]"
 - Longer-term documentation improvements
 
 ### Screenshots
-[Embed all relevant screenshots showing issues or confusing areas]
+For each uploaded screenshot, include its asset URL. Format:
+```
+📎 **[filename.png]** — asset URL: https://github.com/.../blob/.../filename.png?raw=true
+```
 
 Label the discussion with: `documentation`, `user-experience`, `automated-testing`
 
-## Step 6: Cleanup
+## Step 5: Cleanup
 
 Follow the shared **Documentation Server Lifecycle Management** instructions for cleanup (section "Stopping the Documentation Server").
 
@@ -170,7 +237,9 @@ Follow the shared **Documentation Server Lifecycle Management** instructions for
 ## Success Criteria
 
 You've successfully completed this task if you:
-- Navigated at least 5 key documentation pages
+- Navigated exactly 3 key documentation pages
 - Identified specific pain points with examples
 - Provided actionable recommendations
 - Created a discussion with clear findings and screenshots
+
+{{#runtime-import shared/noop-reminder.md}}

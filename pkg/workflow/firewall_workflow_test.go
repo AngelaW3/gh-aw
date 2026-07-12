@@ -38,15 +38,16 @@ func TestFirewallWorkflowNetworkConfiguration(t *testing.T) {
 		engine := NewClaudeEngine()
 		steps := engine.GetInstallationSteps(workflowData)
 
-		// With AWF enabled: secret validation, Node.js setup, AWF install, Claude install
-		if len(steps) != 4 {
-			t.Errorf("Expected 4 installation steps with firewall enabled (secret validation + Node.js setup + AWF install + Claude install), got %d", len(steps))
+		// With AWF enabled: Node.js setup, AWF install, Claude install = 3 steps
+		// (secret validation is now in the activation job)
+		if len(steps) != 3 {
+			t.Errorf("Expected 3 installation steps with firewall enabled (Node.js setup + AWF install + Claude install), got %d", len(steps))
 		}
 
-		// Check AWF installation step (3rd step, index 2)
-		awfStepStr := strings.Join(steps[2], "\n")
-		if !strings.Contains(awfStepStr, "Install awf binary") {
-			t.Error("Third step should install AWF binary")
+		// Check AWF installation step (2nd step, index 1)
+		awfStepStr := strings.Join(steps[1], "\n")
+		if !strings.Contains(awfStepStr, "Install AWF binary") {
+			t.Error("Second step should install AWF binary")
 		}
 	})
 
@@ -70,9 +71,9 @@ func TestFirewallWorkflowNetworkConfiguration(t *testing.T) {
 			t.Error("--tty flag should be present for Claude with AWF")
 		}
 
-		// Verify --allow-domains is present
-		if !strings.Contains(stepYAML, "--allow-domains") {
-			t.Error("--allow-domains should be present with AWF")
+		// Verify domains are in the AWF config JSON (not as --allow-domains CLI flag)
+		if !strings.Contains(stepYAML, "allowDomains") {
+			t.Error("allowDomains should be present in AWF config JSON")
 		}
 	})
 }
@@ -93,7 +94,7 @@ func TestFirewallWorkflowCompilation(t *testing.T) {
 	}
 
 	// Create compiler
-	c := NewCompilerWithVersion("firewall")
+	c := NewCompiler(WithVersion("firewall"))
 	c.SetSkipValidation(true)
 
 	// Extract and verify tools

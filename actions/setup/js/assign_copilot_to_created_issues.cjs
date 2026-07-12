@@ -3,6 +3,8 @@
 
 const { AGENT_LOGIN_NAMES, findAgent, getIssueDetails, assignAgentToIssue, generatePermissionErrorSummary } = require("./assign_agent_helpers.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
+const { sleep } = require("./error_recovery.cjs");
+const { ERR_API, ERR_PERMISSION } = require("./error_codes.cjs");
 
 /**
  * Assign copilot to issues created by create_issue job.
@@ -40,7 +42,8 @@ async function main() {
   const results = [];
   let agentId = null;
 
-  for (const entry of issueEntries) {
+  for (let i = 0; i < issueEntries.length; i++) {
+    const entry = issueEntries[i];
     // Parse repo:number format
     const parts = entry.split(":");
     if (parts.length !== 2) {
@@ -72,7 +75,7 @@ async function main() {
         core.info(`Looking for ${agentName} coding agent...`);
         agentId = await findAgent(owner, repo, agentName);
         if (!agentId) {
-          throw new Error(`${agentName} coding agent is not available for this repository`);
+          throw new Error(`${ERR_PERMISSION}: ${agentName} coding agent is not available for this repository`);
         }
         core.info(`Found ${agentName} coding agent (ID: ${agentId})`);
       }
@@ -81,7 +84,7 @@ async function main() {
       core.info(`Getting details for issue #${issueNumber} in ${repoSlug}...`);
       const issueDetails = await getIssueDetails(owner, repo, issueNumber);
       if (!issueDetails) {
-        throw new Error("Failed to get issue details");
+        throw new Error(`${ERR_API}: Failed to get issue details`);
       }
 
       core.info(`Issue ID: ${issueDetails.issueId}`);
@@ -103,7 +106,7 @@ async function main() {
       const success = await assignAgentToIssue(issueDetails.issueId, agentId, issueDetails.currentAssignees, agentName, null);
 
       if (!success) {
-        throw new Error(`Failed to assign ${agentName} via GraphQL`);
+        throw new Error(`${ERR_API}: Failed to assign ${agentName} via GraphQL`);
       }
 
       core.info(`Successfully assigned ${agentName} coding agent to issue #${issueNumber}`);
@@ -121,6 +124,13 @@ async function main() {
         success: false,
         error: errorMessage,
       });
+    }
+
+    // Add 10-second delay between agent assignments to avoid spawning too many agents at once
+    // Skip delay after the last item
+    if (i < issueEntries.length - 1) {
+      core.info("Waiting 10 seconds before processing next agent assignment...");
+      await sleep(10000);
     }
   }
 
@@ -153,9 +163,15 @@ async function main() {
 
   await core.summary.addRaw(summaryContent).write();
 
-  // Fail if any assignments failed
+  // Set outputs for the conclusion job to report failures in the agent failure issue/comment
+  const assignCopilotErrors = failedResults.map(r => `issue:${r.issue_number}:copilot:${r.error}`).join("\n");
+  core.setOutput("assign_copilot_failure_count", failureCount.toString());
+  core.setOutput("assign_copilot_errors", assignCopilotErrors);
+
+  // Warn instead of failing so the conclusion job can propagate the failure details
+  // to the agent failure issue/comment with a clear explanatory note
   if (failureCount > 0) {
-    core.setFailed(`Failed to assign copilot to ${failureCount} issue(s)`);
+    core.warning(`Failed to assign copilot to ${failureCount} issue(s) - errors will be reported in conclusion job`);
   }
 }
 

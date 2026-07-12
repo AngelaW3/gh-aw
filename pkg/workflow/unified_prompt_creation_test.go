@@ -5,6 +5,7 @@ package workflow
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -44,7 +45,7 @@ func TestGenerateUnifiedPromptCreationStep_OrderingBuiltinFirst(t *testing.T) {
 	// Find positions of different prompt sections in the output
 	tempFolderPos := strings.Index(output, "temp_folder_prompt.md")
 	playwrightPos := strings.Index(output, "playwright_prompt.md")
-	safeOutputsPos := strings.Index(output, "<safe-outputs>")
+	safeOutputsPos := strings.Index(output, "safe_outputs_prompt.md")
 	userPromptPos := strings.Index(output, "# User Prompt")
 
 	// Verify all sections are present
@@ -125,7 +126,7 @@ func TestGenerateUnifiedPromptCreationStep_SubstitutionWithUserExpressions(t *te
 	userPromptChunks := []string{userPromptWithPlaceholders}
 
 	var yaml strings.Builder
-	compiler.generateUnifiedPromptCreationStep(&yaml, builtinSections, userPromptChunks, expressionMappings, data)
+	allExpressionMappings := compiler.generateUnifiedPromptCreationStep(&yaml, builtinSections, userPromptChunks, expressionMappings, data)
 
 	output := yaml.String()
 
@@ -135,8 +136,15 @@ func TestGenerateUnifiedPromptCreationStep_SubstitutionWithUserExpressions(t *te
 	assert.Contains(t, output, "${{ github.repository }}", "Should have github.repository expression value")
 	assert.Contains(t, output, "${{ github.actor }}", "Should have github.actor expression value")
 
+	// Generate the substitution step separately (as done in compiler_yaml.go)
+	var substYaml strings.Builder
+	if len(allExpressionMappings) > 0 {
+		generatePlaceholderSubstitutionStep(&substYaml, allExpressionMappings, "      ", nil)
+	}
+
 	// Verify substitution step is generated
-	assert.Contains(t, output, "Substitute placeholders", "Should have placeholder substitution step")
+	substOutput := substYaml.String()
+	assert.Contains(t, substOutput, "Substitute placeholders", "Should have placeholder substitution step")
 }
 
 // TestGenerateUnifiedPromptCreationStep_MultipleUserChunks tests that multiple
@@ -167,14 +175,16 @@ func TestGenerateUnifiedPromptCreationStep_MultipleUserChunks(t *testing.T) {
 
 	output := yaml.String()
 
-	// Count PROMPT_EOF markers
-	// With system tags:
-	// - 2 for opening <system> tag
-	// - 2 for closing </system> tag
-	// - 2 per user chunk
-	eofCount := strings.Count(output, "PROMPT_EOF")
-	expectedEOFCount := 4 + (len(userPromptChunks) * 2) // 4 for system tags, 2 per user chunk
-	assert.Equal(t, expectedEOFCount, eofCount, "Should have correct number of PROMPT_EOF markers")
+	// Count GH_AW_PROMPT_*_EOF markers using regex (delimiters are randomized per compilation).
+	// The compiler groups all concatenations into as few heredoc blocks as possible to minimise
+	// the number of delimiter lines that change in the diff when the user prompt changes.
+	// For this test (only file-based built-in sections, no inline sections):
+	// - 2 for the <system> opening tag (its own block, before the first file section)
+	// - 2 for a single merged block containing </system> + all user chunks
+	promptDelimRE := regexp.MustCompile(`GH_AW_PROMPT_[0-9a-f]{16}_EOF`)
+	eofCount := len(promptDelimRE.FindAllString(output, -1))
+	expectedEOFCount := 4 // 2 for <system>, 2 for </system> merged with all user chunks
+	assert.Equal(t, expectedEOFCount, eofCount, "Should have correct number of GH_AW_PROMPT_*_EOF markers")
 
 	// Verify all user chunks are present and in order
 	part1Pos := strings.Index(output, "# Part 1")
@@ -298,13 +308,14 @@ func TestGenerateUnifiedPromptCreationStep_NoAppendSteps(t *testing.T) {
 	userPromptChunks := []string{userPromptWithPlaceholders}
 
 	var yaml strings.Builder
-	compiler.generateUnifiedPromptCreationStep(&yaml, builtinSections, userPromptChunks, expressionMappings, data)
+	_ = compiler.generateUnifiedPromptCreationStep(&yaml, builtinSections, userPromptChunks, expressionMappings, data)
 
 	output := yaml.String()
 
-	// Verify there's only the unified step and substitution step (not old separate steps)
+	// Verify there's only the unified step (not old separate steps)
+	// The substitution step is now generated separately in compiler_yaml.go
 	stepNameCount := strings.Count(output, "- name:")
-	assert.Equal(t, 2, stepNameCount, "Should have exactly 2 steps: Create prompt and Substitute placeholders")
+	assert.Equal(t, 1, stepNameCount, "Should have exactly 1 step: Create prompt")
 
 	// Verify the old append step name is not present
 	assert.NotContains(t, output, "Append context instructions to prompt",
@@ -313,9 +324,10 @@ func TestGenerateUnifiedPromptCreationStep_NoAppendSteps(t *testing.T) {
 		"Should not have old 'Append prompt (part N)' steps")
 }
 
-// TestGenerateUnifiedPromptCreationStep_FirstContentUsesCreate tests that
-// the first content uses ">" (create/overwrite) and subsequent content uses ">>" (append)
-func TestGenerateUnifiedPromptCreationStep_FirstContentUsesCreate(t *testing.T) {
+// TestGenerateUnifiedPromptCreationStep_UsesGroupedRedirect tests that all prompt
+// content is written inside a grouped redirect ({ ... } > "$GH_AW_PROMPT") rather
+// than individual > / >> redirects per command (fixes SC2129).
+func TestGenerateUnifiedPromptCreationStep_UsesGroupedRedirect(t *testing.T) {
 	compiler := &Compiler{
 		trialMode:            false,
 		trialLogicalRepoSlug: "",
@@ -333,24 +345,19 @@ func TestGenerateUnifiedPromptCreationStep_FirstContentUsesCreate(t *testing.T) 
 
 	output := yaml.String()
 
-	// Find the first cat command (should use > for create)
-	firstCatPos := strings.Index(output, `cat "`)
-	require.NotEqual(t, -1, firstCatPos, "Should have cat command")
+	// Verify the grouped redirect pattern is used (SC2129 fix)
+	assert.Contains(t, output, `} > "$GH_AW_PROMPT"`, "Should use grouped redirect to avoid SC2129")
 
-	// Extract the line containing the first cat command
-	firstCatLine := output[firstCatPos : firstCatPos+strings.Index(output[firstCatPos:], "\n")]
+	// Verify no individual >> redirects to the prompt file exist
+	assert.NotContains(t, output, `>> "$GH_AW_PROMPT"`, "Should not use individual >> redirects (SC2129)")
 
-	// Verify it uses > (create mode)
-	assert.Contains(t, firstCatLine, `> "$GH_AW_PROMPT"`,
-		"First content should use > (create mode): %s", firstCatLine)
+	// Verify no heredoc or file cat commands have individual > redirects (only the group closer should)
+	assert.NotContains(t, output, `' > "$GH_AW_PROMPT"`, "Heredoc cat commands should not have individual > redirects")
+	assert.NotContains(t, output, `.md\" > "$GH_AW_PROMPT"`, "File cat commands should not have individual > redirects")
 
-	// Find subsequent cat commands (should use >> for append)
-	remainingOutput := output[firstCatPos+len(firstCatLine):]
-	if strings.Contains(remainingOutput, `cat "`) || strings.Contains(remainingOutput, "cat << 'PROMPT_EOF'") {
-		// Verify subsequent operations use >> (append mode)
-		assert.Contains(t, remainingOutput, `>> "$GH_AW_PROMPT"`,
-			"Subsequent content should use >> (append mode)")
-	}
+	// Verify cat commands inside group have no redirect (use regex since delimiter is randomized)
+	promptDelimRE := regexp.MustCompile(`cat << 'GH_AW_PROMPT_[0-9a-f]{16}_EOF'\n`)
+	require.True(t, promptDelimRE.MatchString(output), "Heredoc cat commands inside group should have no redirect")
 }
 
 // TestGenerateUnifiedPromptCreationStep_SystemTags tests that built-in prompts
@@ -393,7 +400,7 @@ func TestGenerateUnifiedPromptCreationStep_SystemTags(t *testing.T) {
 	// Find positions of built-in content
 	tempFolderPos := strings.Index(output, "temp_folder_prompt.md")
 	playwrightPos := strings.Index(output, "playwright_prompt.md")
-	safeOutputsPos := strings.Index(output, "<safe-outputs>")
+	safeOutputsPos := strings.Index(output, "safe_outputs_prompt.md")
 
 	// Find position of user content
 	userTaskPos := strings.Index(output, "# User Task")
@@ -526,21 +533,27 @@ func TestGenerateUnifiedPromptCreationStep_CacheAndRepoMemory(t *testing.T) {
 	userPromptChunks := []string{"# User Task"}
 
 	var yaml strings.Builder
-	compiler.generateUnifiedPromptCreationStep(&yaml, builtinSections, userPromptChunks, nil, data)
+	allExpressionMappings := compiler.generateUnifiedPromptCreationStep(&yaml, builtinSections, userPromptChunks, nil, data)
 
 	output := yaml.String()
 
-	// Verify cache template file reference and environment variables
+	// Verify cache template file reference
 	assert.Contains(t, output, "cache_memory_prompt.md", "Should reference cache template file")
-	assert.Contains(t, output, "GH_AW_CACHE_DIR: '/tmp/gh-aw/cache-memory/'", "Should have cache dir env var")
-	assert.Contains(t, output, "GH_AW_CACHE_DIR: process.env.GH_AW_CACHE_DIR", "Should have cache dir in substitution")
-	assert.Contains(t, output, "Repo Memory Available", "Should have repo memory prompt")
-	assert.Contains(t, output, "/tmp/gh-aw/repo-memory/", "Should reference repo memory directory")
+	assert.Contains(t, output, "repo_memory_prompt.md", "Should reference repo memory template file")
+
+	// Generate the substitution step separately to verify cache dir is in substitutions
+	var substYaml strings.Builder
+	if len(allExpressionMappings) > 0 {
+		generatePlaceholderSubstitutionStep(&substYaml, allExpressionMappings, "      ", nil)
+	}
+	substOutput := substYaml.String()
+	assert.Contains(t, substOutput, "GH_AW_CACHE_DIR: process.env.GH_AW_CACHE_DIR", "Should have cache dir in substitution")
+	assert.Contains(t, substOutput, "GH_AW_MEMORY_DIR: process.env.GH_AW_MEMORY_DIR", "Should have memory dir in substitution")
 
 	// Verify ordering within system tags
 	systemOpenPos := strings.Index(output, "<system>")
 	cachePos := strings.Index(output, "cache_memory_prompt.md")
-	repoPos := strings.Index(output, "Repo Memory Available")
+	repoPos := strings.Index(output, "repo_memory_prompt.md")
 	systemClosePos := strings.Index(output, "</system>")
 	userPos := strings.Index(output, "# User Task")
 
@@ -618,7 +631,7 @@ func TestGenerateUnifiedPromptCreationStep_AllToolsCombined(t *testing.T) {
 	userPromptChunks := []string{"# User Task"}
 
 	var yaml strings.Builder
-	compiler.generateUnifiedPromptCreationStep(&yaml, builtinSections, userPromptChunks, nil, data)
+	allExpressionMappings := compiler.generateUnifiedPromptCreationStep(&yaml, builtinSections, userPromptChunks, nil, data)
 
 	output := yaml.String()
 
@@ -626,12 +639,18 @@ func TestGenerateUnifiedPromptCreationStep_AllToolsCombined(t *testing.T) {
 	assert.Contains(t, output, "temp_folder_prompt.md", "Should have temp folder")
 	assert.Contains(t, output, "playwright_prompt.md", "Should have playwright")
 	assert.Contains(t, output, "cache_memory_prompt.md", "Should have cache memory template")
-	assert.Contains(t, output, "GH_AW_CACHE_DIR: '/tmp/gh-aw/cache-memory/'", "Should have cache dir env var")
-	assert.Contains(t, output, "GH_AW_CACHE_DIR: process.env.GH_AW_CACHE_DIR", "Should have cache dir in substitution")
-	assert.Contains(t, output, "Repo Memory Available", "Should have repo memory")
-	assert.Contains(t, output, "<safe-outputs>", "Should have safe outputs")
+	assert.Contains(t, output, "repo_memory_prompt.md", "Should have repo memory template file")
+	assert.Contains(t, output, "safe_outputs_prompt.md", "Should have safe outputs file reference")
 	assert.Contains(t, output, "<github-context>", "Should have GitHub context")
 	assert.Contains(t, output, "pr_context_prompt.md", "Should have PR context")
+
+	// Generate the substitution step separately to verify cache dir is in substitutions
+	var substYaml strings.Builder
+	if len(allExpressionMappings) > 0 {
+		generatePlaceholderSubstitutionStep(&substYaml, allExpressionMappings, "      ", nil)
+	}
+	substOutput := substYaml.String()
+	assert.Contains(t, substOutput, "GH_AW_CACHE_DIR: process.env.GH_AW_CACHE_DIR", "Should have cache dir in substitution")
 
 	// Verify all are within system tags and before user prompt
 	systemOpenPos := strings.Index(output, "<system>")
@@ -710,7 +729,7 @@ func TestGenerateUnifiedPromptCreationStep_LargeUserPromptChunking(t *testing.T)
 
 	// Create many chunks to simulate large prompt
 	userPromptChunks := make([]string, 10)
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		userPromptChunks[i] = fmt.Sprintf("# Section %d\n\nContent for section %d.", i+1, i+1)
 	}
 
@@ -720,14 +739,14 @@ func TestGenerateUnifiedPromptCreationStep_LargeUserPromptChunking(t *testing.T)
 	output := yaml.String()
 
 	// Verify all chunks are present
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		assert.Contains(t, output, fmt.Sprintf("# Section %d", i+1),
 			"Should contain section %d", i+1)
 	}
 
 	// Verify chunks are in order
 	positions := make([]int, 10)
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		positions[i] = strings.Index(output, fmt.Sprintf("# Section %d", i+1))
 		require.NotEqual(t, -1, positions[i], "Section %d should be present", i+1)
 	}
@@ -739,7 +758,7 @@ func TestGenerateUnifiedPromptCreationStep_LargeUserPromptChunking(t *testing.T)
 
 	// Verify all chunks come after system tag closes
 	systemClosePos := strings.Index(output, "</system>")
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		assert.Less(t, systemClosePos, positions[i],
 			"Section %d should come after system tag closes", i+1)
 	}
@@ -882,16 +901,16 @@ Manage issues based on comments.`
 
 	lockStr := string(lockContent)
 
-	// Verify safe-outputs section is within system tags
+	// Verify safe-outputs file reference is within system tags
 	systemOpenPos := strings.Index(lockStr, "<system>")
 	systemClosePos := strings.Index(lockStr, "</system>")
-	safeOutputsPos := strings.Index(lockStr, "<safe-outputs>")
+	safeOutputsPos := strings.Index(lockStr, "safe_outputs_prompt.md")
 
-	require.NotEqual(t, -1, safeOutputsPos, "Should have safe-outputs section")
+	require.NotEqual(t, -1, safeOutputsPos, "Should reference safe_outputs_prompt.md")
 	assert.Less(t, systemOpenPos, safeOutputsPos, "Safe outputs should be after system tag opens")
 	assert.Less(t, safeOutputsPos, systemClosePos, "Safe outputs should be before system tag closes")
 
-	// Should mention the specific tools
+	// Should mention the specific tools (per-tool instructions are still inline)
 	assert.Contains(t, lockStr, "create_issue", "Should reference create_issue tool")
 	assert.Contains(t, lockStr, "update_issue", "Should reference update_issue tool")
 }
@@ -934,4 +953,96 @@ Actor: ${{ github.actor }}`
 	// Verify substitution step is generated
 	assert.Contains(t, lockStr, "Substitute placeholders", "Should have substitution step")
 	assert.Contains(t, lockStr, "substitute_placeholders.cjs", "Should use substitution script")
+}
+
+// TestToolWithMaxBudget tests the toolWithMaxBudget helper formats tool names correctly.
+func TestToolWithMaxBudget(t *testing.T) {
+	one := "1"
+	five := "5"
+	expr := "${{ inputs.max }}"
+
+	tests := []struct {
+		name     string
+		toolName string
+		max      *string
+		want     string
+	}{
+		{
+			name:     "nil max returns plain name",
+			toolName: "create_issue",
+			max:      nil,
+			want:     "create_issue",
+		},
+		{
+			name:     "max=1 returns plain name",
+			toolName: "create_issue",
+			max:      &one,
+			want:     "create_issue",
+		},
+		{
+			name:     "max>1 returns annotated name",
+			toolName: "create_issue",
+			max:      &five,
+			want:     "create_issue(max:5)",
+		},
+		{
+			name:     "GitHub Actions expression preserved",
+			toolName: "add_comment",
+			max:      &expr,
+			want:     "add_comment(max:${{ inputs.max }})",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := toolWithMaxBudget(tt.toolName, tt.max)
+			assert.Equal(t, tt.want, got, "toolWithMaxBudget(%q, max) should return %q", tt.toolName, tt.want)
+		})
+	}
+}
+
+// TestUnifiedPromptCreation_SafeOutputsMaxBudgetInTools tests that compiled workflows
+// include per-tool max annotations in the tools list when max > 1.
+func TestUnifiedPromptCreation_SafeOutputsMaxBudgetInTools(t *testing.T) {
+	testWorkflow := `---
+on: issue_comment
+engine: claude
+safe-outputs:
+  create-issue:
+    max: 20
+  add-comment:
+    max: 5
+  close-issue:
+    max: 1
+---
+
+# Multi-Write Workflow
+
+Process issues with multiple outputs.`
+
+	tmpDir := t.TempDir()
+	workflowFile := tmpDir + "/multi-write.md"
+	err := os.WriteFile(workflowFile, []byte(testWorkflow), 0644)
+	require.NoError(t, err)
+
+	compiler := NewCompiler()
+	err = compiler.CompileWorkflow(workflowFile)
+	require.NoError(t, err)
+
+	lockFile := strings.Replace(workflowFile, ".md", ".lock.yml", 1)
+	lockContent, err := os.ReadFile(lockFile)
+	require.NoError(t, err)
+
+	lockStr := string(lockContent)
+
+	// Tools with max > 1 should show budget annotation
+	assert.Contains(t, lockStr, "create_issue(max:20)", "create_issue with max:20 should show budget annotation")
+	assert.Contains(t, lockStr, "add_comment(max:5)", "add_comment with max:5 should show budget annotation")
+
+	// Tool with max=1 should not show annotation (default behavior)
+	assert.Contains(t, lockStr, "close_issue", "close_issue should be present")
+	assert.NotContains(t, lockStr, "close_issue(max:1)", "close_issue with max:1 should not show annotation")
+
+	// Prompt should use "at least one" not "exactly one"
+	assert.NotContains(t, lockStr, "exactly one", "Prompt should not say 'exactly one'")
 }

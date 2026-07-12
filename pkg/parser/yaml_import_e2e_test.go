@@ -4,6 +4,7 @@ package parser
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"testing"
@@ -77,7 +78,7 @@ This workflow imports a YAML workflow and adds additional jobs.`
 	result, err := ExtractFrontmatterFromContent(mdWorkflow)
 	require.NoError(t, err, "Should extract frontmatter")
 
-	importsResult, err := ProcessImportsFromFrontmatterWithManifest(result.Frontmatter, tmpDir, nil)
+	importsResult, err := ProcessImportsFromFrontmatterWithSource(result.Frontmatter, tmpDir, nil, "", "")
 	require.NoError(t, err, "Should process imports")
 
 	// Verify that jobs were imported
@@ -101,9 +102,7 @@ This workflow imports a YAML workflow and adds additional jobs.`
 			}
 			var jobs map[string]any
 			if err := json.Unmarshal([]byte(jsonLine), &jobs); err == nil {
-				for k, v := range jobs {
-					allJobs[k] = v
-				}
+				maps.Copy(allJobs, jobs)
 			}
 		}
 	}
@@ -180,7 +179,7 @@ This workflow imports a YAML workflow with services.`
 	result, err := ExtractFrontmatterFromContent(mdWorkflow)
 	require.NoError(t, err, "Should extract frontmatter")
 
-	importsResult, err := ProcessImportsFromFrontmatterWithManifest(result.Frontmatter, tmpDir, nil)
+	importsResult, err := ProcessImportsFromFrontmatterWithSource(result.Frontmatter, tmpDir, nil, "", "")
 	require.NoError(t, err, "Should process imports")
 
 	// Verify that jobs were imported

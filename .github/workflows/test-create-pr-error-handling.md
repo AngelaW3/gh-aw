@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🧪"
 name: Test Create PR Error Handling
 description: Test workflow to verify create_pull_request error handling
 on:
@@ -18,11 +20,13 @@ safe-outputs:
     expires: 2d
     labels: [test]
 
-tools:
-  cache-memory: true
-
 imports:
-  - shared/mood.md
+  - shared/otlp.md
+tools:
+  cli-proxy: true
+  cache-memory: true
+features:
+  gh-aw-detection: true
 ---
 
 # Test Create PR Error Handling
@@ -49,3 +53,5 @@ Please call the `create_pull_request` tool with:
 - body: "This is a test PR that should fail due to no commits"
 
 Then report the exact error message you received.
+
+{{#runtime-import shared/noop-reminder.md}}

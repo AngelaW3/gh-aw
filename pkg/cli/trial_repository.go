@@ -12,11 +12,18 @@ import (
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/fileutil"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/workflow"
 )
 
 var trialRepoLog = logger.New("cli:trial_repository")
+
+// trialRepoInitDelay gives GitHub time to finish initializing a newly created repository.
+const trialRepoInitDelay = 2 * time.Second
+
+// checkoutActionPattern matches actions/checkout step lines with leading indentation
+var checkoutActionPattern = regexp.MustCompile(`^(\s*)(uses: actions/checkout@[^\s]*)(.*)$`)
 
 // ensureTrialRepository creates a host repository if it doesn't exist, or reuses existing one
 // For clone-repo mode, reusing an existing host repository is not allowed
@@ -49,17 +56,17 @@ func ensureTrialRepository(repoSlug string, cloneRepoSlug string, forceDeleteHos
 		if forceDeleteHostRepo {
 			// Force delete mode: delete the existing repository first
 			if verbose {
-				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Force deleting existing host repository: %s", repoSlug)))
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Force deleting existing host repository: "+repoSlug))
 			}
 
 			if dryRun {
-				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("[DRY RUN] Would delete repository: %s", repoSlug)))
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessage("[DRY RUN] Would delete repository: "+repoSlug))
 			} else {
 				if deleteOutput, deleteErr := workflow.RunGHCombined("Deleting repository...", "repo", "delete", repoSlug, "--yes"); deleteErr != nil {
 					return fmt.Errorf("failed to force delete existing host repository %s: %w (output: %s)", repoSlug, deleteErr, string(deleteOutput))
 				}
 
-				fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("Force deleted existing host repository: %s", repoSlug)))
+				fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Force deleted existing host repository: "+repoSlug))
 			}
 
 			// Continue to create the repository below
@@ -70,7 +77,7 @@ func ensureTrialRepository(repoSlug string, cloneRepoSlug string, forceDeleteHos
 				if cloneRepoSlug != "" {
 					fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Reusing existing host repository: %s (contents will be force-pushed)", repoSlug)))
 				} else {
-					fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Reusing existing host repository: %s", repoSlug)))
+					fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Reusing existing host repository: "+repoSlug))
 				}
 			}
 			prefix := ""
@@ -95,7 +102,7 @@ func ensureTrialRepository(repoSlug string, cloneRepoSlug string, forceDeleteHos
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("[DRY RUN] Would create repository with description: 'GitHub Agentic Workflows host repository'"))
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("[DRY RUN] Would enable GitHub Actions permissions at: https://github.com/%s/settings/actions", repoSlug)))
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("[DRY RUN] Would enable discussions"))
-		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("[DRY RUN] Would create host repository: https://github.com/%s", repoSlug)))
+		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("[DRY RUN] Would create host repository: https://github.com/"+repoSlug))
 		return nil
 	}
 
@@ -108,16 +115,16 @@ func ensureTrialRepository(repoSlug string, cloneRepoSlug string, forceDeleteHos
 		if strings.Contains(outputStr, "name already exists") {
 			// Repository exists but gh repo view failed earlier - this is okay, reuse it
 			if verbose {
-				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Repository already exists (detected via create error): %s", repoSlug)))
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Repository already exists (detected via create error): "+repoSlug))
 			}
-			fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("Using existing host repository: https://github.com/%s", repoSlug)))
+			fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Using existing host repository: https://github.com/"+repoSlug))
 			return nil
 		}
 		return fmt.Errorf("failed to create host repository: %w (output: %s)", err, string(output))
 	}
 
 	// Show host repository creation message with URL
-	fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("Created host repository: https://github.com/%s", repoSlug)))
+	fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Created host repository: https://github.com/"+repoSlug))
 
 	// Prompt user to enable GitHub Actions permissions
 	fmt.Fprintln(os.Stderr, console.FormatInfoMessage(""))
@@ -135,7 +142,7 @@ func ensureTrialRepository(repoSlug string, cloneRepoSlug string, forceDeleteHos
 
 	// Enable discussions in the repository as most workflows use them
 	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Enabling discussions in repository: %s", repoSlug)))
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Enabling discussions in repository: "+repoSlug))
 	}
 
 	if discussionsOutput, discussionsErr := workflow.RunGHCombined("Enabling discussions...", "repo", "edit", repoSlug, "--enable-discussions"); discussionsErr != nil {
@@ -146,56 +153,60 @@ func ensureTrialRepository(repoSlug string, cloneRepoSlug string, forceDeleteHos
 	}
 
 	// Give GitHub a moment to fully initialize the repository
-	time.Sleep(2 * time.Second)
+	time.Sleep(trialRepoInitDelay)
 
 	return nil
 }
 
 func cleanupTrialRepository(repoSlug string, verbose bool) error {
+	trialRepoLog.Printf("Cleaning up trial repository: %s", repoSlug)
 	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Cleaning up host repository: %s", repoSlug)))
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Cleaning up host repository: "+repoSlug))
 	}
 
 	// Use gh CLI to delete the repository with proper username/repo format
 	output, err := workflow.RunGHCombined("Deleting repository...", "repo", "delete", repoSlug, "--yes")
 
 	if err != nil {
+		trialRepoLog.Printf("Failed to delete trial repository %s: %v", repoSlug, err)
 		return fmt.Errorf("failed to delete host repository: %w (output: %s)", err, string(output))
 	}
 
+	trialRepoLog.Printf("Successfully deleted trial repository: %s", repoSlug)
 	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("Deleted host repository: %s", repoSlug)))
+		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Deleted host repository: "+repoSlug))
 	}
 
 	return nil
 }
 
 func cloneTrialHostRepository(repoSlug string, verbose bool) (string, error) {
+	trialRepoLog.Printf("Cloning trial host repository: %s", repoSlug)
 	// Create temporary directory
 	tempDir := filepath.Join(os.TempDir(), fmt.Sprintf("gh-aw-trial-%x", time.Now().UnixNano()))
 
-	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Cloning host repository to: %s", tempDir)))
+	// Validate the temporary directory path
+	tempDir, err := fileutil.ValidateAbsolutePath(tempDir)
+	if err != nil {
+		return "", fmt.Errorf("invalid temporary directory path: %w", err)
 	}
 
 	// Clone the repository using the full slug
 	repoURL := fmt.Sprintf("https://github.com/%s.git", repoSlug)
-	cmd := exec.Command("git", "clone", repoURL, tempDir)
-	output, err := cmd.CombinedOutput()
+	trialRepoLog.Printf("Cloning repository from URL to tempDir: %s", tempDir)
 
+	output, err := workflow.RunGitCombined(fmt.Sprintf("Cloning %s...", repoSlug), "clone", repoURL, tempDir)
 	if err != nil {
+		trialRepoLog.Printf("Failed to clone host repository %s: %v", repoSlug, err)
 		return "", fmt.Errorf("failed to clone host repository %s: %w (output: %s)", repoURL, err, string(output))
 	}
 
-	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("Cloned host repository to: %s", tempDir)))
-	}
-
+	trialRepoLog.Printf("Successfully cloned trial repository to: %s", tempDir)
 	return tempDir, nil
 }
 
 // installWorkflowInTrialMode installs a workflow in trial mode using a parsed spec
-func installWorkflowInTrialMode(ctx context.Context, tempDir string, parsedSpec *WorkflowSpec, logicalRepoSlug, cloneRepoSlug, hostRepoSlug string, secretTracker *TrialSecretTracker, engineOverride string, appendText string, pushSecrets bool, directTrialMode bool, verbose bool) error {
+func installWorkflowInTrialMode(ctx context.Context, tempDir string, parsedSpec *WorkflowSpec, logicalRepoSlug, cloneRepoSlug, hostRepoSlug string, directTrialMode bool, opts *TrialOptions) error {
 	trialRepoLog.Printf("Installing workflow in trial mode: workflow=%s, hostRepo=%s, directMode=%v", parsedSpec.WorkflowName, hostRepoSlug, directTrialMode)
 
 	// Change to temp directory
@@ -209,46 +220,101 @@ func installWorkflowInTrialMode(ctx context.Context, tempDir string, parsedSpec 
 		return fmt.Errorf("failed to change to temp directory: %w", err)
 	}
 
-	// Check if this is a local workflow
-	if strings.HasPrefix(parsedSpec.WorkflowPath, "./") {
-		if verbose {
-			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Installing local workflow '%s' from '%s' in trial mode", parsedSpec.WorkflowName, parsedSpec.WorkflowPath)))
-		}
+	// Fetch workflow content - handle local workflows specially since they need
+	// to be resolved from the original directory, not the tempDir
+	specToFetch := parsedSpec
+	var fetched *FetchedWorkflow
 
-		// For local workflows, copy the file directly from the filesystem
-		if err := installLocalWorkflowInTrialMode(originalDir, tempDir, parsedSpec, appendText, verbose); err != nil {
-			return fmt.Errorf("failed to install local workflow: %w", err)
-		}
+	if isLocalWorkflowPath(parsedSpec.WorkflowPath) {
+		// For local workflows, temporarily change to original dir for fetch
+		// Use a closure to ensure directory is restored even on error
+		fetched, err = func() (*FetchedWorkflow, error) {
+			if chErr := os.Chdir(originalDir); chErr != nil {
+				return nil, fmt.Errorf("failed to change to original directory for local fetch: %w", chErr)
+			}
+			// Always restore to tempDir when this closure exits
+			defer os.Chdir(tempDir)
+
+			if opts.Verbose {
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Installing local workflow '%s' from '%s' in trial mode", parsedSpec.WorkflowName, parsedSpec.WorkflowPath)))
+			}
+			return FetchWorkflowFromSourceWithContext(ctx, specToFetch, opts.Verbose)
+		}()
 	} else {
-		if verbose {
+		// Remote workflows can be fetched from any directory
+		if opts.Verbose {
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Installing workflow '%s' from '%s' in trial mode", parsedSpec.WorkflowName, parsedSpec.RepoSlug)))
 		}
+		fetched, err = FetchWorkflowFromSourceWithContext(ctx, specToFetch, opts.Verbose)
+	}
 
-		// Install the source repository as a package
-		if err := InstallPackage(parsedSpec.RepoSlug, verbose); err != nil {
-			return fmt.Errorf("failed to install source repository: %w", err)
+	if err != nil {
+		return fmt.Errorf("failed to fetch workflow: %w", err)
+	}
+
+	content := fetched.Content
+
+	// When the fetch used a fallback path (e.g. .github/workflows/my-workflow.md
+	// instead of the short-form my-workflow.md), SourcePath holds the actual
+	// repo-root-relative path. Normalize parsedSpec so all downstream dependency
+	// resolution (source field, includes, imports, dispatch workflows, resources)
+	// uses the same effective workflow path.
+	if !fetched.IsLocal && fetched.SourcePath != "" && fetched.SourcePath != parsedSpec.WorkflowPath {
+		specCopy := *parsedSpec
+		specCopy.WorkflowPath = fetched.SourcePath
+		parsedSpec = &specCopy
+	}
+
+	// Add source field to frontmatter for remote workflows
+	if !fetched.IsLocal && fetched.CommitSHA != "" {
+		sourceString := buildSourceStringWithCommitSHA(parsedSpec, fetched.CommitSHA)
+		if sourceString != "" {
+			updatedContent, err := addSourceToWorkflow(string(content), sourceString)
+			if err != nil {
+				if opts.Verbose {
+					fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to add source field: %v", err)))
+				}
+			} else {
+				content = []byte(updatedContent)
+			}
 		}
+	}
 
-		// Add the workflow from the installed package
-		if _, err := AddWorkflows([]string{parsedSpec.String()}, 1, verbose, "", "", true, appendText, false, false, false, "", false, ""); err != nil {
-			return fmt.Errorf("failed to add workflow: %w", err)
+	// Use common helper for security scan, directory creation, and writing
+	result, err := writeWorkflowToTrialDir(tempDir, parsedSpec.WorkflowName, content, opts)
+	if err != nil {
+		return err
+	}
+
+	if opts.Verbose {
+		if fetched.IsLocal {
+			fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Copied local workflow to "+result.DestPath))
+		} else {
+			fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Fetched remote workflow to "+result.DestPath))
+		}
+	}
+
+	// Fetch and save all remote dependencies (includes, imports, dispatch workflows, resources)
+	if !fetched.IsLocal {
+		if err := fetchAllRemoteDependencies(ctx, string(content), parsedSpec, result.WorkflowsDir, opts.Verbose, true, nil); err != nil {
+			return fmt.Errorf("failed to fetch remote dependencies: %w", err)
 		}
 	}
 
 	// Modify the workflow for trial mode (skip in direct trial mode)
 	if !directTrialMode {
-		if err := modifyWorkflowForTrialMode(tempDir, parsedSpec.WorkflowName, logicalRepoSlug, verbose); err != nil {
+		if err := modifyWorkflowForTrialMode(tempDir, parsedSpec.WorkflowName, logicalRepoSlug, opts.Verbose); err != nil {
 			return fmt.Errorf("failed to modify workflow for trial mode: %w", err)
 		}
-	} else if verbose {
+	} else if opts.Verbose {
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Direct trial mode: Skipping trial mode modifications"))
 	}
 
 	// Compile the workflow with trial modifications
 	config := CompileConfig{
-		MarkdownFiles:        []string{".github/workflows/" + parsedSpec.WorkflowName + ".md"},
-		Verbose:              verbose,
-		EngineOverride:       engineOverride,
+		MarkdownFiles:        []string{constants.WorkflowsDirSlash + parsedSpec.WorkflowName + ".md"},
+		Verbose:              opts.Verbose,
+		EngineOverride:       opts.EngineOverride,
 		Validate:             true,
 		Watch:                false,
 		WorkflowDir:          "",
@@ -265,79 +331,98 @@ func installWorkflowInTrialMode(ctx context.Context, tempDir string, parsedSpec 
 	if len(workflowDataList) != 1 {
 		return fmt.Errorf("expected one compiled workflow, got %d", len(workflowDataList))
 	}
-	workflowData := workflowDataList[0]
-
-	// Determine required engine secret from workflow data
-	if pushSecrets {
-		if err := determineAndAddEngineSecret(workflowData.EngineConfig, hostRepoSlug, secretTracker, engineOverride, verbose); err != nil {
-			return fmt.Errorf("failed to determine engine secret: %w", err)
-		}
-	}
+	// Note: workflowData is used for validation; secrets are ensured before installWorkflowInTrialMode is called
+	_ = workflowDataList[0]
 
 	// Commit and push the changes
-	if err := commitAndPushWorkflow(tempDir, parsedSpec.WorkflowName, verbose); err != nil {
+	if err := commitAndPushWorkflow(tempDir, parsedSpec.WorkflowName, opts.Verbose); err != nil {
 		return fmt.Errorf("failed to commit and push workflow: %w", err)
 	}
 
 	return nil
 }
 
-// installLocalWorkflowInTrialMode installs a local workflow file for trial mode
-func installLocalWorkflowInTrialMode(originalDir, tempDir string, parsedSpec *WorkflowSpec, appendText string, verbose bool) error {
-	// Construct the source path (relative to original directory)
-	sourcePath := filepath.Join(originalDir, parsedSpec.WorkflowPath)
+// trialWorkflowWriteResult contains the result of writing a workflow to the trial directory
+type trialWorkflowWriteResult struct {
+	DestPath     string
+	WorkflowsDir string
+}
 
-	// Check if the source file exists
-	if _, err := os.Stat(sourcePath); os.IsNotExist(err) {
-		return fmt.Errorf("local workflow file does not exist: %s", sourcePath)
+// writeWorkflowToTrialDir handles the common workflow writing logic for trial mode:
+// - Security scanning
+// - Creating workflows directory
+// - Appending optional text
+// - Writing to destination
+// Returns the destination path and workflows directory for further processing.
+func writeWorkflowToTrialDir(tempDir string, workflowName string, content []byte, opts *TrialOptions) (*trialWorkflowWriteResult, error) {
+	trialRepoLog.Printf("Writing workflow to trial dir: workflow=%s, content_size=%d bytes, securityScanDisabled=%v", workflowName, len(content), opts.DisableSecurityScanner)
+	// Security scan: reject workflows containing malicious or dangerous content
+	if !opts.DisableSecurityScanner {
+		if findings := workflow.ScanMarkdownSecurity(string(content)); len(findings) > 0 {
+			fmt.Fprintln(os.Stderr, console.FormatErrorMessage("Security scan failed for workflow"))
+			fmt.Fprintln(os.Stderr, workflow.FormatSecurityFindings(findings, workflowName))
+			return nil, fmt.Errorf("workflow '%s' failed security scan: %d issue(s) detected", workflowName, len(findings))
+		}
+		if opts.Verbose {
+			fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Security scan passed"))
+		}
+	} else if opts.Verbose {
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Security scanning disabled"))
 	}
 
 	// Create the workflows directory in the temp directory
 	workflowsDir := filepath.Join(tempDir, constants.GetWorkflowDir())
-	if err := os.MkdirAll(workflowsDir, 0755); err != nil {
-		return fmt.Errorf("failed to create workflows directory: %w", err)
+	workflowsDir, err := fileutil.ValidateAbsolutePath(workflowsDir)
+	if err != nil {
+		return nil, fmt.Errorf("invalid workflows directory path: %w", err)
+	}
+	if err := os.MkdirAll(workflowsDir, constants.DirPermPublic); err != nil {
+		return nil, fmt.Errorf("failed to create workflows directory: %w", err)
 	}
 
 	// Construct the destination path
-	destPath := filepath.Join(workflowsDir, parsedSpec.WorkflowName+".md")
-
-	// Read the source file
-	content, err := os.ReadFile(sourcePath)
+	destPath := filepath.Join(workflowsDir, workflowName+".md")
+	destPath, err = fileutil.ValidateAbsolutePath(destPath)
 	if err != nil {
-		return fmt.Errorf("failed to read local workflow file: %w", err)
+		return nil, fmt.Errorf("invalid destination path: %w", err)
 	}
 
 	// Append text if provided
-	if appendText != "" {
+	if opts.AppendText != "" {
 		contentStr := string(content)
-		// Ensure we have a newline before appending
 		if !strings.HasSuffix(contentStr, "\n") {
 			contentStr += "\n"
 		}
-		contentStr += "\n" + appendText
+		contentStr += "\n" + opts.AppendText
 		content = []byte(contentStr)
 	}
 
 	// Write the content to the destination
-	if err := os.WriteFile(destPath, content, 0644); err != nil {
-		return fmt.Errorf("failed to write workflow to destination: %w", err)
+	if err := os.WriteFile(destPath, content, constants.FilePermPublic); err != nil {
+		return nil, fmt.Errorf("failed to write workflow to destination: %w", err)
 	}
 
-	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("Copied local workflow from %s to %s", sourcePath, destPath)))
-	}
-
-	return nil
+	return &trialWorkflowWriteResult{
+		DestPath:     destPath,
+		WorkflowsDir: workflowsDir,
+	}, nil
 }
 
 // modifyWorkflowForTrialMode modifies the workflow to work in trial mode
 func modifyWorkflowForTrialMode(tempDir, workflowName, logicalRepoSlug string, verbose bool) error {
+	trialRepoLog.Printf("Modifying workflow for trial mode: workflow=%s, logicalRepo=%s", workflowName, logicalRepoSlug)
 	if verbose {
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Modifying workflow for trial mode"))
 	}
 
 	// Find the workflow markdown file
-	workflowPath := filepath.Join(tempDir, constants.GetWorkflowDir(), fmt.Sprintf("%s.md", workflowName))
+	workflowPath := filepath.Join(tempDir, constants.GetWorkflowDir(), workflowName+".md")
+
+	// Validate workflow path
+	workflowPath, err := fileutil.ValidateAbsolutePath(workflowPath)
+	if err != nil {
+		return fmt.Errorf("invalid workflow path: %w", err)
+	}
 
 	content, err := os.ReadFile(workflowPath)
 	if err != nil {
@@ -354,11 +439,10 @@ func modifyWorkflowForTrialMode(tempDir, workflowName, logicalRepoSlug string, v
 		// Also replace any hardcoded checkout actions to use the simulated host repo
 		// Split content into lines to preserve indentation
 		lines := strings.Split(modifiedContent, "\n")
-		checkoutPattern := regexp.MustCompile(`^(\s*)(uses: actions/checkout@[^\s]*)(.*)$`)
 
 		var newLines []string
 		for _, line := range lines {
-			if matches := checkoutPattern.FindStringSubmatch(line); len(matches) >= 3 {
+			if matches := checkoutActionPattern.FindStringSubmatch(line); len(matches) >= 3 {
 				indentation := matches[1]
 				usesLine := matches[2]
 				remainder := matches[3]
@@ -366,7 +450,7 @@ func modifyWorkflowForTrialMode(tempDir, workflowName, logicalRepoSlug string, v
 				// Add the original uses line
 				newLines = append(newLines, fmt.Sprintf("%s%s%s", indentation, usesLine, remainder))
 				// Add the with clause at the same indentation level as uses
-				newLines = append(newLines, fmt.Sprintf("%swith:", indentation))
+				newLines = append(newLines, indentation+"with:")
 				newLines = append(newLines, fmt.Sprintf("%s  repository: %s", indentation, logicalRepoSlug))
 			} else {
 				newLines = append(newLines, line)
@@ -379,7 +463,7 @@ func modifyWorkflowForTrialMode(tempDir, workflowName, logicalRepoSlug string, v
 	}
 
 	// Write the modified content back
-	if err := os.WriteFile(workflowPath, []byte(modifiedContent), 0644); err != nil {
+	if err := os.WriteFile(workflowPath, []byte(modifiedContent), constants.FilePermPublic); err != nil {
 		return fmt.Errorf("failed to write modified workflow: %w", err)
 	}
 
@@ -410,7 +494,7 @@ func commitAndPushWorkflow(tempDir, workflowName string, verbose bool) error {
 	}
 
 	// If no changes, skip commit and push
-	if len(strings.TrimSpace(string(statusOutput))) == 0 {
+	if strings.TrimSpace(string(statusOutput)) == "" {
 		if verbose {
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("No changes detected, skipping commit"))
 		}
@@ -466,8 +550,9 @@ func cloneRepoContentsIntoHost(cloneRepoSlug string, cloneRepoVersion string, ho
 
 	// Clone the source repository
 	cloneURL := fmt.Sprintf("https://github.com/%s.git", cloneRepoSlug)
-	cmd := exec.Command("git", "clone", cloneURL, tempCloneDir)
-	if output, err := cmd.CombinedOutput(); err != nil {
+
+	output, err := workflow.RunGitCombined(fmt.Sprintf("Cloning %s...", cloneRepoSlug), "clone", cloneURL, tempCloneDir)
+	if err != nil {
 		return fmt.Errorf("failed to clone source repository %s: %w (output: %s)", cloneURL, err, string(output))
 	}
 
@@ -478,22 +563,22 @@ func cloneRepoContentsIntoHost(cloneRepoSlug string, cloneRepoVersion string, ho
 
 	// If a version/tag/SHA is specified, checkout that ref
 	if cloneRepoVersion != "" {
-		cmd = exec.Command("git", "checkout", cloneRepoVersion)
-		if output, err := cmd.CombinedOutput(); err != nil {
+		checkoutCmd := exec.Command("git", "checkout", cloneRepoVersion)
+		if output, err := checkoutCmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("failed to checkout ref '%s': %w (output: %s)", cloneRepoVersion, err, string(output))
 		}
 	}
 
 	// Add the host repository as a new remote
 	hostURL := fmt.Sprintf("https://github.com/%s.git", hostRepoSlug)
-	cmd = exec.Command("git", "remote", "add", "host", hostURL)
-	if output, err := cmd.CombinedOutput(); err != nil {
+	remoteCmd := exec.Command("git", "remote", "add", "host", hostURL)
+	if output, err := remoteCmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("failed to add host remote: %w (output: %s)", err, string(output))
 	}
 
 	// Force push the current branch to the host repository's main branch
-	cmd = exec.Command("git", "push", "--force", "host", "HEAD:main")
-	if output, err := cmd.CombinedOutput(); err != nil {
+	pushCmd := exec.Command("git", "push", "--force", "host", "HEAD:main")
+	if output, err := pushCmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("failed to force push to host repository: %w (output: %s)", err, string(output))
 	}
 

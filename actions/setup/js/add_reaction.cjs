@@ -1,7 +1,21 @@
 // @ts-check
 /// <reference types="@actions/github-script" />
 
-const { getErrorMessage } = require("./error_helpers.cjs");
+const { getErrorMessage, isLockedError } = require("./error_helpers.cjs");
+const { ERR_API, ERR_NOT_FOUND, ERR_VALIDATION } = require("./error_codes.cjs");
+const { resolveInvocationContext } = require("./invocation_context_helpers.cjs");
+
+/** @type {Record<string, string>} Maps REST reaction names to GraphQL ReactionContent enum values */
+const REACTION_MAP = {
+  "+1": "THUMBS_UP",
+  "-1": "THUMBS_DOWN",
+  laugh: "LAUGH",
+  confused: "CONFUSED",
+  heart: "HEART",
+  hooray: "HOORAY",
+  rocket: "ROCKET",
+  eyes: "EYES",
+};
 
 /**
  * Add a reaction to the triggering item (issue, PR, comment, or discussion).
@@ -16,90 +30,159 @@ async function main() {
   core.info(`Adding reaction: ${reaction}`);
 
   // Validate reaction type
-  const validReactions = ["+1", "-1", "laugh", "confused", "heart", "hooray", "rocket", "eyes"];
+  const validReactions = Object.keys(REACTION_MAP);
   if (!validReactions.includes(reaction)) {
-    core.setFailed(`Invalid reaction type: ${reaction}. Valid reactions are: ${validReactions.join(", ")}`);
+    core.setFailed(`${ERR_VALIDATION}: Invalid reaction type: ${reaction}. Valid reactions are: ${validReactions.join(", ")}`);
     return;
   }
 
   // Determine the API endpoint based on the event type
-  let reactionEndpoint;
-  const eventName = context.eventName;
-  const owner = context.repo.owner;
-  const repo = context.repo.repo;
+  const invocationContext = resolveInvocationContext(context);
+  const eventName = invocationContext.eventName;
+  const { owner, repo } = invocationContext.eventRepo;
+  const payload = invocationContext.eventPayload;
 
-  try {
-    switch (eventName) {
-      case "issues":
-        const issueNumber = context.payload?.issue?.number;
-        if (!issueNumber) {
-          core.setFailed("Issue number not found in event payload");
-          return;
-        }
-        reactionEndpoint = `/repos/${owner}/${repo}/issues/${issueNumber}/reactions`;
-        break;
+  /** @type {string | null} */
+  const reactionEndpoint = resolveRestEndpoint(eventName, owner, repo, payload);
 
-      case "issue_comment":
-        const commentId = context.payload?.comment?.id;
-        if (!commentId) {
-          core.setFailed("Comment ID not found in event payload");
-          return;
-        }
-        reactionEndpoint = `/repos/${owner}/${repo}/issues/comments/${commentId}/reactions`;
-        break;
-
-      case "pull_request":
-        const prNumber = context.payload?.pull_request?.number;
-        if (!prNumber) {
-          core.setFailed("Pull request number not found in event payload");
-          return;
-        }
-        // PRs are "issues" for the reactions endpoint
-        reactionEndpoint = `/repos/${owner}/${repo}/issues/${prNumber}/reactions`;
-        break;
-
-      case "pull_request_review_comment":
-        const reviewCommentId = context.payload?.comment?.id;
-        if (!reviewCommentId) {
-          core.setFailed("Review comment ID not found in event payload");
-          return;
-        }
-        reactionEndpoint = `/repos/${owner}/${repo}/pulls/comments/${reviewCommentId}/reactions`;
-        break;
-
-      case "discussion":
-        const discussionNumber = context.payload?.discussion?.number;
-        if (!discussionNumber) {
-          core.setFailed("Discussion number not found in event payload");
-          return;
-        }
-        // Discussions use GraphQL API - get the node ID
-        const discussion = await getDiscussionId(owner, repo, discussionNumber);
-        await addDiscussionReaction(discussion.id, reaction);
-        return; // Early return for discussion events
-
-      case "discussion_comment":
-        const commentNodeId = context.payload?.comment?.node_id;
-        if (!commentNodeId) {
-          core.setFailed("Discussion comment node ID not found in event payload");
-          return;
-        }
-        await addDiscussionReaction(commentNodeId, reaction);
-        return; // Early return for discussion comment events
-
-      default:
-        core.setFailed(`Unsupported event type: ${eventName}`);
-        return;
+  if (reactionEndpoint === null) {
+    // GraphQL paths are handled separately; REST validation failures already called setFailed.
+    if (!isRestReactionEvent(eventName)) {
+      await handleGraphQLOrUnknownEvent(eventName, owner, repo, payload, reaction);
     }
+    return;
+  }
 
-    // Add reaction using REST API (for non-discussion events)
-    core.info(`Adding reaction to: ${reactionEndpoint}`);
+  core.info(`Adding reaction to: ${reactionEndpoint}`);
+  try {
     await addReaction(reactionEndpoint, reaction);
   } catch (error) {
-    const errorMessage = getErrorMessage(error);
-    core.error(`Failed to add reaction: ${errorMessage}`);
-    core.setFailed(`Failed to add reaction: ${errorMessage}`);
+    handleReactionError(error);
   }
+}
+
+/**
+ * Resolve the REST API endpoint for non-discussion events.
+ * Returns null for discussion/discussion_comment/pull_request_review/unsupported events (handled separately).
+ * @param {string} eventName
+ * @param {string} owner
+ * @param {string} repo
+ * @param {Record<string, any>} payload
+ * @returns {string | null}
+ */
+function resolveRestEndpoint(eventName, owner, repo, payload) {
+  switch (eventName) {
+    case "issues": {
+      const issueNumber = payload?.issue?.number;
+      if (!issueNumber) {
+        core.setFailed(`${ERR_NOT_FOUND}: Issue number not found in event payload`);
+        return null;
+      }
+      return `/repos/${owner}/${repo}/issues/${issueNumber}/reactions`;
+    }
+
+    case "issue_comment": {
+      const commentId = payload?.comment?.id;
+      if (!commentId) {
+        core.setFailed(`${ERR_VALIDATION}: Comment ID not found in event payload`);
+        return null;
+      }
+      return `/repos/${owner}/${repo}/issues/comments/${commentId}/reactions`;
+    }
+
+    case "pull_request": {
+      const prNumber = payload?.pull_request?.number;
+      if (!prNumber) {
+        core.setFailed(`${ERR_NOT_FOUND}: Pull request number not found in event payload`);
+        return null;
+      }
+      // PRs are "issues" for the reactions endpoint
+      return `/repos/${owner}/${repo}/issues/${prNumber}/reactions`;
+    }
+
+    case "pull_request_review_comment": {
+      const reviewCommentId = payload?.comment?.id;
+      if (!reviewCommentId) {
+        core.setFailed(`${ERR_VALIDATION}: Review comment ID not found in event payload`);
+        return null;
+      }
+      return `/repos/${owner}/${repo}/pulls/comments/${reviewCommentId}/reactions`;
+    }
+
+    case "pull_request_review":
+      // Reactions are not supported on review objects; skip silently.
+      return null;
+
+    default:
+      return null;
+  }
+}
+
+/**
+ * @param {string} eventName
+ * @returns {boolean}
+ */
+function isRestReactionEvent(eventName) {
+  return ["issues", "issue_comment", "pull_request", "pull_request_review", "pull_request_review_comment"].includes(eventName);
+}
+
+/**
+ * Handle GraphQL-based reactions (discussion, discussion_comment) and unsupported event types.
+ * @param {string} eventName
+ * @param {string} owner
+ * @param {string} repo
+ * @param {Record<string, any>} payload
+ * @param {string} reaction
+ */
+async function handleGraphQLOrUnknownEvent(eventName, owner, repo, payload, reaction) {
+  switch (eventName) {
+    case "discussion": {
+      const discussionNumber = payload?.discussion?.number;
+      if (!discussionNumber) {
+        core.setFailed(`${ERR_NOT_FOUND}: Discussion number not found in event payload`);
+        return;
+      }
+      try {
+        const discussionNodeId = await getDiscussionNodeId(owner, repo, discussionNumber);
+        await addDiscussionReaction(discussionNodeId, reaction);
+      } catch (error) {
+        handleReactionError(error);
+      }
+      return;
+    }
+
+    case "discussion_comment": {
+      const commentNodeId = payload?.comment?.node_id;
+      if (!commentNodeId) {
+        core.setFailed(`${ERR_NOT_FOUND}: Discussion comment node ID not found in event payload`);
+        return;
+      }
+      try {
+        await addDiscussionReaction(commentNodeId, reaction);
+      } catch (error) {
+        handleReactionError(error);
+      }
+      return;
+    }
+
+    default:
+      core.setFailed(`${ERR_VALIDATION}: Unsupported event type: ${eventName}`);
+  }
+}
+
+/**
+ * Handle errors from reaction API calls consistently
+ * @param {unknown} error - The error to handle
+ */
+function handleReactionError(error) {
+  if (isLockedError(error)) {
+    // Silently ignore locked resource errors - just log for debugging
+    core.info(`Cannot add reaction: resource is locked (this is expected and not an error)`);
+    return;
+  }
+  const errorMessage = getErrorMessage(error);
+  core.error(`Failed to add reaction: ${errorMessage}`);
+  core.setFailed(`${ERR_API}: Failed to add reaction: ${errorMessage}`);
 }
 
 /**
@@ -108,7 +191,7 @@ async function main() {
  * @param {string} reaction - The reaction type to add
  */
 async function addReaction(endpoint, reaction) {
-  const response = await github.request("POST " + endpoint, {
+  const response = await github.request(`POST ${endpoint}`, {
     content: reaction,
     headers: {
       Accept: "application/vnd.github+json",
@@ -116,13 +199,8 @@ async function addReaction(endpoint, reaction) {
   });
 
   const reactionId = response.data?.id;
-  if (reactionId) {
-    core.info(`Successfully added reaction: ${reaction} (id: ${reactionId})`);
-    core.setOutput("reaction-id", reactionId.toString());
-  } else {
-    core.info(`Successfully added reaction: ${reaction}`);
-    core.setOutput("reaction-id", "");
-  }
+  core.info(`Successfully added reaction: ${reaction}${reactionId ? ` (id: ${reactionId})` : ""}`);
+  core.setOutput("reaction-id", reactionId?.toString() ?? "");
 }
 
 /**
@@ -131,21 +209,9 @@ async function addReaction(endpoint, reaction) {
  * @param {string} reaction - The reaction type to add (mapped to GitHub's ReactionContent enum)
  */
 async function addDiscussionReaction(subjectId, reaction) {
-  // Map reaction names to GitHub's GraphQL ReactionContent enum
-  const reactionMap = {
-    "+1": "THUMBS_UP",
-    "-1": "THUMBS_DOWN",
-    laugh: "LAUGH",
-    confused: "CONFUSED",
-    heart: "HEART",
-    hooray: "HOORAY",
-    rocket: "ROCKET",
-    eyes: "EYES",
-  };
-
-  const reactionContent = reactionMap[reaction];
+  const reactionContent = REACTION_MAP[reaction];
   if (!reactionContent) {
-    throw new Error(`Invalid reaction type for GraphQL: ${reaction}`);
+    throw new Error(`${ERR_VALIDATION}: Invalid reaction type for GraphQL: ${reaction}`);
   }
 
   const result = await github.graphql(
@@ -171,16 +237,15 @@ async function addDiscussionReaction(subjectId, reaction) {
  * @param {string} owner - Repository owner
  * @param {string} repo - Repository name
  * @param {number} discussionNumber - Discussion number
- * @returns {Promise<{id: string, url: string}>} Discussion details
+ * @returns {Promise<string>} Discussion node ID
  */
-async function getDiscussionId(owner, repo, discussionNumber) {
+async function getDiscussionNodeId(owner, repo, discussionNumber) {
   const { repository } = await github.graphql(
     `
     query($owner: String!, $repo: String!, $num: Int!) {
       repository(owner: $owner, name: $repo) {
         discussion(number: $num) { 
           id 
-          url
         }
       }
     }`,
@@ -188,13 +253,10 @@ async function getDiscussionId(owner, repo, discussionNumber) {
   );
 
   if (!repository || !repository.discussion) {
-    throw new Error(`Discussion #${discussionNumber} not found in ${owner}/${repo}`);
+    throw new Error(`${ERR_NOT_FOUND}: Discussion #${discussionNumber} not found in ${owner}/${repo}`);
   }
 
-  return {
-    id: repository.discussion.id,
-    url: repository.discussion.url,
-  };
+  return repository.discussion.id;
 }
 
-module.exports = { main };
+module.exports = { main, addReaction, addDiscussionReaction, getDiscussionNodeId, handleReactionError, resolveRestEndpoint, handleGraphQLOrUnknownEvent, REACTION_MAP };

@@ -78,7 +78,8 @@ func TestParseUpdateEntityBoolField(t *testing.T) {
 			configMap: map[string]any{"title": nil},
 			fieldName: "title",
 			mode:      FieldParsingBoolValue,
-			wantNil:   true, // Non-bool values return nil
+			wantNil:   false, // Nil values are treated as true (explicit enablement)
+			wantValue: true,  // Defaults to true for backward compatibility
 		},
 		{
 			name:      "bool value mode: string value (not a bool)",
@@ -165,7 +166,7 @@ func TestParseUpdateEntityConfigWithFields(t *testing.T) {
 			},
 			wantNil: false,
 			validateFunc: func(t *testing.T, cfg *UpdateEntityConfig) {
-				if cfg.Max != 2 {
+				if templatableIntValue(cfg.Max) != 2 {
 					t.Errorf("Expected max=2, got %d", cfg.Max)
 				}
 			},
@@ -193,7 +194,7 @@ func TestParseUpdateEntityConfigWithFields(t *testing.T) {
 			}(),
 			wantNil: false,
 			validateFunc: func(t *testing.T, cfg *UpdateEntityConfig) {
-				if cfg.Max != 3 {
+				if templatableIntValue(cfg.Max) != 3 {
 					t.Errorf("Expected max=3, got %d", cfg.Max)
 				}
 			},
@@ -218,7 +219,7 @@ func TestParseUpdateEntityConfigWithFields(t *testing.T) {
 			},
 			wantNil: false,
 			validateFunc: func(t *testing.T, cfg *UpdateEntityConfig) {
-				if cfg.Max != 1 {
+				if templatableIntValue(cfg.Max) != 1 {
 					t.Errorf("Expected max=1, got %d", cfg.Max)
 				}
 			},
@@ -282,7 +283,7 @@ func TestParseUpdateEntityConfigTyped(t *testing.T) {
 			configKey:  "update-issue",
 			wantNil:    false,
 			validateFunc: func(t *testing.T, cfg *UpdateIssuesConfig) {
-				if cfg.Max != 2 {
+				if templatableIntValue(cfg.Max) != 2 {
 					t.Errorf("Expected max=2, got %d", cfg.Max)
 				}
 				if cfg.Title == nil {
@@ -375,7 +376,7 @@ func TestParseUpdateEntityConfigTypedWithCustomParser(t *testing.T) {
 			}
 		},
 		func(cm map[string]any, cfg *UpdateDiscussionsConfig) {
-			cfg.AllowedLabels = parseAllowedLabelsFromConfig(cm)
+			cfg.AllowedLabels = ParseStringArrayFromConfig(cm, "allowed-labels", nil)
 		})
 
 	if result == nil {

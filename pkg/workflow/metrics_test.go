@@ -6,69 +6,8 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/typeutil"
 )
-
-func TestExtractFirstMatch(t *testing.T) {
-	tests := []struct {
-		name     string
-		text     string
-		pattern  string
-		expected string
-	}{
-		{
-			name:     "Basic match",
-			text:     "Token count: 1500 tokens",
-			pattern:  `Token count: (\d+)`,
-			expected: "1500",
-		},
-		{
-			name:     "No match",
-			text:     "No tokens here",
-			pattern:  `Token count: (\d+)`,
-			expected: "",
-		},
-		{
-			name:     "Case insensitive match",
-			text:     "TOKEN COUNT: 2000 tokens",
-			pattern:  `token count: (\d+)`,
-			expected: "2000",
-		},
-		{
-			name:     "Multiple matches - first one returned",
-			text:     "Token count: 1000 tokens, Cost: 0.05",
-			pattern:  `(\d+)`,
-			expected: "1000",
-		},
-		{
-			name:     "Empty text",
-			text:     "",
-			pattern:  `Token count: (\d+)`,
-			expected: "",
-		},
-		{
-			name:     "Empty pattern",
-			text:     "Token count: 1500 tokens",
-			pattern:  ``,
-			expected: "",
-		},
-		{
-			name:     "Complex pattern with named groups",
-			text:     "Usage: input=500, output=300",
-			pattern:  `input=(\d+)`,
-			expected: "500",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := ExtractFirstMatch(tt.text, tt.pattern)
-			if result != tt.expected {
-				t.Errorf("ExtractFirstMatch(%q, %q) = %q, want %q", tt.text, tt.pattern, result, tt.expected)
-			}
-		})
-	}
-}
 
 func TestExtractJSONMetrics(t *testing.T) {
 	tests := []struct {
@@ -491,9 +430,9 @@ func TestConvertToInt(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := ConvertToInt(tt.val)
+			result := typeutil.ConvertToInt(tt.val)
 			if result != tt.expected {
-				t.Errorf("ConvertToInt(%v) = %d, want %d", tt.val, result, tt.expected)
+				t.Errorf("typeutil.ConvertToInt(%v) = %d, want %d", tt.val, result, tt.expected)
 			}
 		})
 	}
@@ -569,9 +508,9 @@ func TestConvertToFloat(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := ConvertToFloat(tt.val)
+			result := typeutil.ConvertToFloat(tt.val)
 			if result != tt.expected {
-				t.Errorf("ConvertToFloat(%v) = %f, want %f", tt.val, result, tt.expected)
+				t.Errorf("typeutil.ConvertToFloat(%v) = %f, want %f", tt.val, result, tt.expected)
 			}
 		})
 	}
@@ -663,94 +602,6 @@ func TestPrettifyToolName(t *testing.T) {
 			result := PrettifyToolName(tt.input)
 			if result != tt.expected {
 				t.Errorf("PrettifyToolName(%q) = %q, want %q", tt.input, result, tt.expected)
-			}
-		})
-	}
-}
-
-func TestExtractErrorMessage(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		expected string
-	}{
-		{
-			name:     "Simple error message",
-			input:    "Failed to connect to server",
-			expected: "Failed to connect to server",
-		},
-		{
-			name:     "Error with timestamp prefix",
-			input:    "2024-01-01 12:00:00 Connection timeout",
-			expected: "Connection timeout",
-		},
-		{
-			name:     "Error with timestamp and milliseconds",
-			input:    "2024-01-01 12:00:00.123 Connection refused",
-			expected: "Connection refused",
-		},
-		{
-			name:     "Error with bracket timestamp",
-			input:    "[12:00:00] Permission denied",
-			expected: "Permission denied",
-		},
-		{
-			name:     "Error with ERROR prefix",
-			input:    "ERROR: File not found",
-			expected: "File not found",
-		},
-		{
-			name:     "Error with [ERROR] prefix",
-			input:    "[ERROR] Invalid configuration",
-			expected: "Invalid configuration",
-		},
-		{
-			name:     "Warning with WARN prefix",
-			input:    "WARN - Deprecated API usage",
-			expected: "Deprecated API usage",
-		},
-		{
-			name:     "Error with WARNING prefix",
-			input:    "WARNING: Resource limit reached",
-			expected: "Resource limit reached",
-		},
-		{
-			name:     "Timestamp and log level combined",
-			input:    "2024-01-01 12:00:00 ERROR: Failed to initialize",
-			expected: "Failed to initialize",
-		},
-		{
-			name:     "Very long message truncation",
-			input:    "This is a very long error message that exceeds the maximum character limit and should be truncated to prevent overly verbose output in the audit report which could make it harder to read and understand the key issues",
-			expected: "This is a very long error message that exceeds the maximum character limit and should be truncated to prevent overly verbose output in the audit report which could make it harder to read and unders...",
-		},
-		{
-			name:     "Empty string",
-			input:    "",
-			expected: "",
-		},
-		{
-			name:     "Only whitespace",
-			input:    "   \t  ",
-			expected: "",
-		},
-		{
-			name:     "Case insensitive ERROR prefix",
-			input:    "error: Connection failed",
-			expected: "Connection failed",
-		},
-		{
-			name:     "Mixed case WARNING prefix",
-			input:    "Warning: Low memory",
-			expected: "Low memory",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := logger.ExtractErrorMessage(tt.input)
-			if result != tt.expected {
-				t.Errorf("logger.ExtractErrorMessage(%q) = %q, want %q", tt.input, result, tt.expected)
 			}
 		})
 	}
@@ -865,7 +716,7 @@ func TestFinalizeToolMetrics(t *testing.T) {
 
 			// Verify tools are sorted by name
 			if len(metrics.ToolCalls) > 1 {
-				for i := 0; i < len(metrics.ToolCalls)-1; i++ {
+				for i := range len(metrics.ToolCalls) - 1 {
 					if metrics.ToolCalls[i].Name > metrics.ToolCalls[i+1].Name {
 						t.Errorf("Tool calls not sorted: %s comes before %s",
 							metrics.ToolCalls[i].Name, metrics.ToolCalls[i+1].Name)
@@ -946,7 +797,7 @@ func TestFinalizeToolCallsAndSequence(t *testing.T) {
 
 			// Verify tools are sorted by name
 			if len(metrics.ToolCalls) > 1 {
-				for i := 0; i < len(metrics.ToolCalls)-1; i++ {
+				for i := range len(metrics.ToolCalls) - 1 {
 					if metrics.ToolCalls[i].Name > metrics.ToolCalls[i+1].Name {
 						t.Errorf("Tool calls not sorted: %s comes before %s",
 							metrics.ToolCalls[i].Name, metrics.ToolCalls[i+1].Name)
@@ -957,7 +808,7 @@ func TestFinalizeToolCallsAndSequence(t *testing.T) {
 	}
 }
 
-// TestConvertToIntTruncation tests float truncation scenarios in ConvertToInt
+// TestConvertToIntTruncation tests float truncation scenarios in typeutil.ConvertToInt
 func TestConvertToIntTruncation(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -1029,9 +880,9 @@ func TestConvertToIntTruncation(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := ConvertToInt(tt.val)
+			result := typeutil.ConvertToInt(tt.val)
 			if result != tt.expected {
-				t.Errorf("ConvertToInt(%v) = %v, want %v", tt.val, result, tt.expected)
+				t.Errorf("typeutil.ConvertToInt(%v) = %v, want %v", tt.val, result, tt.expected)
 			}
 			// Note: We can't directly test if warning was logged, but we verify the conversion is correct
 		})

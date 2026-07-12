@@ -1,30 +1,41 @@
 ---
-description: Workflow generator that updates issue status and assigns to Copilot agent for workflow design
+private: true
+emoji: "🔧"
+description: Workflow generator that updates issue status and assigns to Copilot coding agent for workflow design
 on:
   issues:
     types: [opened]
     lock-for-agent: true
   reaction: "eyes"
+user-rate-limit:
+  max-runs-per-window: 5
+  window: 60
 permissions:
   contents: read
   issues: read
   pull-requests: read
-engine: copilot
+engine:
+  id: copilot
+  agent: agentic-workflows
+imports:
+  - shared/github-guard-policy.md
+  - shared/otlp.md
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
+    min-integrity: approved
     toolsets: [default]
 if: startsWith(github.event.issue.title, '[Workflow]')
 safe-outputs:
   update-issue:
     status:
     body:
-    target: "${{ github.event.issue.number }}"
   assign-to-agent:
     target: "triggering"  # Auto-resolves from github.event.issue.number
     allowed: [copilot]    # Only allow copilot agent
 timeout-minutes: 5
-imports:
-  - shared/mood.md
+
 ---
 
 {{#runtime-import? .github/shared-instructions.md}}
@@ -35,7 +46,7 @@ You are a workflow coordinator for GitHub Agentic Workflows.
 
 ## Your Task
 
-A user has submitted a workflow creation request via GitHub issue #${{ github.event.issue.number }}.
+A user has submitted a workflow creation request via GitHub issue (the triggering issue).
 
 Your job is to:
 
@@ -43,8 +54,8 @@ Your job is to:
    - Set the status to "In progress"
    - Append clear instructions to the issue body for the agent that will pick it up
 
-2. **Assign to the Copilot agent** using the `assign-to-agent` safe output to hand off the workflow design work
-   - The Copilot agent will follow the agentic-workflows instructions from `.github/agents/agentic-workflows.agent.md`
+2. **Assign to the Copilot coding agent** using the `assign-to-agent` safe output to hand off the workflow design work
+   - The Copilot coding agent will follow the agentic-workflows instructions from `.github/skills/agentic-workflows/SKILL.md`
    - The agent will parse the issue, design the workflow content, and create a PR with the `.md` workflow file
 
 ## Instructions to Append
@@ -100,6 +111,8 @@ This issue has been assigned to an AI agent for workflow design. The agent will:
 1. Use **update-issue** safe output to:
    - Set the issue status to "In progress"
    - Append the instructions above to the issue body
-2. Use **assign-to-agent** safe output to assign the Copilot agent who will design and implement the workflow
+2. Use **assign-to-agent** safe output to assign the Copilot coding agent who will design and implement the workflow
 
 The workflow designer agent will have clear instructions in the issue body about what it needs to do.
+
+{{#runtime-import shared/noop-reminder.md}}

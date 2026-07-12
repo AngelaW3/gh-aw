@@ -43,7 +43,35 @@ func TestParseUploadAssetConfig(t *testing.T) {
 				BranchName:           "assets/${{ github.workflow }}",
 				MaxSizeKB:            10240,
 				AllowedExts:          []string{".png", ".jpg", ".jpeg"},
-				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: 5},
+				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("5")},
+			},
+		},
+		{
+			name: "upload-asset config normalizes allowed-exts without dots",
+			input: map[string]any{
+				"upload-asset": map[string]any{
+					"allowed-exts": []any{"png", " SVG ", ".jpg", "png"},
+				},
+			},
+			expected: &UploadAssetsConfig{
+				BranchName:           "assets/${{ github.workflow }}",
+				MaxSizeKB:            10240,
+				AllowedExts:          []string{".png", ".svg", ".jpg"},
+				BaseSafeOutputConfig: BaseSafeOutputConfig{},
+			},
+		},
+		{
+			name: "upload-asset config preserves github actions expressions in allowed-exts",
+			input: map[string]any{
+				"upload-asset": map[string]any{
+					"allowed-exts": []any{"${{ inputs.allowed_exts }}", " PNG "},
+				},
+			},
+			expected: &UploadAssetsConfig{
+				BranchName:           "assets/${{ github.workflow }}",
+				MaxSizeKB:            10240,
+				AllowedExts:          []string{"${{ inputs.allowed_exts }}", ".png"},
+				BaseSafeOutputConfig: BaseSafeOutputConfig{},
 			},
 		},
 		{
@@ -81,12 +109,20 @@ func TestParseUploadAssetConfig(t *testing.T) {
 				t.Errorf("GitHubToken: expected %s, got %s", tt.expected.GitHubToken, result.GitHubToken)
 			}
 
-			if result.Max != tt.expected.Max {
-				t.Errorf("Max: expected %d, got %d", tt.expected.Max, result.Max)
+			if (result.Max == nil) != (tt.expected.Max == nil) || (result.Max != nil && *result.Max != *tt.expected.Max) {
+				t.Errorf("Max: expected %v, got %v", tt.expected.Max, result.Max)
 			}
 
 			if len(result.AllowedExts) != len(tt.expected.AllowedExts) {
 				t.Errorf("AllowedExts length: expected %d, got %d", len(tt.expected.AllowedExts), len(result.AllowedExts))
+			}
+			for i := range tt.expected.AllowedExts {
+				if i >= len(result.AllowedExts) {
+					break
+				}
+				if result.AllowedExts[i] != tt.expected.AllowedExts[i] {
+					t.Errorf("AllowedExts[%d]: expected %s, got %s", i, tt.expected.AllowedExts[i], result.AllowedExts[i])
+				}
 			}
 		})
 	}
@@ -134,10 +170,11 @@ func TestUploadAssetsJobUsesFileInput(t *testing.T) {
 	}
 
 	// Convert steps to string to check for expected patterns
-	stepsStr := ""
+	var stepsStrSb strings.Builder
 	for _, step := range job.Steps {
-		stepsStr += step
+		stepsStrSb.WriteString(step)
 	}
+	stepsStr := stepsStrSb.String()
 
 	// Verify artifact download steps are present
 	if !strings.Contains(stepsStr, "Download agent output artifact") {
@@ -149,8 +186,8 @@ func TestUploadAssetsJobUsesFileInput(t *testing.T) {
 	}
 
 	// Verify the correct environment variable is used (file path, not JSON payload)
-	if !strings.Contains(stepsStr, "GH_AW_AGENT_OUTPUT: ${{ env.GH_AW_AGENT_OUTPUT }}") {
-		t.Error("Expected GH_AW_AGENT_OUTPUT to use env.GH_AW_AGENT_OUTPUT (file path)")
+	if !strings.Contains(stepsStr, "GH_AW_AGENT_OUTPUT: ${{ steps.setup-agent-output-env.outputs.GH_AW_AGENT_OUTPUT }}") {
+		t.Error("Expected GH_AW_AGENT_OUTPUT to use step output (file path)")
 	}
 
 	// Verify it does NOT use the old pattern (JSON payload)

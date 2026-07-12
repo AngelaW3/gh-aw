@@ -38,8 +38,11 @@ func (c *Compiler) buildCustomActionStep(data *WorkflowData, config GitHubScript
 		return c.buildGitHubScriptStep(data, config)
 	}
 
-	// Add artifact download steps before the custom action step
-	steps = append(steps, buildAgentOutputDownloadSteps()...)
+	// Add artifact download steps before the custom action step.
+	// In workflow_call context, use the per-invocation prefix to avoid artifact name clashes.
+	// These steps are used in jobs that depend on the agent job (not activation), so use
+	// the agent-downstream prefix expression.
+	steps = append(steps, buildAgentOutputDownloadSteps(artifactPrefixExprForAgentDownstreamJob(data), c.getActionPin)...)
 
 	// Step name and metadata
 	steps = append(steps, fmt.Sprintf("      - name: %s\n", config.StepName))
@@ -48,7 +51,7 @@ func (c *Compiler) buildCustomActionStep(data *WorkflowData, config GitHubScript
 
 	// Environment variables section
 	steps = append(steps, "        env:\n")
-	steps = append(steps, "          GH_AW_AGENT_OUTPUT: ${{ env.GH_AW_AGENT_OUTPUT }}\n")
+	steps = append(steps, "          GH_AW_AGENT_OUTPUT: ${{ steps.setup-agent-output-env.outputs.GH_AW_AGENT_OUTPUT }}\n")
 	steps = append(steps, config.CustomEnvVars...)
 	c.addCustomSafeOutputEnvVars(&steps, data)
 
@@ -56,42 +59,41 @@ func (c *Compiler) buildCustomActionStep(data *WorkflowData, config GitHubScript
 	steps = append(steps, "        with:\n")
 
 	// Map github-token to token input for custom actions
-	c.addCustomActionGitHubToken(&steps, data, config.Token, config.UseAgentToken, config.UseCopilotToken)
+	c.addCustomActionGitHubToken(&steps, data, config)
 
 	return steps
 }
 
 // addCustomActionGitHubToken adds a GitHub token as action input.
 // The token precedence depends on the tokenType flags:
-// - UseAgentToken: customToken > SafeOutputs.GitHubToken > data.GitHubToken > GH_AW_AGENT_TOKEN || GH_AW_GITHUB_TOKEN || GITHUB_TOKEN
-// - UseCopilotToken: customToken > SafeOutputs.GitHubToken > data.GitHubToken > COPILOT_GITHUB_TOKEN || GH_AW_GITHUB_TOKEN
-// - Default: customToken > SafeOutputs.GitHubToken > data.GitHubToken > GH_AW_GITHUB_TOKEN || GITHUB_TOKEN
-func (c *Compiler) addCustomActionGitHubToken(steps *[]string, data *WorkflowData, customToken string, useAgentToken, useCopilotToken bool) {
+// - UseCopilotCodingAgentToken: customToken > SafeOutputs.GitHubToken > GH_AW_AGENT_TOKEN || GH_AW_GITHUB_TOKEN || GITHUB_TOKEN
+// - UseCopilotRequestsToken: customToken > SafeOutputs.GitHubToken > COPILOT_GITHUB_TOKEN
+// - Default: customToken > SafeOutputs.GitHubToken > GH_AW_GITHUB_TOKEN || GITHUB_TOKEN
+func (c *Compiler) addCustomActionGitHubToken(steps *[]string, data *WorkflowData, config GitHubScriptStepConfig) {
+	safeOutputsStepsLog.Printf("Selecting GitHub token for step: %s (copilotCodingAgent=%t, copilotRequests=%t)", config.StepName, config.UseCopilotCodingAgentToken, config.UseCopilotRequestsToken)
 	var token string
 
+	// Get safe-outputs level token
+	var safeOutputsToken string
+	if data.SafeOutputs != nil {
+		safeOutputsToken = data.SafeOutputs.GitHubToken
+	}
+
+	// Choose the first non-empty custom token for precedence
+	effectiveCustomToken := config.CustomToken
+	if effectiveCustomToken == "" {
+		effectiveCustomToken = safeOutputsToken
+	}
+
 	// Agent token mode: use full precedence chain for agent assignment
-	if useAgentToken {
-		var safeOutputsToken string
-		if data.SafeOutputs != nil {
-			safeOutputsToken = data.SafeOutputs.GitHubToken
-		}
-		// Precedence: customToken > safeOutputsToken > data.GitHubToken > default Agent fallback chain
-		token = getEffectiveAgentGitHubToken(customToken, getEffectiveAgentGitHubToken(safeOutputsToken, data.GitHubToken))
-	} else if useCopilotToken {
-		// Copilot mode: use getEffectiveCopilotGitHubToken with safe-outputs token precedence
-		var safeOutputsToken string
-		if data.SafeOutputs != nil {
-			safeOutputsToken = data.SafeOutputs.GitHubToken
-		}
-		// Precedence: customToken > safeOutputsToken > data.GitHubToken > default Copilot fallback
-		token = getEffectiveCopilotGitHubToken(customToken, getEffectiveCopilotGitHubToken(safeOutputsToken, data.GitHubToken))
+	if config.UseCopilotCodingAgentToken {
+		token = getEffectiveCopilotCodingAgentGitHubToken(effectiveCustomToken)
+	} else if config.UseCopilotRequestsToken {
+		// Copilot mode: use getEffectiveCopilotRequestsToken with safe-outputs token precedence
+		token = getEffectiveCopilotRequestsToken(effectiveCustomToken)
 	} else {
-		// Standard mode: use safe output token chain (data.GitHubToken, then GITHUB_TOKEN)
-		var safeOutputsToken string
-		if data.SafeOutputs != nil {
-			safeOutputsToken = data.SafeOutputs.GitHubToken
-		}
-		token = getEffectiveSafeOutputGitHubToken(customToken, getEffectiveSafeOutputGitHubToken(safeOutputsToken, data.GitHubToken))
+		// Standard mode: use safe output token chain
+		token = getEffectiveSafeOutputGitHubToken(effectiveCustomToken)
 	}
 
 	*steps = append(*steps, fmt.Sprintf("          token: %s\n", token))
@@ -117,42 +119,51 @@ type GitHubScriptStepConfig struct {
 	// If empty, Script will be inlined instead
 	ScriptFile string
 
-	// Token configuration (passed to addSafeOutputGitHubTokenForConfig or addSafeOutputCopilotGitHubTokenForConfig)
-	Token string
+	// CustomToken configuration (passed to addSafeOutputGitHubTokenForConfig or addSafeOutputCopilotGitHubTokenForConfig)
+	CustomToken string
 
-	// UseCopilotToken indicates whether to use the Copilot token preference chain
-	// (COPILOT_GITHUB_TOKEN > GH_AW_GITHUB_TOKEN (legacy))
+	// UseCopilotRequestsToken indicates whether to use the Copilot token preference chain
+	// custom token > COPILOT_GITHUB_TOKEN
 	// This should be true for Copilot-related operations like creating agent tasks,
 	// assigning copilot to issues, or adding copilot as PR reviewer
-	UseCopilotToken bool
+	UseCopilotRequestsToken bool
 
-	// UseAgentToken indicates whether to use the agent token preference chain
+	// UseCopilotCodingAgentToken indicates whether to use the agent token preference chain
 	// (config token > GH_AW_AGENT_TOKEN)
 	// This should be true for agent assignment operations (assign-to-agent)
-	UseAgentToken bool
+	UseCopilotCodingAgentToken bool
+
+	// StepCondition is an optional `if:` expression for the step.
+	// When non-empty, `if: {StepCondition}` is inserted after the step ID so the
+	// step runs only when the condition is true. Use "always()" to run even after
+	// earlier steps in the same job have failed.
+	StepCondition string
 }
 
 // buildGitHubScriptStep creates a GitHub Script step with common scaffolding
 // This extracts the repeated pattern found across safe output job builders
 func (c *Compiler) buildGitHubScriptStep(data *WorkflowData, config GitHubScriptStepConfig) []string {
-	safeOutputsStepsLog.Printf("Building GitHub Script step: %s (useCopilotToken=%v, useAgentToken=%v)", config.StepName, config.UseCopilotToken, config.UseAgentToken)
+	safeOutputsStepsLog.Printf("Building GitHub Script step: %s (useCopilotRequestsToken=%v, useCopilotCodingAgentToken=%v)", config.StepName, config.UseCopilotRequestsToken, config.UseCopilotCodingAgentToken)
 
 	var steps []string
 
-	// Add artifact download steps before the GitHub Script step
-	steps = append(steps, buildAgentOutputDownloadSteps()...)
+	// Add artifact download steps before the GitHub Script step.
+	// In workflow_call context, use the per-invocation prefix to avoid artifact name clashes.
+	// These steps are used in jobs that depend on the agent job (not activation), so use
+	// the agent-downstream prefix expression.
+	steps = append(steps, buildAgentOutputDownloadSteps(artifactPrefixExprForAgentDownstreamJob(data), c.getActionPin)...)
 
 	// Step name and metadata
 	steps = append(steps, fmt.Sprintf("      - name: %s\n", config.StepName))
 	steps = append(steps, fmt.Sprintf("        id: %s\n", config.StepID))
-	steps = append(steps, fmt.Sprintf("        uses: %s\n", GetActionPin("actions/github-script")))
+	steps = append(steps, fmt.Sprintf("        uses: %s\n", getCachedActionPin("actions/github-script", data)))
 
 	// Environment variables section
 	steps = append(steps, "        env:\n")
 
 	// Read GH_AW_AGENT_OUTPUT from environment (set by artifact download step)
 	// instead of directly from job outputs which may be masked by GitHub Actions
-	steps = append(steps, "          GH_AW_AGENT_OUTPUT: ${{ env.GH_AW_AGENT_OUTPUT }}\n")
+	steps = append(steps, "          GH_AW_AGENT_OUTPUT: ${{ steps.setup-agent-output-env.outputs.GH_AW_AGENT_OUTPUT }}\n")
 
 	// Add custom environment variables specific to this safe output type
 	steps = append(steps, config.CustomEnvVars...)
@@ -162,12 +173,12 @@ func (c *Compiler) buildGitHubScriptStep(data *WorkflowData, config GitHubScript
 
 	// With section for github-token
 	steps = append(steps, "        with:\n")
-	if config.UseAgentToken {
-		c.addSafeOutputAgentGitHubTokenForConfig(&steps, data, config.Token)
-	} else if config.UseCopilotToken {
-		c.addSafeOutputCopilotGitHubTokenForConfig(&steps, data, config.Token)
+	if config.UseCopilotCodingAgentToken {
+		c.addSafeOutputAgentGitHubTokenForConfig(&steps, data, config.CustomToken)
+	} else if config.UseCopilotRequestsToken {
+		c.addSafeOutputCopilotGitHubTokenForConfig(&steps, data, config.CustomToken)
 	} else {
-		c.addSafeOutputGitHubTokenForConfig(&steps, data, config.Token)
+		c.addSafeOutputGitHubTokenForConfig(&steps, data, config.CustomToken)
 	}
 
 	steps = append(steps, "          script: |\n")
@@ -175,7 +186,7 @@ func (c *Compiler) buildGitHubScriptStep(data *WorkflowData, config GitHubScript
 	// Use require() if ScriptFile is specified, otherwise inline the script
 	if config.ScriptFile != "" {
 		steps = append(steps, "            const { setupGlobals } = require('"+SetupActionDestination+"/setup_globals.cjs');\n")
-		steps = append(steps, "            setupGlobals(core, github, context, exec, io);\n")
+		steps = append(steps, "            setupGlobals(core, github, context, exec, io, getOctokit);\n")
 		steps = append(steps, fmt.Sprintf("            const { main } = require('"+SetupActionDestination+"/%s');\n", config.ScriptFile))
 		steps = append(steps, "            await main();\n")
 	} else {
@@ -198,14 +209,18 @@ func (c *Compiler) buildGitHubScriptStepWithoutDownload(data *WorkflowData, conf
 	// Step name and metadata (no artifact download steps)
 	steps = append(steps, fmt.Sprintf("      - name: %s\n", config.StepName))
 	steps = append(steps, fmt.Sprintf("        id: %s\n", config.StepID))
-	steps = append(steps, fmt.Sprintf("        uses: %s\n", GetActionPin("actions/github-script")))
+	// Add optional step-level condition (e.g. "always()" to run even after prior step failures)
+	if config.StepCondition != "" {
+		steps = append(steps, fmt.Sprintf("        if: %s\n", config.StepCondition))
+	}
+	steps = append(steps, fmt.Sprintf("        uses: %s\n", getCachedActionPin("actions/github-script", data)))
 
 	// Environment variables section
 	steps = append(steps, "        env:\n")
 
 	// Read GH_AW_AGENT_OUTPUT from environment (set by artifact download step)
 	// instead of directly from job outputs which may be masked by GitHub Actions
-	steps = append(steps, "          GH_AW_AGENT_OUTPUT: ${{ env.GH_AW_AGENT_OUTPUT }}\n")
+	steps = append(steps, "          GH_AW_AGENT_OUTPUT: ${{ steps.setup-agent-output-env.outputs.GH_AW_AGENT_OUTPUT }}\n")
 
 	// Add custom environment variables specific to this safe output type
 	steps = append(steps, config.CustomEnvVars...)
@@ -215,12 +230,12 @@ func (c *Compiler) buildGitHubScriptStepWithoutDownload(data *WorkflowData, conf
 
 	// With section for github-token
 	steps = append(steps, "        with:\n")
-	if config.UseAgentToken {
-		c.addSafeOutputAgentGitHubTokenForConfig(&steps, data, config.Token)
-	} else if config.UseCopilotToken {
-		c.addSafeOutputCopilotGitHubTokenForConfig(&steps, data, config.Token)
+	if config.UseCopilotCodingAgentToken {
+		c.addSafeOutputAgentGitHubTokenForConfig(&steps, data, config.CustomToken)
+	} else if config.UseCopilotRequestsToken {
+		c.addSafeOutputCopilotGitHubTokenForConfig(&steps, data, config.CustomToken)
 	} else {
-		c.addSafeOutputGitHubTokenForConfig(&steps, data, config.Token)
+		c.addSafeOutputGitHubTokenForConfig(&steps, data, config.CustomToken)
 	}
 
 	steps = append(steps, "          script: |\n")
@@ -228,7 +243,7 @@ func (c *Compiler) buildGitHubScriptStepWithoutDownload(data *WorkflowData, conf
 	// Use require() if ScriptFile is specified, otherwise inline the script
 	if config.ScriptFile != "" {
 		steps = append(steps, "            const { setupGlobals } = require('"+SetupActionDestination+"/setup_globals.cjs');\n")
-		steps = append(steps, "            setupGlobals(core, github, context, exec, io);\n")
+		steps = append(steps, "            setupGlobals(core, github, context, exec, io, getOctokit);\n")
 		steps = append(steps, fmt.Sprintf("            const { main } = require('"+SetupActionDestination+"/%s');\n", config.ScriptFile))
 		steps = append(steps, "            await main();\n")
 	} else {
@@ -241,14 +256,19 @@ func (c *Compiler) buildGitHubScriptStepWithoutDownload(data *WorkflowData, conf
 }
 
 // buildAgentOutputDownloadSteps creates steps to download the agent output artifact
-// and set the GH_AW_AGENT_OUTPUT environment variable for safe-output jobs
-func buildAgentOutputDownloadSteps() []string {
+// and set the GH_AW_AGENT_OUTPUT environment variable for safe-output jobs.
+// GH_AW_AGENT_OUTPUT is only set when the artifact was actually downloaded successfully.
+// prefix is prepended to the artifact name; use empty string for non-workflow_call workflows.
+// pinAction resolves the download-artifact action reference; pass c.getActionPin from Compiler methods.
+func buildAgentOutputDownloadSteps(prefix string, pinAction func(string) string) []string {
+	safeOutputsStepsLog.Printf("Building agent output download steps with prefix: %q", prefix)
 	return buildArtifactDownloadSteps(ArtifactDownloadConfig{
-		ArtifactName:     "agent-output",                // Use hyphenated name without extension
-		ArtifactFilename: constants.AgentOutputFilename, // Filename inside the artifact directory
-		DownloadPath:     "/tmp/gh-aw/safeoutputs/",
+		ArtifactName:     prefix + constants.AgentArtifactName, // Unified agent artifact (prefixed in workflow_call)
+		ArtifactFilename: constants.AgentOutputFilename,        // Filename inside the artifact directory
+		DownloadPath:     constants.TmpGhAwDirSlash,
 		SetupEnvStep:     true,
 		EnvVarName:       "GH_AW_AGENT_OUTPUT",
 		StepName:         "Download agent output artifact",
-	})
+		StepID:           "download-agent-output",
+	}, pinAction)
 }

@@ -7,46 +7,63 @@
  * @module update_pr_description_helpers
  */
 
-const { getFooterMessage } = require("./messages_footer.cjs");
+const { assembleMarkdownBodyParts, buildGeneratedFooter } = require("./markdown_body_helpers.cjs");
+const { generateWorkflowIdMarker } = require("./generate_footer.cjs");
+const { sanitizeContent } = require("./sanitize_content.cjs");
 
 /**
  * Build the AI footer with workflow attribution
- * Uses the messages system to support custom templates from frontmatter
+ * Uses the common generateFooterWithMessages helper (includes install instructions,
+ * missing info sections, blocked domains, and XML metadata marker).
  * @param {string} workflowName - Name of the workflow
  * @param {string} runUrl - URL of the workflow run
+ * @param {string} [historyUrl] - GitHub search URL for items created by this workflow
  * @returns {string} AI attribution footer
  */
-function buildAIFooter(workflowName, runUrl) {
-  return "\n\n" + getFooterMessage({ workflowName, runUrl });
+function buildAIFooter(workflowName, runUrl, historyUrl) {
+  const workflowSource = process.env.GH_AW_WORKFLOW_SOURCE ?? "";
+  const workflowSourceURL = process.env.GH_AW_WORKFLOW_SOURCE_URL ?? "";
+  // Use typeof guard since context is a global injected by the Actions Script runtime
+  const ctx = typeof context !== "undefined" ? context : null;
+  return buildGeneratedFooter({
+    workflowName,
+    runUrl,
+    workflowSource,
+    workflowSourceURL,
+    triggeringIssueNumber: ctx?.payload?.issue?.number,
+    triggeringPRNumber: ctx?.payload?.pull_request?.number,
+    triggeringDiscussionNumber: ctx?.payload?.discussion?.number,
+    historyUrl,
+  });
 }
 
 /**
  * Build the island start marker for replace-island mode
- * @param {number} runId - Workflow run ID
+ * @param {string} workflowId - Workflow ID (stable identifier across runs)
  * @returns {string} Island start marker
  */
-function buildIslandStartMarker(runId) {
-  return `<!-- gh-aw-island-start:${runId} -->`;
+function buildIslandStartMarker(workflowId) {
+  return `<!-- gh-aw-island-start:${workflowId} -->`;
 }
 
 /**
  * Build the island end marker for replace-island mode
- * @param {number} runId - Workflow run ID
+ * @param {string} workflowId - Workflow ID (stable identifier across runs)
  * @returns {string} Island end marker
  */
-function buildIslandEndMarker(runId) {
-  return `<!-- gh-aw-island-end:${runId} -->`;
+function buildIslandEndMarker(workflowId) {
+  return `<!-- gh-aw-island-end:${workflowId} -->`;
 }
 
 /**
  * Find and extract island content from body
  * @param {string} body - The body content to search
- * @param {number} runId - Workflow run ID
+ * @param {string} workflowId - Workflow ID (stable identifier across runs)
  * @returns {{found: boolean, startIndex: number, endIndex: number}} Island location info
  */
-function findIsland(body, runId) {
-  const startMarker = buildIslandStartMarker(runId);
-  const endMarker = buildIslandEndMarker(runId);
+function findIsland(body, workflowId) {
+  const startMarker = buildIslandStartMarker(workflowId);
+  const endMarker = buildIslandEndMarker(workflowId);
 
   const startIndex = body.indexOf(startMarker);
   if (startIndex === -1) {
@@ -70,54 +87,65 @@ function findIsland(body, runId) {
  * @param {string} params.operation - Operation type: "append", "prepend", "replace", or "replace-island"
  * @param {string} params.workflowName - Name of the workflow
  * @param {string} params.runUrl - URL of the workflow run
- * @param {number} params.runId - Workflow run ID
+ * @param {string} params.workflowId - Workflow ID (stable identifier across runs)
+ * @param {boolean} [params.includeFooter=true] - Whether to include AI-generated footer (default: true)
+ * @param {string} [params.historyUrl] - GitHub search URL for items created by this workflow
  * @returns {string} Updated body content
  */
 function updateBody(params) {
-  const { currentBody, newContent, operation, workflowName, runUrl, runId } = params;
-  const aiFooter = buildAIFooter(workflowName, runUrl);
+  const { currentBody, newContent, operation, workflowName, runUrl, workflowId, includeFooter = true, historyUrl } = params;
+  // When footer is enabled use the full footer (includes install instructions, XML marker, etc.)
+  // When footer is disabled still add standalone workflow-id marker for searchability
+  const aiFooter = includeFooter ? buildAIFooter(workflowName, runUrl, historyUrl) : "";
+  const workflowIdMarker = !includeFooter && workflowId ? `\n\n${generateWorkflowIdMarker(workflowId)}` : "";
+
+  // Sanitize new content to prevent injection attacks
+  const sanitizedNewContent = sanitizeContent(newContent);
+
+  // Inject CAUTION at top of new content if threat detection warning was raised
+  const { detectionCaution } = assembleMarkdownBodyParts({
+    includeFooter: false,
+    workflowName,
+    runUrl,
+  });
+  const contentWithCaution = detectionCaution ? `${detectionCaution}\n\n${sanitizedNewContent}` : sanitizedNewContent;
 
   if (operation === "replace") {
-    // Replace: use new content with AI footer
-    core.info("Operation: replace (full body replacement with footer)");
-    return newContent + aiFooter;
+    // Replace: use new content with optional AI footer
+    core.info("Operation: replace (full body replacement)");
+    return contentWithCaution + aiFooter + workflowIdMarker;
   }
 
   if (operation === "replace-island") {
-    // Try to find existing island for this run ID
-    const island = findIsland(currentBody, runId);
+    // Try to find existing island for this workflow ID
+    const island = findIsland(currentBody, workflowId);
+    const startMarker = buildIslandStartMarker(workflowId);
+    const endMarker = buildIslandEndMarker(workflowId);
+    const islandContent = `${startMarker}\n${contentWithCaution}${aiFooter}${workflowIdMarker}\n${endMarker}`;
 
     if (island.found) {
       // Replace the island content
-      core.info(`Operation: replace-island (updating existing island for run ${runId})`);
-      const startMarker = buildIslandStartMarker(runId);
-      const endMarker = buildIslandEndMarker(runId);
-      const islandContent = `${startMarker}\n${newContent}${aiFooter}\n${endMarker}`;
-
+      core.info(`Operation: replace-island (updating existing island for workflow ${workflowId})`);
       const before = currentBody.substring(0, island.startIndex);
       const after = currentBody.substring(island.endIndex);
       return before + islandContent + after;
     } else {
       // Island not found, fall back to append mode
-      core.info(`Operation: replace-island (island not found for run ${runId}, falling back to append)`);
-      const startMarker = buildIslandStartMarker(runId);
-      const endMarker = buildIslandEndMarker(runId);
-      const islandContent = `${startMarker}\n${newContent}${aiFooter}\n${endMarker}`;
-      const appendSection = `\n\n---\n\n${islandContent}`;
-      return currentBody + appendSection;
+      core.info(`Operation: replace-island (island not found for workflow ${workflowId}, falling back to append)`);
+      return currentBody + `\n\n---\n\n${islandContent}`;
     }
   }
 
   if (operation === "prepend") {
-    // Prepend: add content, AI footer, and horizontal line at the start
+    // Prepend: add content, AI footer (if enabled), and horizontal line at the start
     core.info("Operation: prepend (add to start with separator)");
-    const prependSection = `${newContent}${aiFooter}\n\n---\n\n`;
+    const prependSection = `${contentWithCaution}${aiFooter}${workflowIdMarker}\n\n---\n\n`;
     return prependSection + currentBody;
   }
 
   // Default to append
   core.info("Operation: append (add to end with separator)");
-  const appendSection = `\n\n---\n\n${newContent}${aiFooter}`;
+  const appendSection = `\n\n---\n\n${contentWithCaution}${aiFooter}${workflowIdMarker}`;
   return currentBody + appendSection;
 }
 

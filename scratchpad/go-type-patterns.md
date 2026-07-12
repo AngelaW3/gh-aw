@@ -37,7 +37,7 @@ type Version string
 - Self-documenting code - the type name explains the purpose
 - Type safety - prevents mixing different concepts that share the same underlying type
 - Clear intent - signals to readers what the value represents
-- Easy refactoring - can change underlying implementation without affecting API
+- Supports refactoring - can change underlying implementation without affecting API
 
 ### Examples in Codebase
 
@@ -506,13 +506,13 @@ func ProcessImportsFromFrontmatter(
 ) (mergedTools string, mergedEngines []string, err error) {
     // Parse dynamic YAML structure...
 }
-```text
+```
 
 **Why `map[string]any`**:
 - Frontmatter structure varies by workflow
 - Input values can be different types (string, number, boolean)
 - Schema validation happens separately
-- Allows flexible configuration without code changes
+- Allows configuration without code changes
 
 #### Tool Configuration
 
@@ -616,7 +616,7 @@ type CodingAgentEngine interface {
     // GenerateSteps creates workflow steps for this engine
     GenerateSteps(config EngineConfig) ([]Step, error)
 }
-```text
+```
 
 **Benefits**:
 - Multiple engine implementations (Copilot, Claude, Codex)
@@ -639,7 +639,7 @@ type ToolConfig interface {
     GetType() string
     Validate() error
 }
-```text
+```
 
 **Benefits**:
 - Different tools can have different configuration structures
@@ -709,7 +709,7 @@ func Compile(v Validator) error {
 type Validator interface {
     Validate() error
 }
-```text
+```
 
 3. **Document interface contracts**: Explain what implementations must do
 

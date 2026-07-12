@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🔍"
 description: Analyzes workflow examples to identify patterns, best practices, and potential improvements
 on:
   schedule: weekly on monday around 09:00
@@ -9,21 +11,19 @@ permissions:
   pull-requests: read
   actions: read
 engine: claude
-tools:
-  agentic-workflows:
-  github:
-    toolsets: [default, actions]
-safe-outputs:
-  create-discussion:
-    title-prefix: "[workflow-analysis] "
-    category: "audits"
-    close-older-discussions: true
-timeout-minutes: 10
+timeout-minutes: 30
 imports:
-  - shared/mood.md
-  - shared/reporting.md
----
+  - uses: shared/meta-analysis-base.md
+    with:
+      toolsets: [default, actions]
+  - uses: shared/daily-audit-base.md
+    with:
+      title-prefix: "[workflow-analysis] "
+      expires: 1d
 
+
+  - shared/otlp.md
+---
 # Weekly Workflow Analysis
 
 Analyze GitHub Actions workflow runs from the past week and identify improvement opportunities.
@@ -51,3 +51,5 @@ Analyze the collected data and provide:
 - **Optimization Opportunities**: Suggestions for improving workflow efficiency
 
 Create a discussion with your findings and actionable recommendations for improving CI/CD reliability and performance.
+
+{{#runtime-import shared/noop-reminder.md}}

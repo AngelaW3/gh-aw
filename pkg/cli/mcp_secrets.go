@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/errorutil"
 	"github.com/github/gh-aw/pkg/logger"
 )
 
@@ -46,7 +47,7 @@ func checkAndSuggestSecrets(toolConfig map[string]any, verbose bool) error {
 		exists, err := checkSecretExists(secretName)
 		if err != nil {
 			// If we get a 403 error, ignore it as requested
-			if strings.Contains(err.Error(), "403") {
+			if errorutil.IsForbiddenError(err) {
 				if verbose {
 					fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Repository secrets check skipped (insufficient permissions)"))
 				}
@@ -66,7 +67,7 @@ func checkAndSuggestSecrets(toolConfig map[string]any, verbose bool) error {
 		fmt.Fprintln(os.Stderr, console.FormatWarningMessage("The following secrets are required but not found in the repository:"))
 		for _, secretName := range missingSecrets {
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("To add %s secret:", secretName)))
-			fmt.Fprintln(os.Stderr, console.FormatCommandMessage(fmt.Sprintf("gh secret set %s", secretName)))
+			fmt.Fprintln(os.Stderr, console.FormatCommandMessage("gh secret set "+secretName))
 		}
 	} else if verbose {
 		mcpSecretsLog.Print("All required secrets are available in repository")

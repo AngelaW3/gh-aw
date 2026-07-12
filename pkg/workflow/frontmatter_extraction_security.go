@@ -23,7 +23,7 @@ func (c *Compiler) extractNetworkPermissions(frontmatter map[string]any) *Networ
 			return nil
 		}
 
-		// Handle object format: { allowed: [...], firewall: ... } or {}
+		// Handle object format: { allowed: [...], blocked: [...] } or {}
 		if networkObj, ok := network.(map[string]any); ok {
 			frontmatterExtractionSecurityLog.Printf("Network permissions object format with %d fields", len(networkObj))
 			permissions := &NetworkPermissions{
@@ -42,6 +42,12 @@ func (c *Compiler) extractNetworkPermissions(frontmatter map[string]any) *Networ
 				}
 			}
 
+			if allowedInput, hasAllowedInput := networkObj["allowed-input"]; hasAllowedInput {
+				if allowedInputBool, ok := allowedInput.(bool); ok {
+					permissions.AllowedInput = allowedInputBool
+				}
+			}
+
 			// Extract blocked domains if present
 			if blocked, hasBlocked := networkObj["blocked"]; hasBlocked {
 				if blockedSlice, ok := blocked.([]any); ok {
@@ -54,99 +60,11 @@ func (c *Compiler) extractNetworkPermissions(frontmatter map[string]any) *Networ
 				}
 			}
 
-			// Extract firewall configuration if present
-			if firewall, hasFirewall := networkObj["firewall"]; hasFirewall {
-				frontmatterExtractionSecurityLog.Print("Extracting firewall configuration")
-				permissions.Firewall = c.extractFirewallConfig(firewall)
-			}
-
 			// Empty object {} means no network access (empty allowed list)
 			return permissions
 		}
 	}
 	frontmatterExtractionSecurityLog.Print("No network permissions found in frontmatter")
-	return nil
-}
-
-// extractFirewallConfig extracts firewall configuration from various formats
-func (c *Compiler) extractFirewallConfig(firewall any) *FirewallConfig {
-	// Handle null/empty object format: firewall: or firewall: {}
-	if firewall == nil {
-		return &FirewallConfig{
-			Enabled: true,
-		}
-	}
-
-	// Handle boolean format: firewall: true or firewall: false
-	if firewallBool, ok := firewall.(bool); ok {
-		return &FirewallConfig{
-			Enabled: firewallBool,
-		}
-	}
-
-	// Handle string format: firewall: "disable"
-	if firewallStr, ok := firewall.(string); ok {
-		if firewallStr == "disable" {
-			return &FirewallConfig{
-				Enabled: false,
-			}
-		}
-		// Unknown string format, return nil
-		return nil
-	}
-
-	// Handle object format: firewall: { args: [...], version: "..." }
-	if firewallObj, ok := firewall.(map[string]any); ok {
-		config := &FirewallConfig{
-			Enabled: true, // Default to enabled when object is specified
-		}
-
-		// Extract args if present
-		if args, hasArgs := firewallObj["args"]; hasArgs {
-			if argsSlice, ok := args.([]any); ok {
-				for _, arg := range argsSlice {
-					if argStr, ok := arg.(string); ok {
-						config.Args = append(config.Args, argStr)
-					}
-				}
-			}
-		}
-
-		// Extract version if present
-		if version, hasVersion := firewallObj["version"]; hasVersion {
-			if versionStr, ok := version.(string); ok {
-				config.Version = versionStr
-			}
-		}
-
-		// Extract log-level if present
-		if logLevel, hasLogLevel := firewallObj["log-level"]; hasLogLevel {
-			if logLevelStr, ok := logLevel.(string); ok {
-				config.LogLevel = logLevelStr
-			}
-		}
-
-		// Extract ssl-bump if present
-		if sslBump, hasSslBump := firewallObj["ssl-bump"]; hasSslBump {
-			if sslBumpBool, ok := sslBump.(bool); ok {
-				config.SSLBump = sslBumpBool
-			}
-		}
-
-		// Extract allow-urls if present
-		if allowUrls, hasAllowUrls := firewallObj["allow-urls"]; hasAllowUrls {
-			if urlsSlice, ok := allowUrls.([]any); ok {
-				for _, url := range urlsSlice {
-					if urlStr, ok := url.(string); ok {
-						config.AllowURLs = append(config.AllowURLs, urlStr)
-					}
-				}
-			}
-		}
-
-		return config
-	}
-
 	return nil
 }
 
@@ -160,23 +78,15 @@ func (c *Compiler) extractSandboxConfig(frontmatter map[string]any) *SandboxConf
 		return nil
 	}
 
-	// Handle boolean format: sandbox: false (disables all sandbox features)
-	if sandboxBool, ok := sandbox.(bool); ok {
-		if !sandboxBool {
-			frontmatterExtractionSecurityLog.Print("Sandbox explicitly disabled with sandbox: false")
-			// Return a marker config with Disabled flag set
-			return &SandboxConfig{
-				Agent: &AgentSandboxConfig{
-					Disabled: true,
-				},
-			}
-		}
-		// sandbox: true is not meaningful, treat as no configuration
-		frontmatterExtractionSecurityLog.Print("Sandbox: true specified but has no effect, treating as unconfigured")
+	// Handle boolean format: sandbox: false (NO LONGER SUPPORTED)
+	// This format has been removed - only sandbox.agent: false is supported
+	if _, ok := sandbox.(bool); ok {
+		frontmatterExtractionSecurityLog.Print("Top-level sandbox: false is no longer supported")
+		// Return nil to trigger schema validation error
 		return nil
 	}
 
-	// Handle legacy string format: "default" or "sandbox-runtime"
+	// Handle legacy string format: "default" or "awf" (legacy srt/sandbox-runtime are auto-migrated)
 	if sandboxStr, ok := sandbox.(string); ok {
 		frontmatterExtractionSecurityLog.Printf("Sandbox string format: type=%s", sandboxStr)
 		sandboxType := SandboxType(sandboxStr)
@@ -203,17 +113,6 @@ func (c *Compiler) extractSandboxConfig(frontmatter map[string]any) *SandboxConf
 	// Check for new format: { agent: ..., mcp: ... }
 	if agentVal, hasAgent := sandboxObj["agent"]; hasAgent {
 		frontmatterExtractionSecurityLog.Print("Extracting agent sandbox configuration")
-
-		// Check if agent is set to false (boolean) - this is no longer supported
-		if agentBool, ok := agentVal.(bool); ok && !agentBool {
-			// Return a marker config that will be caught during validation
-			return &SandboxConfig{
-				Agent: &AgentSandboxConfig{
-					Disabled: true, // This will be caught by validation
-				},
-			}
-		}
-
 		config.Agent = c.extractAgentSandboxConfig(agentVal)
 	}
 
@@ -245,13 +144,20 @@ func (c *Compiler) extractSandboxConfig(frontmatter map[string]any) *SandboxConf
 
 // extractAgentSandboxConfig extracts agent sandbox configuration
 func (c *Compiler) extractAgentSandboxConfig(agentVal any) *AgentSandboxConfig {
-	// Handle boolean format: REJECTED - sandbox.agent: false is no longer supported
-	if _, ok := agentVal.(bool); ok {
-		// Both true and false are invalid - must use string or object format
+	// Handle boolean format: agent: false (disables agent sandbox but keeps MCP gateway)
+	if agentBool, ok := agentVal.(bool); ok {
+		if !agentBool {
+			frontmatterExtractionSecurityLog.Print("Agent sandbox explicitly disabled with agent: false")
+			return &AgentSandboxConfig{
+				Disabled: true,
+			}
+		}
+		// agent: true is not meaningful, treat as unconfigured
+		frontmatterExtractionSecurityLog.Print("Agent: true specified but has no effect, treating as unconfigured")
 		return nil
 	}
 
-	// Handle string format: "awf" or "srt"
+	// Handle string format: "awf" or false (legacy srt values are auto-migrated)
 	if agentStr, ok := agentVal.(string); ok {
 		agentType := SandboxType(agentStr)
 		if isSupportedSandboxType(agentType) {
@@ -281,6 +187,27 @@ func (c *Compiler) extractAgentSandboxConfig(agentVal any) *AgentSandboxConfig {
 	if typeVal, hasType := agentObj["type"]; hasType {
 		if typeStr, ok := typeVal.(string); ok {
 			agentConfig.Type = SandboxType(typeStr)
+		}
+	}
+
+	// Extract version (AWF version override)
+	if versionVal, hasVersion := agentObj["version"]; hasVersion {
+		if versionStr, ok := versionVal.(string); ok {
+			agentConfig.Version = versionStr
+		}
+	}
+
+	// Extract platform (AWF platform.type override)
+	if platformVal, hasPlatform := agentObj["platform"]; hasPlatform {
+		if platformStr, ok := platformVal.(string); ok {
+			agentConfig.Platform = platformStr
+		}
+	}
+
+	// Extract network-isolation (AWF topology egress mode)
+	if isolationVal, hasIsolation := agentObj["network-isolation"]; hasIsolation {
+		if isolationBool, ok := isolationVal.(bool); ok {
+			agentConfig.NetworkIsolation = isolationBool
 		}
 	}
 
@@ -326,6 +253,25 @@ func (c *Compiler) extractAgentSandboxConfig(agentVal any) *AgentSandboxConfig {
 				if mountStr, ok := mount.(string); ok {
 					agentConfig.Mounts = append(agentConfig.Mounts, mountStr)
 				}
+			}
+		}
+	}
+
+	// Extract model-fallback (AWF API proxy model fallback enable/disable flag)
+	if mfVal, hasMF := agentObj["model-fallback"]; hasMF {
+		switch v := mfVal.(type) {
+		case bool:
+			value := TemplatableBool("false")
+			if v {
+				value = TemplatableBool("true")
+			}
+			agentConfig.ModelFallback = &value
+			frontmatterExtractionSecurityLog.Printf("Extracted sandbox.agent.model-fallback")
+		case string:
+			if isExpression(v) {
+				value := TemplatableBool(v)
+				agentConfig.ModelFallback = &value
+				frontmatterExtractionSecurityLog.Printf("Extracted sandbox.agent.model-fallback")
 			}
 		}
 	}
@@ -447,6 +393,84 @@ func (c *Compiler) extractMCPGatewayConfig(mcpVal any) *MCPGatewayRuntimeConfig 
 					mcpConfig.Mounts = append(mcpConfig.Mounts, mountStr)
 				}
 			}
+		}
+	}
+
+	// Extract payloadDir / payload-dir (directory for storing large payload JSON files)
+	for _, key := range []string{"payloadDir", "payload-dir"} {
+		if payloadDirVal, hasPayloadDir := mcpObj[key]; hasPayloadDir {
+			if payloadDirStr, ok := payloadDirVal.(string); ok {
+				mcpConfig.PayloadDir = payloadDirStr
+				break
+			}
+		}
+	}
+
+	// Extract payloadPathPrefix / payload-path-prefix (path prefix to remap payload paths)
+	for _, key := range []string{"payloadPathPrefix", "payload-path-prefix"} {
+		if payloadPathPrefixVal, hasPayloadPathPrefix := mcpObj[key]; hasPayloadPathPrefix {
+			if payloadPathPrefixStr, ok := payloadPathPrefixVal.(string); ok {
+				mcpConfig.PayloadPathPrefix = payloadPathPrefixStr
+				break
+			}
+		}
+	}
+
+	// Extract payloadSizeThreshold / payload-size-threshold (size threshold in bytes)
+	for _, key := range []string{"payloadSizeThreshold", "payload-size-threshold"} {
+		if payloadSizeThresholdVal, hasPayloadSizeThreshold := mcpObj[key]; hasPayloadSizeThreshold {
+			switch v := payloadSizeThresholdVal.(type) {
+			case int:
+				mcpConfig.PayloadSizeThreshold = v
+			case int64:
+				mcpConfig.PayloadSizeThreshold = int(v)
+			case uint:
+				mcpConfig.PayloadSizeThreshold = int(v)
+			case uint64:
+				mcpConfig.PayloadSizeThreshold = int(v)
+			case float64:
+				mcpConfig.PayloadSizeThreshold = int(v)
+			}
+			if mcpConfig.PayloadSizeThreshold != 0 {
+				break
+			}
+		}
+	}
+
+	// Extract trustedBots / trusted-bots (additional bot identities to pass to the gateway)
+	for _, key := range []string{"trustedBots", "trusted-bots"} {
+		if trustedBotsVal, hasTrustedBots := mcpObj[key]; hasTrustedBots {
+			if trustedBotsSlice, ok := trustedBotsVal.([]any); ok {
+				for _, bot := range trustedBotsSlice {
+					if botStr, ok := bot.(string); ok {
+						mcpConfig.TrustedBots = append(mcpConfig.TrustedBots, botStr)
+					}
+				}
+			}
+			if len(mcpConfig.TrustedBots) > 0 {
+				break
+			}
+		}
+	}
+
+	// Extract keepaliveInterval / keepalive-interval (keepalive ping interval in seconds for HTTP MCP backends)
+	// 0 = unset (gateway default: 1500s), -1 = disable keepalive, >0 = custom interval in seconds
+	for _, key := range []string{"keepaliveInterval", "keepalive-interval"} {
+		if keepaliveVal, hasKeepalive := mcpObj[key]; hasKeepalive {
+			switch v := keepaliveVal.(type) {
+			case int:
+				mcpConfig.KeepaliveInterval = v
+			case int64:
+				mcpConfig.KeepaliveInterval = int(v)
+			case uint:
+				mcpConfig.KeepaliveInterval = int(v)
+			case uint64:
+				mcpConfig.KeepaliveInterval = int(v)
+			case float64:
+				mcpConfig.KeepaliveInterval = int(v)
+			}
+			// Break when the key exists (even if value is 0, to avoid picking up a second key variant)
+			break
 		}
 	}
 

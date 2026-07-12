@@ -25,7 +25,6 @@
 //   - web-search: Web search capabilities
 //   - edit: File editing operations
 //   - playwright: Browser automation
-//   - serena: Serena integration
 //   - agentic-workflows: Nested workflow execution
 //   - cache-memory: In-workflow memory caching
 //   - repo-memory: Repository-backed persistent memory
@@ -52,11 +51,40 @@ package workflow
 
 import (
 	"fmt"
+	"maps"
+	"strconv"
+	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/setutil"
 )
 
 var toolsParserLog = logger.New("workflow:tools_parser")
+
+// parseCommaSeparatedOrNewlineList splits a string by commas and/or newlines,
+// trims surrounding whitespace from each item, and discards empty items.
+func parseCommaSeparatedOrNewlineList(s string) []string {
+	// Normalize newlines to commas, then split on comma.
+	normalized := strings.ReplaceAll(s, "\n", ",")
+	parts := strings.Split(normalized, ",")
+	result := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			result = append(result, p)
+		}
+	}
+	return result
+}
+
+// toAnySlice converts a []string to []any for storage in a map[string]any.
+func toAnySlice(ss []string) []any {
+	out := make([]any, len(ss))
+	for i, s := range ss {
+		out[i] = s
+	}
+	return out
+}
 
 // NewTools creates a new Tools instance from a map
 func NewTools(toolsMap map[string]any) *Tools {
@@ -74,9 +102,7 @@ func NewTools(toolsMap map[string]any) *Tools {
 	}
 
 	// Copy raw map
-	for k, v := range toolsMap {
-		tools.raw[k] = v
-	}
+	maps.Copy(tools.raw, toolsMap)
 
 	// Extract and parse known tools
 	if val, exists := toolsMap["github"]; exists {
@@ -101,14 +127,14 @@ func NewTools(toolsMap map[string]any) *Tools {
 	if val, exists := toolsMap["playwright"]; exists {
 		tools.Playwright = parsePlaywrightTool(val)
 	}
-	if val, exists := toolsMap["serena"]; exists {
-		tools.Serena = parseSerenaTool(val)
-	}
 	if val, exists := toolsMap["agentic-workflows"]; exists {
 		tools.AgenticWorkflows = parseAgenticWorkflowsTool(val)
 	}
 	if val, exists := toolsMap["cache-memory"]; exists {
 		tools.CacheMemory = parseCacheMemoryTool(val)
+	}
+	if val, exists := toolsMap["comment-memory"]; exists {
+		tools.CommentMemory = parseCommentMemoryTool(val)
 	}
 	if val, exists := toolsMap["repo-memory"]; exists {
 		tools.RepoMemory = parseRepoMemoryTool(val)
@@ -120,32 +146,42 @@ func NewTools(toolsMap map[string]any) *Tools {
 		tools.StartupTimeout = parseStartupTimeoutTool(val)
 	}
 
+	if val, exists := toolsMap["cli-proxy"]; exists {
+		if b, ok := val.(bool); ok {
+			tools.CLIProxy = b
+		} else {
+			toolsParserLog.Printf("Warning: cli-proxy must be a boolean (true/false), ignoring value: %v", val)
+		}
+	}
+
 	// Extract custom MCP tools (anything not in the known list)
-	knownTools := map[string]bool{
-		"github":            true,
-		"bash":              true,
-		"web-fetch":         true,
-		"web-search":        true,
-		"edit":              true,
-		"playwright":        true,
-		"serena":            true,
-		"agentic-workflows": true,
-		"cache-memory":      true,
-		"repo-memory":       true,
-		"safety-prompt":     true,
-		"timeout":           true,
-		"startup-timeout":   true,
+	knownTools := map[string]struct {
+	}{
+		"github":            {},
+		"bash":              {},
+		"web-fetch":         {},
+		"web-search":        {},
+		"edit":              {},
+		"playwright":        {},
+		"agentic-workflows": {},
+		"cache-memory":      {},
+		"comment-memory":    {},
+		"repo-memory":       {},
+		"safety-prompt":     {},
+		"timeout":           {},
+		"startup-timeout":   {},
+		"cli-proxy":         {},
 	}
 
 	customCount := 0
 	for name, config := range toolsMap {
-		if !knownTools[name] {
+		if !setutil.Contains(knownTools, name) {
 			tools.Custom[name] = parseMCPServerConfig(config)
 			customCount++
 		}
 	}
 
-	toolsParserLog.Printf("Parsed tools: github=%v, bash=%v, playwright=%v, serena=%v, custom=%d", tools.GitHub != nil, tools.Bash != nil, tools.Playwright != nil, tools.Serena != nil, customCount)
+	toolsParserLog.Printf("Parsed tools: github=%v, bash=%v, playwright=%v, custom=%d", tools.GitHub != nil, tools.Bash != nil, tools.Playwright != nil, customCount)
 	return tools
 }
 
@@ -173,17 +209,20 @@ func parseGitHubTool(val any) *GitHubToolConfig {
 			ReadOnly: true, // default to read-only for security
 		}
 
-		if allowed, ok := configMap["allowed"].([]any); ok {
-			config.Allowed = make(GitHubAllowedTools, 0, len(allowed))
-			for _, item := range allowed {
-				if str, ok := item.(string); ok {
-					config.Allowed = append(config.Allowed, GitHubToolName(str))
-				}
+		if allowedSetting, ok := configMap["allowed"]; ok {
+			// Tool call limits are enforced by MCP guard policies; parser keeps only tool names.
+			allowedTools, _ := parseGitHubAllowedToolsAndLimits(allowedSetting)
+			config.Allowed = make(GitHubAllowedTools, 0, len(allowedTools))
+			for _, toolName := range allowedTools {
+				config.Allowed = append(config.Allowed, GitHubToolName(toolName))
 			}
 		}
 
 		if mode, ok := configMap["mode"].(string); ok {
-			config.Mode = mode
+			config.Mode = GitHubMCPMode(mode)
+		}
+		if mcpType, ok := configMap["type"].(string); ok {
+			config.Type = mcpType
 		}
 
 		if version, ok := configMap["version"].(string); ok {
@@ -208,7 +247,10 @@ func parseGitHubTool(val any) *GitHubToolConfig {
 			config.GitHubToken = token
 		}
 
-		// Check for both "toolset" and "toolsets" (plural is more common in user configs)
+		// Check for both "toolset" and "toolsets" (plural is more common in user configs).
+		// Both fields accept either a single string (coerced to a one-element slice) or an
+		// array of strings, so that users can write either `toolsets: "default"` or
+		// `toolsets: [default]`.
 		if toolset, ok := configMap["toolsets"].([]any); ok {
 			config.Toolset = make(GitHubToolsets, 0, len(toolset))
 			for _, item := range toolset {
@@ -216,6 +258,11 @@ func parseGitHubTool(val any) *GitHubToolConfig {
 					config.Toolset = append(config.Toolset, GitHubToolset(str))
 				}
 			}
+		} else if toolsetStr, ok := configMap["toolsets"].(string); ok {
+			config.Toolset = GitHubToolsets{GitHubToolset(toolsetStr)}
+			// Normalize the raw map to an array so the compiled GitHub Actions YAML
+			// always emits an array, maintaining consistent output regardless of input form.
+			configMap["toolsets"] = []any{toolsetStr}
 		} else if toolset, ok := configMap["toolset"].([]any); ok {
 			config.Toolset = make(GitHubToolsets, 0, len(toolset))
 			for _, item := range toolset {
@@ -223,6 +270,11 @@ func parseGitHubTool(val any) *GitHubToolConfig {
 					config.Toolset = append(config.Toolset, GitHubToolset(str))
 				}
 			}
+		} else if toolsetStr, ok := configMap["toolset"].(string); ok {
+			config.Toolset = GitHubToolsets{GitHubToolset(toolsetStr)}
+			// Normalize the raw map to an array so the compiled GitHub Actions YAML
+			// always emits an array, maintaining consistent output regardless of input form.
+			configMap["toolset"] = []any{toolsetStr}
 		}
 
 		if lockdown, ok := configMap["lockdown"].(bool); ok {
@@ -230,8 +282,111 @@ func parseGitHubTool(val any) *GitHubToolConfig {
 		}
 
 		// Parse app configuration for GitHub App token minting
-		if app, ok := configMap["app"].(map[string]any); ok {
-			config.App = parseAppConfig(app)
+		if rawApp, exists := configMap["github-app"]; exists {
+			if appMap, ok := rawApp.(map[string]any); ok {
+				config.GitHubApp = parseAppConfig(appMap)
+			}
+		}
+
+		// Parse guard policy fields (flat syntax: allowed-repos/repos and min-integrity directly under github:)
+		if allowedRepos, ok := configMap["allowed-repos"]; ok {
+			config.AllowedRepos = allowedRepos // Store as-is, validation will happen later
+		} else if repos, ok := configMap["repos"]; ok {
+			// Deprecated: use 'allowed-repos' instead of 'repos'.
+			// The deprecation warning is emitted by the generic schema-driven walker in
+			// warnDeprecatedFrontmatterFields; no extra hard-coded warning is needed here.
+			config.AllowedRepos = repos // Populate canonical field for validation
+		}
+		if integrity, ok := configMap["min-integrity"].(string); ok {
+			config.MinIntegrity = GitHubIntegrityLevel(integrity)
+		}
+		if blockedUsers, ok := configMap["blocked-users"].([]any); ok {
+			config.BlockedUsers = make([]string, 0, len(blockedUsers))
+			for _, item := range blockedUsers {
+				if str, ok := item.(string); ok {
+					config.BlockedUsers = append(config.BlockedUsers, str)
+				}
+			}
+		} else if blockedUsers, ok := configMap["blocked-users"].([]string); ok {
+			config.BlockedUsers = blockedUsers
+		} else if blockedUsersStr, ok := configMap["blocked-users"].(string); ok {
+			if hasExpressionMarker(blockedUsersStr) {
+				// GitHub Actions expression: store as-is; raw map retains the string for JSON rendering.
+				config.BlockedUsersExpr = blockedUsersStr
+			} else {
+				// Static comma/newline-separated string: parse at compile time.
+				parsed := parseCommaSeparatedOrNewlineList(blockedUsersStr)
+				config.BlockedUsers = parsed
+				configMap["blocked-users"] = toAnySlice(parsed) // normalize raw map for JSON rendering
+			}
+		}
+		if approvalLabels, ok := configMap["approval-labels"].([]any); ok {
+			config.ApprovalLabels = make([]string, 0, len(approvalLabels))
+			for _, item := range approvalLabels {
+				if str, ok := item.(string); ok {
+					config.ApprovalLabels = append(config.ApprovalLabels, str)
+				}
+			}
+		} else if approvalLabels, ok := configMap["approval-labels"].([]string); ok {
+			config.ApprovalLabels = approvalLabels
+		} else if approvalLabelsStr, ok := configMap["approval-labels"].(string); ok {
+			if hasExpressionMarker(approvalLabelsStr) {
+				// GitHub Actions expression: store as-is; raw map retains the string for JSON rendering.
+				config.ApprovalLabelsExpr = approvalLabelsStr
+			} else {
+				// Static comma/newline-separated string: parse at compile time.
+				parsed := parseCommaSeparatedOrNewlineList(approvalLabelsStr)
+				config.ApprovalLabels = parsed
+				configMap["approval-labels"] = toAnySlice(parsed) // normalize raw map for JSON rendering
+			}
+		}
+		if trustedUsers, ok := configMap["trusted-users"].([]any); ok {
+			config.TrustedUsers = make([]string, 0, len(trustedUsers))
+			for _, item := range trustedUsers {
+				if str, ok := item.(string); ok {
+					config.TrustedUsers = append(config.TrustedUsers, str)
+				}
+			}
+		} else if trustedUsers, ok := configMap["trusted-users"].([]string); ok {
+			config.TrustedUsers = trustedUsers
+		} else if trustedUsersStr, ok := configMap["trusted-users"].(string); ok {
+			if hasExpressionMarker(trustedUsersStr) {
+				// GitHub Actions expression: store as-is; raw map retains the string for JSON rendering.
+				config.TrustedUsersExpr = trustedUsersStr
+			} else {
+				// Static comma/newline-separated string: parse at compile time.
+				parsed := parseCommaSeparatedOrNewlineList(trustedUsersStr)
+				config.TrustedUsers = parsed
+				configMap["trusted-users"] = toAnySlice(parsed) // normalize raw map for JSON rendering
+			}
+		}
+
+		// Parse reaction-based integrity fields (requires integrity-reactions feature flag + MCPG >= v0.2.18)
+		if endorsementReactions, ok := configMap["endorsement-reactions"].([]any); ok {
+			config.EndorsementReactions = make([]string, 0, len(endorsementReactions))
+			for _, item := range endorsementReactions {
+				if str, ok := item.(string); ok {
+					config.EndorsementReactions = append(config.EndorsementReactions, str)
+				}
+			}
+		} else if endorsementReactions, ok := configMap["endorsement-reactions"].([]string); ok {
+			config.EndorsementReactions = endorsementReactions
+		}
+		if disapprovalReactions, ok := configMap["disapproval-reactions"].([]any); ok {
+			config.DisapprovalReactions = make([]string, 0, len(disapprovalReactions))
+			for _, item := range disapprovalReactions {
+				if str, ok := item.(string); ok {
+					config.DisapprovalReactions = append(config.DisapprovalReactions, str)
+				}
+			}
+		} else if disapprovalReactions, ok := configMap["disapproval-reactions"].([]string); ok {
+			config.DisapprovalReactions = disapprovalReactions
+		}
+		if disapprovalIntegrity, ok := configMap["disapproval-integrity"].(string); ok {
+			config.DisapprovalIntegrity = disapprovalIntegrity
+		}
+		if endorserMinIntegrity, ok := configMap["endorser-min-integrity"].(string); ok {
+			config.EndorserMinIntegrity = endorserMinIntegrity
 		}
 
 		return config
@@ -247,6 +402,7 @@ func parseBashTool(val any) *BashToolConfig {
 	if val == nil {
 		// nil is no longer supported - return nil to indicate invalid configuration
 		// The compiler will handle this as a validation error
+		toolsParserLog.Print("Bash tool configured with nil value (unsupported)")
 		return nil
 	}
 
@@ -254,9 +410,11 @@ func parseBashTool(val any) *BashToolConfig {
 	if boolVal, ok := val.(bool); ok {
 		if boolVal {
 			// bash: true means all commands allowed
+			toolsParserLog.Print("Bash tool enabled with all commands allowed")
 			return &BashToolConfig{}
 		}
 		// bash: false means explicitly disabled
+		toolsParserLog.Print("Bash tool explicitly disabled")
 		return &BashToolConfig{
 			AllowedCommands: []string{}, // Empty slice indicates explicitly disabled
 		}
@@ -282,8 +440,10 @@ func parseBashTool(val any) *BashToolConfig {
 // parsePlaywrightTool converts raw playwright tool configuration to PlaywrightToolConfig
 func parsePlaywrightTool(val any) *PlaywrightToolConfig {
 	if val == nil {
+		toolsParserLog.Print("Playwright tool enabled with default configuration")
 		return &PlaywrightToolConfig{}
 	}
+	toolsParserLog.Print("Parsing playwright tool configuration")
 
 	if configMap, ok := val.(map[string]any); ok {
 		config := &PlaywrightToolConfig{}
@@ -292,30 +452,11 @@ func parsePlaywrightTool(val any) *PlaywrightToolConfig {
 		if version, ok := configMap["version"].(string); ok {
 			config.Version = version
 		} else if versionNum, ok := configMap["version"].(int); ok {
-			config.Version = fmt.Sprintf("%d", versionNum)
+			config.Version = strconv.Itoa(versionNum)
 		} else if versionNum, ok := configMap["version"].(int64); ok {
-			config.Version = fmt.Sprintf("%d", versionNum)
+			config.Version = strconv.FormatInt(versionNum, 10)
 		} else if versionNum, ok := configMap["version"].(float64); ok {
 			config.Version = fmt.Sprintf("%g", versionNum)
-		}
-
-		// Handle allowed_domains - can be string or array
-		if allowedDomains, ok := configMap["allowed_domains"]; ok {
-			if str, ok := allowedDomains.(string); ok {
-				config.AllowedDomains = PlaywrightAllowedDomains{PlaywrightDomain(str)}
-			} else if arr, ok := allowedDomains.([]any); ok {
-				config.AllowedDomains = make(PlaywrightAllowedDomains, 0, len(arr))
-				for _, item := range arr {
-					if str, ok := item.(string); ok {
-						config.AllowedDomains = append(config.AllowedDomains, PlaywrightDomain(str))
-					}
-				}
-			} else if arr, ok := allowedDomains.([]string); ok {
-				config.AllowedDomains = make(PlaywrightAllowedDomains, 0, len(arr))
-				for _, str := range arr {
-					config.AllowedDomains = append(config.AllowedDomains, PlaywrightDomain(str))
-				}
-			}
 		}
 
 		// Handle args field - can be []any or []string
@@ -332,88 +473,15 @@ func parsePlaywrightTool(val any) *PlaywrightToolConfig {
 			}
 		}
 
-		return config
-	}
-
-	return &PlaywrightToolConfig{}
-}
-
-// parseSerenaTool converts raw serena tool configuration to SerenaToolConfig
-func parseSerenaTool(val any) *SerenaToolConfig {
-	if val == nil {
-		return &SerenaToolConfig{}
-	}
-
-	// Handle array format (short syntax): ["go", "typescript"]
-	if langArray, ok := val.([]any); ok {
-		config := &SerenaToolConfig{
-			ShortSyntax: make([]string, 0, len(langArray)),
-		}
-		for _, item := range langArray {
-			if str, ok := item.(string); ok {
-				config.ShortSyntax = append(config.ShortSyntax, str)
-			}
-		}
-		return config
-	}
-
-	// Handle object format with detailed configuration
-	if configMap, ok := val.(map[string]any); ok {
-		config := &SerenaToolConfig{}
-
-		if version, ok := configMap["version"].(string); ok {
-			config.Version = version
-		}
-
-		// Parse mode field
+		// Handle mode field
 		if mode, ok := configMap["mode"].(string); ok {
 			config.Mode = mode
 		}
 
-		if args, ok := configMap["args"].([]any); ok {
-			config.Args = make([]string, 0, len(args))
-			for _, item := range args {
-				if str, ok := item.(string); ok {
-					config.Args = append(config.Args, str)
-				}
-			}
-		}
-
-		// Parse languages configuration
-		if languagesVal, ok := configMap["languages"].(map[string]any); ok {
-			config.Languages = make(map[string]*SerenaLangConfig)
-			for langName, langVal := range languagesVal {
-				if langVal == nil {
-					// nil means enable with defaults
-					config.Languages[langName] = &SerenaLangConfig{}
-					continue
-				}
-				if langMap, ok := langVal.(map[string]any); ok {
-					langConfig := &SerenaLangConfig{}
-					if version, ok := langMap["version"].(string); ok {
-						langConfig.Version = version
-					} else if versionNum, ok := langMap["version"].(float64); ok {
-						// Convert numeric version to string
-						langConfig.Version = fmt.Sprintf("%.0f", versionNum)
-					}
-					// Parse Go-specific fields
-					if langName == "go" {
-						if goModFile, ok := langMap["go-mod-file"].(string); ok {
-							langConfig.GoModFile = goModFile
-						}
-						if goplsVersion, ok := langMap["gopls-version"].(string); ok {
-							langConfig.GoplsVersion = goplsVersion
-						}
-					}
-					config.Languages[langName] = langConfig
-				}
-			}
-		}
-
 		return config
 	}
 
-	return &SerenaToolConfig{}
+	return &PlaywrightToolConfig{}
 }
 
 // parseWebFetchTool converts raw web-fetch tool configuration
@@ -430,6 +498,9 @@ func parseWebSearchTool(val any) *WebSearchToolConfig {
 
 // parseEditTool converts raw edit tool configuration
 func parseEditTool(val any) *EditToolConfig {
+	if boolVal, ok := val.(bool); ok && !boolVal {
+		return nil
+	}
 	// edit is either nil or an empty object
 	return &EditToolConfig{}
 }
@@ -453,32 +524,72 @@ func parseCacheMemoryTool(val any) *CacheMemoryToolConfig {
 	return &CacheMemoryToolConfig{Raw: val}
 }
 
+// parseCommentMemoryTool converts raw comment-memory tool configuration
+func parseCommentMemoryTool(val any) *CommentMemoryToolConfig {
+	// comment-memory can be boolean, object, or null - store raw value
+	return &CommentMemoryToolConfig{Raw: val}
+}
+
 // parseRepoMemoryTool converts raw repo-memory tool configuration
 func parseRepoMemoryTool(val any) *RepoMemoryToolConfig {
 	// repo-memory can be boolean, object, or array - store raw value
 	return &RepoMemoryToolConfig{Raw: val}
 }
 
-// parseTimeoutTool converts raw timeout tool configuration
-func parseTimeoutTool(val any) *int {
-	if intVal, ok := val.(int); ok {
-		return &intVal
-	}
-	if floatVal, ok := val.(float64); ok {
-		intVal := int(floatVal)
-		return &intVal
+// parseTimeoutTool converts raw timeout tool configuration to a TemplatableInt32 value.
+// Accepts integers and GitHub Actions expressions (e.g. "${{ inputs.tool-timeout }}").
+func parseTimeoutTool(val any) *TemplatableInt32 {
+	switch v := val.(type) {
+	case int:
+		t := TemplatableInt32(strconv.Itoa(v))
+		return &t
+	case int64:
+		t := TemplatableInt32(strconv.FormatInt(v, 10))
+		return &t
+	case uint:
+		t := TemplatableInt32(strconv.FormatUint(uint64(v), 10))
+		return &t
+	case uint64:
+		t := TemplatableInt32(strconv.FormatUint(v, 10))
+		return &t
+	case float64:
+		t := TemplatableInt32(strconv.Itoa(int(v)))
+		return &t
+	case string:
+		if isExpression(v) {
+			t := TemplatableInt32(v)
+			return &t
+		}
+		return nil // reject non-expression strings
 	}
 	return nil
 }
 
-// parseStartupTimeoutTool converts raw startup-timeout tool configuration
-func parseStartupTimeoutTool(val any) *int {
-	if intVal, ok := val.(int); ok {
-		return &intVal
-	}
-	if floatVal, ok := val.(float64); ok {
-		intVal := int(floatVal)
-		return &intVal
+// parseStartupTimeoutTool converts raw startup-timeout tool configuration to a TemplatableInt32 value.
+// Accepts integers and GitHub Actions expressions (e.g. "${{ inputs.startup-timeout }}").
+func parseStartupTimeoutTool(val any) *TemplatableInt32 {
+	switch v := val.(type) {
+	case int:
+		t := TemplatableInt32(strconv.Itoa(v))
+		return &t
+	case int64:
+		t := TemplatableInt32(strconv.FormatInt(v, 10))
+		return &t
+	case uint:
+		t := TemplatableInt32(strconv.FormatUint(uint64(v), 10))
+		return &t
+	case uint64:
+		t := TemplatableInt32(strconv.FormatUint(v, 10))
+		return &t
+	case float64:
+		t := TemplatableInt32(strconv.Itoa(int(v)))
+		return &t
+	case string:
+		if isExpression(v) {
+			t := TemplatableInt32(v)
+			return &t
+		}
+		return nil // reject non-expression strings
 	}
 	return nil
 }
@@ -589,24 +700,25 @@ func parseMCPServerConfig(val any) MCPServerConfig {
 	}
 
 	// Store any unknown fields in CustomFields
-	knownFields := map[string]bool{
-		"command":        true,
-		"args":           true,
-		"env":            true,
-		"mode":           true,
-		"type":           true,
-		"version":        true,
-		"toolsets":       true,
-		"url":            true,
-		"headers":        true,
-		"container":      true,
-		"entrypoint":     true,
-		"entrypointArgs": true,
-		"mounts":         true,
+	knownFields := map[string]struct {
+	}{
+		"command":        {},
+		"args":           {},
+		"env":            {},
+		"mode":           {},
+		"type":           {},
+		"version":        {},
+		"toolsets":       {},
+		"url":            {},
+		"headers":        {},
+		"container":      {},
+		"entrypoint":     {},
+		"entrypointArgs": {},
+		"mounts":         {},
 	}
 
 	for key, value := range configMap {
-		if !knownFields[key] {
+		if !setutil.Contains(knownFields, key) {
 			config.CustomFields[key] = value
 		}
 	}

@@ -5,11 +5,15 @@ package workflow
 import (
 	"strings"
 	"testing"
+
+	"github.com/github/gh-aw/pkg/constants"
 )
 
 // TestRenderSafeOutputsMCPConfigWithOptions verifies the shared Safe Outputs config helper
 // works correctly with both Copilot and non-Copilot engines
 func TestRenderSafeOutputsMCPConfigWithOptions(t *testing.T) {
+	pinnedGhAwNodeImage := resolveMCPGatewayContainerImage(constants.DefaultGhAwNodeImage, nil)
+
 	tests := []struct {
 		name                 string
 		isLast               bool
@@ -18,44 +22,47 @@ func TestRenderSafeOutputsMCPConfigWithOptions(t *testing.T) {
 		unexpectedContent    []string
 	}{
 		{
-			name:                 "Copilot with HTTP transport and escaped API key",
+			name:                 "Copilot with stdio container and escaped env vars",
 			isLast:               true,
 			includeCopilotFields: true,
 			expectedContent: []string{
 				`"safeoutputs": {`,
-				`"type": "http"`,
-				`"url": "http://host.docker.internal:$GH_AW_SAFE_OUTPUTS_PORT"`,
-				`"headers": {`,
-				`"Authorization": "\${GH_AW_SAFE_OUTPUTS_API_KEY}"`,
+				`"type": "stdio"`,
+				`"container": "` + pinnedGhAwNodeImage + `"`,
+				`"${RUNNER_TEMP}/gh-aw/safeoutputs:${RUNNER_TEMP}/gh-aw/safeoutputs:rw"`,
+				`"/tmp/gh-aw:/tmp/gh-aw:rw"`,
+				`"entrypoint": "sh"`,
+				`"entrypointArgs": ["-c", "sh ${RUNNER_TEMP}/gh-aw/safeoutputs/start_safe_outputs_mcp.sh"]`,
+				`"env": {`,
+				`"GH_AW_SAFE_OUTPUTS_CONFIG_PATH": "\${GH_AW_SAFE_OUTPUTS_CONFIG_PATH}"`,
 				`              }`,
 			},
 			unexpectedContent: []string{
-				`"container"`,
-				`"entrypoint"`,
-				`"entrypointArgs"`,
-				`"env": {`,
-				`"stdio"`,
+				`"url": "http://`,
+				`"Authorization":`,
 			},
 		},
 		{
-			name:                 "Claude/Custom with HTTP transport and shell variable",
+			name:                 "Claude/Custom with stdio container and shell variables",
 			isLast:               false,
 			includeCopilotFields: false,
 			expectedContent: []string{
 				`"safeoutputs": {`,
-				`"type": "http"`,
-				`"url": "http://host.docker.internal:$GH_AW_SAFE_OUTPUTS_PORT"`,
-				`"headers": {`,
-				`"Authorization": "$GH_AW_SAFE_OUTPUTS_API_KEY"`,
+				`"container": "` + pinnedGhAwNodeImage + `"`,
+				`"${RUNNER_TEMP}/gh-aw/safeoutputs:${RUNNER_TEMP}/gh-aw/safeoutputs:rw"`,
+				`"/tmp/gh-aw:/tmp/gh-aw:rw"`,
+				`"args": ["-w", "\${GITHUB_WORKSPACE}"]`,
+				`"entrypoint": "sh"`,
+				`"entrypointArgs": ["-c", "sh ${RUNNER_TEMP}/gh-aw/safeoutputs/start_safe_outputs_mcp.sh"]`,
+				`"env": {`,
+				`"GH_AW_SAFE_OUTPUTS": "\${GH_AW_SAFE_OUTPUTS}"`,
+				`"RUNNER_TEMP": "\${RUNNER_TEMP}"`,
 				`              },`,
 			},
 			unexpectedContent: []string{
-				`"container"`,
-				`"entrypoint"`,
-				`"entrypointArgs"`,
-				`"env": {`,
-				`"stdio"`,
-				`\\${`,
+				`"type": "stdio"`,
+				`"url": "http://`,
+				`"Authorization":`,
 			},
 		},
 	}
@@ -105,20 +112,20 @@ func TestRenderAgenticWorkflowsMCPConfigWithOptions(t *testing.T) {
 			expectedContent: []string{
 				`"agenticworkflows": {`,
 				`"type": "stdio"`,
-				`"container": "localhost/gh-aw:dev"`,                             // Dev mode uses locally built image
-				`"${{ github.workspace }}:${{ github.workspace }}:rw"`,           // workspace mount (read-write)
-				`"/tmp/gh-aw:/tmp/gh-aw:rw"`,                                     // temp directory mount (read-write)
-				`"args": ["--network", "host", "-w", "${{ github.workspace }}"]`, // Network access + working directory
-				`"DEBUG": "*"`,                                                   // Literal value for debug logging
+				`"container": "localhost/gh-aw:dev"`,                          // Dev mode uses locally built image
+				`"\${GITHUB_WORKSPACE}:\${GITHUB_WORKSPACE}:rw"`,              // workspace mount (read-write)
+				`"/tmp/gh-aw:/tmp/gh-aw:rw"`,                                  // temp directory mount (read-write)
+				`"args": ["--network", "host", "-w", "\${GITHUB_WORKSPACE}"]`, // Network access + working directory
+				`"DEBUG": "*"`,                                                // Literal value for debug logging
 				`"GITHUB_TOKEN": "\${GITHUB_TOKEN}"`,
 				`              },`,
 			},
 			unexpectedContent: []string{
 				`--cmd`,
-				`"entrypoint"`,               // Not needed in dev mode - uses container's ENTRYPOINT
-				`"entrypointArgs"`,           // Not needed in dev mode - uses container's CMD
-				`/opt/gh-aw:/opt/gh-aw:ro`,   // Not needed in dev mode - binary is in image
-				`/usr/bin/gh:/usr/bin/gh:ro`, // Not needed in dev mode - gh CLI is in image
+				`"entrypoint"`,     // Not needed in dev mode - uses container's ENTRYPOINT
+				`"entrypointArgs"`, // Not needed in dev mode - uses container's CMD
+				`${RUNNER_TEMP}/gh-aw:${RUNNER_TEMP}/gh-aw:ro`, // Not needed in dev mode - binary is in image
+				`/usr/bin/gh:/usr/bin/gh:ro`,                   // Not needed in dev mode - gh CLI is in image
 				`${{ secrets.`,
 				`"command":`, // Should NOT use command - must use container
 			},
@@ -132,15 +139,17 @@ func TestRenderAgenticWorkflowsMCPConfigWithOptions(t *testing.T) {
 				`"agenticworkflows": {`,
 				`"type": "stdio"`,
 				`"container": "alpine:latest"`,
-				`"entrypoint": "/opt/gh-aw/gh-aw"`,
-				`"entrypointArgs": ["mcp-server"]`,
-				`"/opt/gh-aw:/opt/gh-aw:ro"`,                                     // gh-aw binary mount (read-only)
-				`"/usr/bin/gh:/usr/bin/gh:ro"`,                                   // gh CLI binary mount (read-only)
-				`"${{ github.workspace }}:${{ github.workspace }}:rw"`,           // workspace mount (read-write)
-				`"/tmp/gh-aw:/tmp/gh-aw:rw"`,                                     // temp directory mount (read-write)
-				`"args": ["--network", "host", "-w", "${{ github.workspace }}"]`, // Network access + working directory
+				`"entrypoint": "${RUNNER_TEMP}/gh-aw/gh-aw"`,
+				`"entrypointArgs": ["mcp-server", "--validate-actor"]`,
+				`"${RUNNER_TEMP}/gh-aw:${RUNNER_TEMP}/gh-aw:ro"`,              // gh-aw binary mount (read-only)
+				`"/usr/bin/gh:/usr/bin/gh:ro"`,                                // gh CLI binary mount (read-only)
+				`"\${GITHUB_WORKSPACE}:\${GITHUB_WORKSPACE}:rw"`,              // workspace mount (read-write)
+				`"/tmp/gh-aw:/tmp/gh-aw:rw"`,                                  // temp directory mount (read-write)
+				`"args": ["--network", "host", "-w", "\${GITHUB_WORKSPACE}"]`, // Network access + working directory
 				`"DEBUG": "*"`,
 				`"GITHUB_TOKEN": "\${GITHUB_TOKEN}"`,
+				`"GITHUB_ACTOR": "\${GITHUB_ACTOR}"`,           // Actor for role-based access control
+				`"GITHUB_REPOSITORY": "\${GITHUB_REPOSITORY}"`, // Repository context
 				`              },`,
 			},
 			unexpectedContent: []string{
@@ -156,23 +165,23 @@ func TestRenderAgenticWorkflowsMCPConfigWithOptions(t *testing.T) {
 			actionMode:           ActionModeDev,
 			expectedContent: []string{
 				`"agenticworkflows": {`,
-				`"container": "localhost/gh-aw:dev"`,                             // Dev mode uses locally built image
-				`"${{ github.workspace }}:${{ github.workspace }}:rw"`,           // workspace mount (read-write)
-				`"/tmp/gh-aw:/tmp/gh-aw:rw"`,                                     // temp directory mount (read-write)
-				`"args": ["--network", "host", "-w", "${{ github.workspace }}"]`, // Network access + working directory
+				`"container": "localhost/gh-aw:dev"`,                          // Dev mode uses locally built image
+				`"\${GITHUB_WORKSPACE}:\${GITHUB_WORKSPACE}:rw"`,              // workspace mount (read-write)
+				`"/tmp/gh-aw:/tmp/gh-aw:rw"`,                                  // temp directory mount (read-write)
+				`"args": ["--network", "host", "-w", "\${GITHUB_WORKSPACE}"]`, // Network access + working directory
 				// Environment variables
 				`"DEBUG": "*"`, // Literal value for debug logging
-				`"GITHUB_TOKEN": "$GITHUB_TOKEN"`,
+				`"GITHUB_TOKEN": "\${GITHUB_TOKEN}"`,
 				`              }`,
 			},
 			unexpectedContent: []string{
 				`"type"`,
 				`\\${`,
 				`--cmd`,
-				`"entrypoint"`,               // Not needed in dev mode - uses container's ENTRYPOINT
-				`"entrypointArgs"`,           // Not needed in dev mode - uses container's CMD
-				`/opt/gh-aw:/opt/gh-aw:ro`,   // Not needed in dev mode - binary is in image
-				`/usr/bin/gh:/usr/bin/gh:ro`, // Not needed in dev mode - gh CLI is in image
+				`"entrypoint"`,     // Not needed in dev mode - uses container's ENTRYPOINT
+				`"entrypointArgs"`, // Not needed in dev mode - uses container's CMD
+				`${RUNNER_TEMP}/gh-aw:${RUNNER_TEMP}/gh-aw:ro`, // Not needed in dev mode - binary is in image
+				`/usr/bin/gh:/usr/bin/gh:ro`,                   // Not needed in dev mode - gh CLI is in image
 				// Verify GitHub expressions are NOT in the output (security fix)
 				`${{ secrets.`,
 				`"command":`, // Should NOT use command - must use container
@@ -184,7 +193,7 @@ func TestRenderAgenticWorkflowsMCPConfigWithOptions(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var output strings.Builder
 
-			renderAgenticWorkflowsMCPConfigWithOptions(&output, tt.isLast, tt.includeCopilotFields, tt.actionMode)
+			renderAgenticWorkflowsMCPConfigWithOptions(&output, tt.isLast, tt.includeCopilotFields, tt.actionMode, nil)
 
 			result := output.String()
 
@@ -206,29 +215,35 @@ func TestRenderAgenticWorkflowsMCPConfigWithOptions(t *testing.T) {
 }
 
 // TestRenderPlaywrightMCPConfigTOML verifies the TOML format helper for Codex engine
-// TestRenderSafeOutputsMCPConfigTOML verifies the Safe Outputs TOML format helper
+// TestRenderSafeOutputsMCPConfigTOML verifies the Safe Outputs TOML format via the production MCPConfigRendererUnified path
 func TestRenderSafeOutputsMCPConfigTOML(t *testing.T) {
 	var output strings.Builder
 
-	renderSafeOutputsMCPConfigTOML(&output)
+	renderer := NewMCPConfigRenderer(MCPRendererOptions{
+		Format: "toml",
+		IsLast: true,
+	})
+	renderer.RenderSafeOutputsMCP(&output, nil)
 
 	result := output.String()
 
 	expectedContent := []string{
 		`[mcp_servers.safeoutputs]`,
-		`type = "http"`,
-		`url = "http://host.docker.internal:$GH_AW_SAFE_OUTPUTS_PORT"`,
-		`[mcp_servers.safeoutputs.headers]`,
-		`Authorization = "$GH_AW_SAFE_OUTPUTS_API_KEY"`,
+		`container = "` + resolveMCPGatewayContainerImage(constants.DefaultGhAwNodeImage, nil) + `"`,
+		`mounts = ["\${GITHUB_WORKSPACE}:\${GITHUB_WORKSPACE}:rw", "${RUNNER_TEMP}/gh-aw/safeoutputs:${RUNNER_TEMP}/gh-aw/safeoutputs:rw", "/tmp/gh-aw:/tmp/gh-aw:rw"]`,
+		`args = ["-w", "$GITHUB_WORKSPACE"]`,
+		`entrypoint = "sh"`,
+		`entrypointArgs = ["-c", "sh ${RUNNER_TEMP}/gh-aw/safeoutputs/start_safe_outputs_mcp.sh"]`,
+		`env_vars = ["DEBUG", "DEFAULT_BRANCH", "GH_AW_ASSETS_ALLOWED_EXTS", "GH_AW_ASSETS_BRANCH", "GH_AW_ASSETS_MAX_SIZE_KB", "GH_AW_MCP_LOG_DIR", "GH_AW_SAFE_OUTPUTS", "GH_AW_SAFE_OUTPUTS_CONFIG_PATH", "GH_AW_SAFE_OUTPUTS_TOOLS_PATH", "GITHUB_REPOSITORY", "GITHUB_TOKEN", "GITHUB_WORKSPACE", "RUNNER_TEMP"]`,
 	}
 
 	unexpectedContent := []string{
 		`container = "node:lts-alpine"`,
 		`entrypoint = "node"`,
-		`entrypointArgs = ["/opt/gh-aw/safeoutputs/mcp-server.cjs"]`,
-		`mounts =`,
-		`env_vars =`,
-		`stdio`,
+		`entrypointArgs = ["${RUNNER_TEMP}/gh-aw/safeoutputs/mcp-server.cjs"]`,
+		`type = "http"`,
+		`url = "http://`,
+		`Authorization = `,
 	}
 
 	for _, expected := range expectedContent {
@@ -244,7 +259,59 @@ func TestRenderSafeOutputsMCPConfigTOML(t *testing.T) {
 	}
 }
 
-// TestRenderAgenticWorkflowsMCPConfigTOML verifies the Agentic Workflows TOML format helper
+// TestRenderSafeOutputsMCPConfigTOMLStableAcrossSandboxModes verifies the stdio container
+// rendering does not vary by sandbox host rewriting modes.
+func TestRenderSafeOutputsMCPConfigTOMLStableAcrossSandboxModes(t *testing.T) {
+	tests := []struct {
+		name         string
+		workflowData *WorkflowData
+	}{
+		{
+			name:         "nil workflowData",
+			workflowData: nil,
+		},
+		{
+			name: "agent enabled",
+			workflowData: &WorkflowData{
+				SandboxConfig: &SandboxConfig{
+					Agent: &AgentSandboxConfig{Disabled: false},
+				},
+			},
+		},
+		{
+			name: "agent disabled",
+			workflowData: &WorkflowData{
+				SandboxConfig: &SandboxConfig{
+					Agent: &AgentSandboxConfig{Disabled: true},
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var output strings.Builder
+			renderer := NewMCPConfigRenderer(MCPRendererOptions{
+				Format: "toml",
+				IsLast: true,
+			})
+			renderer.RenderSafeOutputsMCP(&output, tt.workflowData)
+			result := output.String()
+			if !strings.Contains(result, `container = "`+resolveMCPGatewayContainerImage(constants.DefaultGhAwNodeImage, tt.workflowData)+`"`) {
+				t.Errorf("Expected gh-aw node container not found in output:\n%s", result)
+			}
+			if !strings.Contains(result, `mounts = ["\${GITHUB_WORKSPACE}:\${GITHUB_WORKSPACE}:rw", "${RUNNER_TEMP}/gh-aw/safeoutputs:${RUNNER_TEMP}/gh-aw/safeoutputs:rw", "/tmp/gh-aw:/tmp/gh-aw:rw"]`) {
+				t.Errorf("Expected stable safe-outputs mounts not found in output:\n%s", result)
+			}
+			if strings.Contains(result, "host.docker.internal") || strings.Contains(result, "localhost") {
+				t.Errorf("Did not expect HTTP host rewriting in stdio safe-outputs config:\n%s", result)
+			}
+		})
+	}
+}
+
+// TestRenderAgenticWorkflowsMCPConfigTOML verifies the Agentic Workflows TOML format via the
+// production MCPConfigRendererUnified path.
 // Per MCP Gateway Specification v1.0.0 section 3.2.1, stdio-based MCP servers MUST be containerized.
 func TestRenderAgenticWorkflowsMCPConfigTOML(t *testing.T) {
 	tests := []struct {
@@ -261,15 +328,15 @@ func TestRenderAgenticWorkflowsMCPConfigTOML(t *testing.T) {
 			expectedContainer:    `container = "localhost/gh-aw:dev"`,
 			shouldHaveEntrypoint: false, // Dev mode uses container's default ENTRYPOINT
 			expectedMounts: []string{
-				`"${{ github.workspace }}:${{ github.workspace }}:rw"`, // workspace mount
-				`"/tmp/gh-aw:/tmp/gh-aw:rw"`,                           // temp directory mount
+				`"\${GITHUB_WORKSPACE}:\${GITHUB_WORKSPACE}:rw"`, // workspace mount
+				`"/tmp/gh-aw:/tmp/gh-aw:rw"`,                     // temp directory mount
 			},
 			unexpectedContent: []string{
 				`--cmd`,
-				`entrypoint =`,               // Not needed in dev mode - uses container's ENTRYPOINT
-				`entrypointArgs =`,           // Not needed in dev mode - uses container's CMD
-				`/opt/gh-aw:/opt/gh-aw:ro`,   // Not needed in dev mode
-				`/usr/bin/gh:/usr/bin/gh:ro`, // Not needed in dev mode
+				`entrypoint =`,     // Not needed in dev mode - uses container's ENTRYPOINT
+				`entrypointArgs =`, // Not needed in dev mode - uses container's CMD
+				`${RUNNER_TEMP}/gh-aw:${RUNNER_TEMP}/gh-aw:ro`, // Not needed in dev mode
+				`/usr/bin/gh:/usr/bin/gh:ro`,                   // Not needed in dev mode
 			},
 		},
 		{
@@ -278,12 +345,12 @@ func TestRenderAgenticWorkflowsMCPConfigTOML(t *testing.T) {
 			expectedContainer:    `container = "alpine:latest"`,
 			shouldHaveEntrypoint: true,
 			expectedMounts: []string{
-				`entrypoint = "/opt/gh-aw/gh-aw"`,                      // Entrypoint needed in release mode
-				`entrypointArgs = ["mcp-server"]`,                      // EntrypointArgs needed in release mode
-				`"/opt/gh-aw:/opt/gh-aw:ro"`,                           // gh-aw binary mount
-				`"/usr/bin/gh:/usr/bin/gh:ro"`,                         // gh CLI binary mount
-				`"${{ github.workspace }}:${{ github.workspace }}:rw"`, // workspace mount
-				`"/tmp/gh-aw:/tmp/gh-aw:rw"`,                           // temp directory mount
+				`entrypoint = "${RUNNER_TEMP}/gh-aw/gh-aw"`,           // Entrypoint needed in release mode
+				`entrypointArgs = ["mcp-server", "--validate-actor"]`, // EntrypointArgs needed in release mode with validate-actor flag
+				`"${RUNNER_TEMP}/gh-aw:${RUNNER_TEMP}/gh-aw:ro"`,      // gh-aw binary mount
+				`"/usr/bin/gh:/usr/bin/gh:ro"`,                        // gh CLI binary mount
+				`"\${GITHUB_WORKSPACE}:\${GITHUB_WORKSPACE}:rw"`,      // workspace mount
+				`"/tmp/gh-aw:/tmp/gh-aw:rw"`,                          // temp directory mount
 			},
 			unexpectedContent: []string{
 				`--cmd`,
@@ -295,15 +362,18 @@ func TestRenderAgenticWorkflowsMCPConfigTOML(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var output strings.Builder
 
-			renderAgenticWorkflowsMCPConfigTOML(&output, tt.actionMode)
+			renderer := NewMCPConfigRenderer(MCPRendererOptions{
+				Format:     "toml",
+				ActionMode: tt.actionMode,
+			})
+			renderer.RenderAgenticWorkflowsMCP(&output)
 
 			result := output.String()
 
 			expectedContent := []string{
 				`[mcp_servers.agenticworkflows]`,
 				tt.expectedContainer,
-				`args = ["--network", "host", "-w", "${{ github.workspace }}"]`, // Network access + working directory
-				`env_vars = ["DEBUG", "GITHUB_TOKEN"]`,
+				`env_vars = ["DEBUG", "GH_TOKEN", "GITHUB_TOKEN", "GITHUB_ACTOR", "GITHUB_REPOSITORY"]`,
 			}
 			expectedContent = append(expectedContent, tt.expectedMounts...)
 

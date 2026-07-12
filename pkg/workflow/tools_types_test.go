@@ -109,6 +109,7 @@ func TestHasTool(t *testing.T) {
 	toolsMap := map[string]any{
 		"github":    nil,
 		"bash":      []any{"echo"},
+		"edit":      false,
 		"my-custom": map[string]any{"command": "node"},
 	}
 
@@ -122,7 +123,7 @@ func TestHasTool(t *testing.T) {
 		{"github exists", "github", true},
 		{"bash exists", "bash", true},
 		{"custom exists", "my-custom", true},
-		{"edit doesn't exist", "edit", false},
+		{"edit explicitly false", "edit", false},
 		{"web-fetch doesn't exist", "web-fetch", false},
 		{"unknown doesn't exist", "unknown", false},
 	}
@@ -169,23 +170,19 @@ func TestGetToolNames(t *testing.T) {
 		}
 
 		// Check that all expected names are present
-		expectedNames := map[string]bool{
-			"github":    false,
-			"bash":      false,
-			"edit":      false,
-			"my-custom": false,
+		expectedNames := map[string]struct{}{
+			"github":    {},
+			"bash":      {},
+			"edit":      {},
+			"my-custom": {},
 		}
 
 		for _, name := range names {
-			if _, ok := expectedNames[name]; ok {
-				expectedNames[name] = true
-			}
+			delete(expectedNames, name)
 		}
 
-		for name, found := range expectedNames {
-			if !found {
-				t.Errorf("expected to find tool %q in names list", name)
-			}
+		for name := range expectedNames {
+			t.Errorf("expected to find tool %q in names list", name)
 		}
 	})
 
@@ -257,6 +254,76 @@ func TestGitHubConfigParsing(t *testing.T) {
 			t.Errorf("expected 2 toolsets, got %d", len(config.Toolset))
 		}
 	})
+
+	t.Run("coerces single string toolsets to slice", func(t *testing.T) {
+		toolsMap := map[string]any{
+			"github": map[string]any{
+				"toolsets": "default",
+			},
+		}
+
+		tools := NewTools(toolsMap)
+		config := tools.GitHub
+
+		if config == nil {
+			t.Fatal("expected non-nil config")
+		}
+
+		if len(config.Toolset) != 1 {
+			t.Fatalf("expected 1 toolset, got %d", len(config.Toolset))
+		}
+		if config.Toolset[0] != "default" {
+			t.Errorf("expected toolset 'default', got %q", config.Toolset[0])
+		}
+
+		// Verify ToMap() emits an array so compiled YAML always renders an array
+		resultMap := tools.ToMap()
+		githubMap, ok := resultMap["github"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected ToMap()[github] to be map[string]any, got %T", resultMap["github"])
+		}
+		normalized, ok := githubMap["toolsets"].([]any)
+		if !ok {
+			t.Errorf("expected ToMap()[github][toolsets] to be []any after coercion, got %T", githubMap["toolsets"])
+		} else if len(normalized) != 1 || normalized[0] != "default" {
+			t.Errorf("expected normalized toolsets to be [default], got %v", normalized)
+		}
+	})
+
+	t.Run("coerces single string toolset (singular) to slice", func(t *testing.T) {
+		toolsMap := map[string]any{
+			"github": map[string]any{
+				"toolset": "repos",
+			},
+		}
+
+		tools := NewTools(toolsMap)
+		config := tools.GitHub
+
+		if config == nil {
+			t.Fatal("expected non-nil config")
+		}
+
+		if len(config.Toolset) != 1 {
+			t.Fatalf("expected 1 toolset, got %d", len(config.Toolset))
+		}
+		if config.Toolset[0] != "repos" {
+			t.Errorf("expected toolset 'repos', got %q", config.Toolset[0])
+		}
+
+		// Verify ToMap() emits an array so compiled YAML always renders an array
+		resultMap := tools.ToMap()
+		githubMap, ok := resultMap["github"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected ToMap()[github] to be map[string]any, got %T", resultMap["github"])
+		}
+		normalized, ok := githubMap["toolset"].([]any)
+		if !ok {
+			t.Errorf("expected ToMap()[github][toolset] to be []any after coercion, got %T", githubMap["toolset"])
+		} else if len(normalized) != 1 || normalized[0] != "repos" {
+			t.Errorf("expected normalized toolset to be [repos], got %v", normalized)
+		}
+	})
 }
 
 func TestPlaywrightConfigParsing(t *testing.T) {
@@ -270,9 +337,8 @@ func TestPlaywrightConfigParsing(t *testing.T) {
 	t.Run("parses playwright config map", func(t *testing.T) {
 		toolsMap := map[string]any{
 			"playwright": map[string]any{
-				"version":         "v1.41.0",
-				"allowed_domains": []any{"github.com", "example.com"},
-				"args":            []any{"--headless"},
+				"version": "v1.41.0",
+				"args":    []any{"--headless"},
 			},
 		}
 
@@ -287,107 +353,10 @@ func TestPlaywrightConfigParsing(t *testing.T) {
 			t.Errorf("expected version 'v1.41.0', got %q", config.Version)
 		}
 
-		if len(config.AllowedDomains) != 2 {
-			t.Errorf("expected 2 allowed domains, got %d", len(config.AllowedDomains))
-		}
-
 		if len(config.Args) != 1 {
 			t.Errorf("expected 1 arg, got %d", len(config.Args))
 		}
 	})
-}
-
-func TestExtractMapFromFrontmatter(t *testing.T) {
-	tests := []struct {
-		name         string
-		frontmatter  map[string]any
-		key          string
-		expectedLen  int
-		expectedKeys []string
-	}{
-		{
-			name: "extracts existing map",
-			frontmatter: map[string]any{
-				"tools": map[string]any{
-					"github": nil,
-					"bash":   []any{"echo"},
-				},
-			},
-			key:          "tools",
-			expectedLen:  2,
-			expectedKeys: []string{"github", "bash"},
-		},
-		{
-			name: "returns empty map when key doesn't exist",
-			frontmatter: map[string]any{
-				"other": "value",
-			},
-			key:          "tools",
-			expectedLen:  0,
-			expectedKeys: []string{},
-		},
-		{
-			name: "returns empty map when value is not a map",
-			frontmatter: map[string]any{
-				"tools": "not-a-map",
-			},
-			key:          "tools",
-			expectedLen:  0,
-			expectedKeys: []string{},
-		},
-		{
-			name: "returns empty map when value is nil",
-			frontmatter: map[string]any{
-				"tools": nil,
-			},
-			key:          "tools",
-			expectedLen:  0,
-			expectedKeys: []string{},
-		},
-		{
-			name: "returns empty map when value is array",
-			frontmatter: map[string]any{
-				"tools": []string{"github", "bash"},
-			},
-			key:          "tools",
-			expectedLen:  0,
-			expectedKeys: []string{},
-		},
-		{
-			name:         "handles nil frontmatter",
-			frontmatter:  nil,
-			key:          "tools",
-			expectedLen:  0,
-			expectedKeys: []string{},
-		},
-		{
-			name:         "handles empty frontmatter",
-			frontmatter:  map[string]any{},
-			key:          "tools",
-			expectedLen:  0,
-			expectedKeys: []string{},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := extractMapFromFrontmatter(tt.frontmatter, tt.key)
-
-			if result == nil {
-				t.Fatal("expected non-nil result")
-			}
-
-			if len(result) != tt.expectedLen {
-				t.Errorf("expected map with %d entries, got %d", tt.expectedLen, len(result))
-			}
-
-			for _, key := range tt.expectedKeys {
-				if _, ok := result[key]; !ok {
-					t.Errorf("expected key %q to exist in result", key)
-				}
-			}
-		})
-	}
 }
 
 func TestExtractToolsFromFrontmatter(t *testing.T) {
@@ -806,6 +775,54 @@ func TestMCPServerConfigToMap(t *testing.T) {
 
 		if result["customField"] != "customValue" {
 			t.Errorf("expected customField, got %v", result["customField"])
+		}
+	})
+
+	t.Run("includes auth field when set", func(t *testing.T) {
+		config := MCPServerConfig{
+			BaseMCPServerConfig: types.BaseMCPServerConfig{
+				Type: "http",
+				URL:  "https://my-server.example.com/mcp",
+				Auth: &types.MCPAuthConfig{
+					Type:     "github-oidc",
+					Audience: "https://my-server.example.com",
+				},
+			},
+		}
+
+		result := mcpServerConfigToMap(config)
+
+		authVal, hasAuth := result["auth"]
+		if !hasAuth {
+			t.Fatal("expected 'auth' key in result map, but it was absent")
+		}
+
+		authConfig, ok := authVal.(*types.MCPAuthConfig)
+		if !ok {
+			t.Fatalf("expected auth to be *types.MCPAuthConfig, got %T", authVal)
+		}
+
+		if authConfig.Type != "github-oidc" {
+			t.Errorf("expected auth.Type = 'github-oidc', got %q", authConfig.Type)
+		}
+		if authConfig.Audience != "https://my-server.example.com" {
+			t.Errorf("expected auth.Audience = 'https://my-server.example.com', got %q", authConfig.Audience)
+		}
+	})
+
+	t.Run("omits auth field when nil", func(t *testing.T) {
+		config := MCPServerConfig{
+			BaseMCPServerConfig: types.BaseMCPServerConfig{
+				Type: "http",
+				URL:  "https://my-server.example.com/mcp",
+				Auth: nil,
+			},
+		}
+
+		result := mcpServerConfigToMap(config)
+
+		if _, hasAuth := result["auth"]; hasAuth {
+			t.Error("expected 'auth' key to be absent when Auth is nil")
 		}
 	})
 }

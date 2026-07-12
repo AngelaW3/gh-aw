@@ -1,13 +1,20 @@
 package workflow
 
 import (
+	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/setutil"
 )
 
 var commandLog = logger.New("workflow:command")
+
+func isWildcardCommandName(commandName string) bool {
+	return len(commandName) > 1 && strings.HasSuffix(commandName, "*")
+}
 
 // buildEventAwareCommandCondition creates a condition that only applies command checks to comment-related events
 // commandNames: list of command names that can trigger this workflow
@@ -17,7 +24,7 @@ func buildEventAwareCommandCondition(commandNames []string, commandEvents []stri
 		commandNames, len(commandEvents), hasOtherEvents)
 
 	if len(commandNames) == 0 {
-		return nil, fmt.Errorf("no command names provided")
+		return nil, errors.New("no command names provided")
 	}
 
 	// Get the filtered events where command should be active
@@ -42,8 +49,18 @@ func buildEventAwareCommandCondition(commandNames []string, commandEvents []stri
 	buildMultiCommandCheck := func(bodyAccessor string) ConditionNode {
 		var commandOrChecks []ConditionNode
 		for _, commandName := range commandNames {
-			commandText := fmt.Sprintf("/%s", commandName)
+			if isWildcardCommandName(commandName) {
+				commandPrefix := "/" + strings.TrimSuffix(commandName, "*")
+				commandOrChecks = append(commandOrChecks, BuildFunctionCall("startsWith",
+					BuildPropertyAccess(bodyAccessor),
+					BuildStringLiteral(commandPrefix),
+				))
+				continue
+			}
+
+			commandText := "/" + commandName
 			commandWithSpace := fmt.Sprintf("/%s ", commandName)
+			commandWithNewline := fmt.Sprintf("/%s\n", commandName)
 
 			// Check for exact match (command without arguments)
 			exactMatch := BuildEquals(
@@ -57,9 +74,18 @@ func buildEventAwareCommandCondition(commandNames []string, commandEvents []stri
 				BuildStringLiteral(commandWithSpace),
 			)
 
-			// Combine: exact match OR starts with pattern
+			// Check for command followed by a newline (e.g. bot comments that append metadata after the command)
+			startsWithNewlineMatch := BuildFunctionCall("startsWith",
+				BuildPropertyAccess(bodyAccessor),
+				BuildStringLiteral(commandWithNewline),
+			)
+
+			// Combine: exact match OR starts with space OR starts with newline
 			commandCheck := &OrNode{
-				Left:  startsWithMatch,
+				Left: &OrNode{
+					Left:  startsWithMatch,
+					Right: startsWithNewlineMatch,
+				},
 				Right: exactMatch,
 			}
 
@@ -153,20 +179,25 @@ func buildEventAwareCommandCondition(commandNames []string, commandEvents []stri
 		// No events enabled - this indicates a configuration error
 		return nil, fmt.Errorf("no valid comment events specified for commands %v - at least one event must be enabled", commandNames)
 	}
+	commandLog.Printf("Built %d command check(s) for commands: %v", len(commandChecks), commandNames)
 	commandCondition = BuildDisjunction(false, commandChecks...)
 
 	if !hasOtherEvents {
 		// If there are no other events, just use the simple command condition
+		commandLog.Print("Using simple command condition (no other events)")
 		return commandCondition, nil
 	}
+	commandLog.Print("Using event-aware condition (mixed command and non-command events)")
 
 	// Define which events should be checked for command
 	var commentEventTerms []ConditionNode
-	actualEventNames := make(map[string]bool) // Use map to deduplicate
+	actualEventNames := make(map[string]struct { // Use map to deduplicate
+	})
 	for _, eventName := range eventNames {
 		actualName := GetActualGitHubEventName(eventName)
-		if !actualEventNames[actualName] {
-			actualEventNames[actualName] = true
+		if !setutil.Contains(actualEventNames, actualName) {
+			actualEventNames[actualName] = struct {
+			}{}
 			commentEventTerms = append(commentEventTerms, BuildEventTypeEquals(actualName))
 		}
 	}

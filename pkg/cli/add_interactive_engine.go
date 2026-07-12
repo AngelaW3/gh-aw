@@ -1,13 +1,19 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"strings"
 
-	"github.com/charmbracelet/huh"
+	"charm.land/huh/v2"
+
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/constants"
-	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/setutil"
+	"github.com/github/gh-aw/pkg/sliceutil"
+	"github.com/github/gh-aw/pkg/styles"
+	"github.com/github/gh-aw/pkg/workflow"
 )
 
 // selectAIEngineAndKey prompts the user to select an AI engine and provide API key
@@ -19,40 +25,43 @@ func (c *AddInteractiveConfig) selectAIEngineAndKey() error {
 		return err
 	}
 
-	// Determine default engine based on workflow preference, existing secrets, then environment
-	defaultEngine := string(constants.CopilotEngine)
-	existingSecretNote := ""
+	// Determine default engine based on existing secrets, workflow preference, then environment
+	// Priority order: flag override > existing secrets > workflow frontmatter > environment > default
+	defaultEngine := string(constants.DefaultEngine)
+	workflowSpecifiedEngine := ""
+
+	// Check if workflow specifies a preferred engine in frontmatter
+	if c.resolvedWorkflows != nil && len(c.resolvedWorkflows.Workflows) > 0 {
+		for _, wf := range c.resolvedWorkflows.Workflows {
+			if wf.Engine != "" {
+				workflowSpecifiedEngine = wf.Engine
+				addInteractiveLog.Printf("Workflow specifies engine in frontmatter: %s", wf.Engine)
+				break
+			}
+		}
+	}
 
 	// If engine is explicitly overridden via flag, use that
 	if c.EngineOverride != "" {
 		defaultEngine = c.EngineOverride
 	} else {
-		// Priority 0: Check if workflow specifies a preferred engine in frontmatter
-		if c.resolvedWorkflows != nil && len(c.resolvedWorkflows.Workflows) > 0 {
-			for _, wf := range c.resolvedWorkflows.Workflows {
-				if wf.Engine != "" {
-					defaultEngine = wf.Engine
-					addInteractiveLog.Printf("Using engine from workflow frontmatter: %s", wf.Engine)
-					break
-				}
-			}
-		}
-	}
-
-	// Only check secrets/environment if we haven't already set a preference
-	workflowHasPreference := c.resolvedWorkflows != nil && len(c.resolvedWorkflows.Workflows) > 0 && c.resolvedWorkflows.Workflows[0].Engine != ""
-	if c.EngineOverride == "" && !workflowHasPreference {
 		// Priority 1: Check existing repository secrets using EngineOptions
+		// This takes precedence over workflow preference since users should use what's already available
 		for _, opt := range constants.EngineOptions {
-			if c.existingSecrets[opt.SecretName] {
+			if setutil.Contains(c.existingSecrets, opt.SecretName) {
 				defaultEngine = opt.Value
-				existingSecretNote = fmt.Sprintf(" (existing %s secret will be used)", opt.SecretName)
+				addInteractiveLog.Printf("Found existing secret %s, recommending engine: %s", opt.SecretName, opt.Value)
 				break
 			}
 		}
 
-		// Priority 2: Check environment variables if no existing secret found
-		if existingSecretNote == "" {
+		// Priority 2: If no existing secret found, use workflow frontmatter preference
+		if defaultEngine == string(constants.DefaultEngine) && workflowSpecifiedEngine != "" {
+			defaultEngine = workflowSpecifiedEngine
+		}
+
+		// Priority 3: Check environment variables if no existing secret or workflow preference found
+		if defaultEngine == string(constants.DefaultEngine) && workflowSpecifiedEngine == "" {
 			for _, opt := range constants.EngineOptions {
 				envVar := opt.SecretName
 				if opt.EnvVarName != "" {
@@ -60,31 +69,43 @@ func (c *AddInteractiveConfig) selectAIEngineAndKey() error {
 				}
 				if os.Getenv(envVar) != "" {
 					defaultEngine = opt.Value
+					addInteractiveLog.Printf("Found env var %s, recommending engine: %s", envVar, opt.Value)
 					break
 				}
-			}
-			// Priority 3: Check if user likely has Copilot (default)
-			if token, err := parser.GetGitHubToken(); err == nil && token != "" {
-				defaultEngine = string(constants.CopilotEngine)
 			}
 		}
 	}
 
 	// If engine is already overridden, skip selection
 	if c.EngineOverride != "" {
-		fmt.Fprintf(os.Stderr, "Using coding agent: %s\n", c.EngineOverride)
-		return c.collectAPIKey(c.EngineOverride)
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Using coding agent: "+c.EngineOverride))
+		return c.configureEngineAPISecret(c.EngineOverride)
 	}
 
-	// Build engine options with notes about existing secrets
-	var engineOptions []huh.Option[string]
-	for _, opt := range constants.EngineOptions {
-		label := fmt.Sprintf("%s - %s", opt.Label, opt.Description)
-		if c.existingSecrets[opt.SecretName] {
-			label += " [secret exists]"
-		}
-		engineOptions = append(engineOptions, huh.NewOption(label, opt.Value))
+	// Inform user if workflow specifies an engine
+	if workflowSpecifiedEngine != "" {
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Workflow specifies engine: "+workflowSpecifiedEngine))
 	}
+
+	// Build engine options with notes about existing secrets and workflow specification.
+	// The list of engines is derived from the catalog to ensure all registered engines appear.
+	catalog := workflow.NewEngineCatalog(workflow.NewEngineRegistry())
+	engineOptions := sliceutil.Map(catalog.All(), func(def *workflow.EngineDefinition) huh.Option[string] {
+		opt := constants.GetEngineOption(def.ID)
+		label := fmt.Sprintf("%s - %s", def.DisplayName, def.Description)
+		// Add markers for secret availability and workflow specification.
+		// opt may be nil for catalog engines not yet represented in EngineOptions;
+		// in that case we conservatively show '[no secret]'.
+		if opt != nil && setutil.Contains(c.existingSecrets, opt.SecretName) {
+			label += " [secret exists]"
+		} else {
+			label += " [no secret]"
+		}
+		if def.ID == workflowSpecifiedEngine {
+			label += " [specified in workflow]"
+		}
+		return huh.NewOption(label, def.ID)
+	})
 
 	var selectedEngine string
 
@@ -107,147 +128,177 @@ func (c *AddInteractiveConfig) selectAIEngineAndKey() error {
 				Options(engineOptions...).
 				Value(&selectedEngine),
 		),
-	).WithAccessible(console.IsAccessibleMode())
+	).WithTheme(styles.HuhTheme).WithAccessible(console.IsAccessibleMode())
 
-	if err := form.Run(); err != nil {
+	if err := form.RunWithContext(c.Ctx); err != nil {
 		return fmt.Errorf("failed to select coding agent: %w", err)
 	}
 
 	c.EngineOverride = selectedEngine
-	fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("Selected engine: %s", selectedEngine)))
+	fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Selected engine: "+selectedEngine))
 
-	return c.collectAPIKey(selectedEngine)
+	return c.configureEngineAPISecret(selectedEngine)
 }
 
-// collectAPIKey collects the API key for the selected engine
-func (c *AddInteractiveConfig) collectAPIKey(engine string) error {
+// configureEngineAPISecret collects the API key for the selected engine using the unified engine secrets functions
+func (c *AddInteractiveConfig) configureEngineAPISecret(engine string) error {
 	addInteractiveLog.Printf("Collecting API key for engine: %s", engine)
 
-	// Copilot requires special handling with PAT creation instructions
-	if engine == "copilot" {
-		return c.collectCopilotPAT()
+	// If --no-secret flag is set, skip secrets configuration entirely.
+	// Note: for Copilot workflows, --no-secret implies the PAT path; users who want
+	// copilot-requests (org billing) should not pass --no-secret.
+	if c.SkipSecret {
+		opt := constants.GetEngineOption(engine)
+		if opt != nil {
+			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Skipping %s secret setup (--no-secret flag set).", opt.SecretName)))
+		} else {
+			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Skipping secret setup (--no-secret flag set)."))
+		}
+		return nil
 	}
 
-	// All other engines use the generic API key collection
+	// For Copilot, ask the user whether to use copilot-requests (org billing) or a PAT.
+	// Only prompt when an interactive context is available (wizard path); default to PAT otherwise.
+	if engine == string(constants.CopilotEngine) && c.Ctx != nil {
+		if err := c.selectCopilotAuthMethod(); err != nil {
+			return err
+		}
+		if c.UseCopilotRequests {
+			return nil
+		}
+	}
+
+	// If user doesn't have write access, skip secrets configuration.
+	// Users without write access cannot configure repository secrets.
+	if !c.hasWriteAccess {
+		opt := constants.GetEngineOption(engine)
+		if opt != nil {
+			fmt.Fprintln(os.Stderr, "")
+			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Skipping %s secret setup — write access is required to configure repository secrets.", opt.SecretName)))
+			fmt.Fprintln(os.Stderr, "")
+			fmt.Fprintln(os.Stderr, "Once you have write access or an admin configures the repository, set the secret with:")
+			fmt.Fprintln(os.Stderr, console.FormatCommandMessage(fmt.Sprintf("  gh aw secrets set %s --repo %s", opt.SecretName, c.RepoOverride)))
+		}
+		return nil
+	}
+
+	// Use the unified checkAndEnsureEngineSecrets function
+	config := EngineSecretConfig{
+		Ctx:                  c.Ctx,
+		RepoSlug:             c.RepoOverride,
+		Engine:               engine,
+		Verbose:              c.Verbose,
+		ExistingSecrets:      c.existingSecrets,
+		IncludeSystemSecrets: false, // Don't include system secrets in add-wizard
+		IncludeOptional:      false,
+	}
+
+	if err := checkAndEnsureEngineSecretsForEngine(config); err != nil {
+		return err
+	}
+
+	// Update existingSecrets to reflect that the secret was uploaded
+	// This prevents duplicate secret uploads in createWorkflowPRAndConfigureSecret later
 	opt := constants.GetEngineOption(engine)
-	if opt == nil {
-		return fmt.Errorf("unknown engine: %s", engine)
+	if opt != nil {
+		c.existingSecrets[opt.SecretName] = struct{}{}
+		addInteractiveLog.Printf("Updated existingSecrets to include %s after upload", opt.SecretName)
 	}
-
-	return c.collectGenericAPIKey(opt)
-}
-
-// collectCopilotPAT walks the user through creating a Copilot PAT
-func (c *AddInteractiveConfig) collectCopilotPAT() error {
-	addInteractiveLog.Print("Collecting Copilot PAT")
-
-	// Check if secret already exists in the repository
-	if c.existingSecrets["COPILOT_GITHUB_TOKEN"] {
-		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Using existing COPILOT_GITHUB_TOKEN secret in repository"))
-		return nil
-	}
-
-	// Check if COPILOT_GITHUB_TOKEN is already in environment
-	existingToken := os.Getenv("COPILOT_GITHUB_TOKEN")
-	if existingToken != "" {
-		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Found COPILOT_GITHUB_TOKEN in environment"))
-		return nil
-	}
-
-	fmt.Fprintln(os.Stderr, "")
-	fmt.Fprintln(os.Stderr, "GitHub Copilot requires a Personal Access Token (PAT) with Copilot permissions.")
-	fmt.Fprintln(os.Stderr, "")
-	fmt.Fprintln(os.Stderr, "Please create a token at:")
-	fmt.Fprintln(os.Stderr, console.FormatCommandMessage("  https://github.com/settings/personal-access-tokens/new"))
-	fmt.Fprintln(os.Stderr, "")
-	fmt.Fprintln(os.Stderr, "Configure the token with:")
-	fmt.Fprintln(os.Stderr, "  • Token name: Agentic Workflows Copilot")
-	fmt.Fprintln(os.Stderr, "  • Expiration: 90 days (recommended for testing)")
-	fmt.Fprintln(os.Stderr, "  • Resource owner: Your personal account")
-	fmt.Fprintln(os.Stderr, "  • Repository access: \"Public repositories\" (you must use this setting even for private repos)")
-	fmt.Fprintln(os.Stderr, "  • Account permissions → Copilot Requests: Read-only")
-	fmt.Fprintln(os.Stderr, "")
-
-	var token string
-	form := huh.NewForm(
-		huh.NewGroup(
-			huh.NewInput().
-				Title("After creating, please paste your Copilot PAT:").
-				Description("The token will be stored securely as a repository secret").
-				EchoMode(huh.EchoModePassword).
-				Value(&token).
-				Validate(func(s string) error {
-					if len(s) < 10 {
-						return fmt.Errorf("token appears to be too short")
-					}
-					return nil
-				}),
-		),
-	).WithAccessible(console.IsAccessibleMode())
-
-	if err := form.Run(); err != nil {
-		return fmt.Errorf("failed to get Copilot token: %w", err)
-	}
-
-	// Store in environment for later use
-	_ = os.Setenv("COPILOT_GITHUB_TOKEN", token)
-	fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Copilot token received"))
 
 	return nil
 }
 
-// collectGenericAPIKey collects an API key for engines that use a simple key-based authentication
-func (c *AddInteractiveConfig) collectGenericAPIKey(opt *constants.EngineOption) error {
-	addInteractiveLog.Printf("Collecting API key for %s", opt.Label)
+// authMethodCopilotRequests is the wizard option value for Copilot org-billing authentication
+// (permissions.copilot-requests: write). Extracted as a package-level constant so both the
+// form definition and applyCopilotAuthMethodChoice reference the same sentinel.
+const authMethodCopilotRequests = "copilot-requests"
 
-	// Check if secret already exists in the repository
-	if c.existingSecrets[opt.SecretName] {
-		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("Using existing %s secret in repository", opt.SecretName)))
-		return nil
-	}
+// selectCopilotAuthMethod prompts the user to choose between copilot-requests (org billing)
+// and a Personal Access Token for Copilot authentication.
+// Sets c.UseCopilotRequests when org billing is chosen.
+func (c *AddInteractiveConfig) selectCopilotAuthMethod() error {
+	addInteractiveLog.Print("Prompting user for Copilot authentication method")
 
-	// Check if key is already in environment
-	envVar := opt.SecretName
-	if opt.EnvVarName != "" {
-		envVar = opt.EnvVarName
+	const authMethodPAT = "pat"
+
+	// Detect org Copilot CLI billing status before building the form.
+	// c.RepoOverride is in "owner/repo" format; we need just the org login.
+	// When no org login is available the result is inconclusive (same as a
+	// non-200 response) so the user still sees the info note.
+	copilotRequestsLabel := "Use copilot-requests (org's Copilot billing, no PAT)"
+
+	var probe orgCopilotBillingProbeResult
+	if orgLogin, _, found := strings.Cut(c.RepoOverride, "/"); found && orgLogin != "" {
+		probe = probeCopilotBillingForOrg(c.Ctx, orgLogin)
+	} else {
+		probe = orgCopilotBillingProbeResult{
+			InfoNote: copilotBillingInconclusiveNote,
+		}
 	}
-	existingKey := os.Getenv(envVar)
-	if existingKey != "" {
-		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("Found %s in environment", envVar)))
-		return nil
+	c.copilotCLIBillingStatus = probe.BillingStatus
+	copilotRequestsLabel += probe.LabelSuffix
+	if probe.InfoNote != "" {
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(probe.InfoNote))
 	}
 
 	fmt.Fprintln(os.Stderr, "")
-	fmt.Fprintf(os.Stderr, "%s requires an API key.\n", opt.Label)
-	fmt.Fprintln(os.Stderr, "")
-	fmt.Fprintln(os.Stderr, "Get your API key from:")
-	fmt.Fprintln(os.Stderr, console.FormatCommandMessage(fmt.Sprintf("  %s", opt.KeyURL)))
-	fmt.Fprintln(os.Stderr, "")
 
-	var apiKey string
+	// Build select options.
+	// When billing is confirmed enabled, copilot-requests is listed first (pre-selected).
+	// When billing is disabled or inconclusive, PAT is listed first (default selection).
+	// The copilot-requests option is always shown; when disabled a validation guard
+	// prevents it from being submitted.
+	patOpt := huh.NewOption("Use a Personal Access Token (PAT) as COPILOT_GITHUB_TOKEN", authMethodPAT)
+	copilotRequestsOpt := huh.NewOption(copilotRequestsLabel, authMethodCopilotRequests)
+
+	var options []huh.Option[string]
+	switch probe.BillingStatus {
+	case "enabled":
+		// copilot-requests pre-selected
+		options = []huh.Option[string]{copilotRequestsOpt.Selected(true), patOpt}
+	default:
+		// PAT is default (first) for disabled or inconclusive
+		options = []huh.Option[string]{patOpt, copilotRequestsOpt}
+	}
+
+	var authMethod string
+	selectField := huh.NewSelect[string]().
+		Title("How would you like Copilot workflows to authenticate?").
+		Description("copilot-requests uses the org's Copilot billing seat — no PAT required.\nPAT uses a fine-grained personal access token stored as COPILOT_GITHUB_TOKEN (requires repo write access to configure).").
+		Options(options...).
+		Value(&authMethod)
+
+	if probe.Disabled {
+		selectField = selectField.Validate(func(v string) error {
+			if v == authMethodCopilotRequests {
+				return errors.New("org Copilot CLI billing is disabled — please choose PAT")
+			}
+			return nil
+		})
+	}
+
 	form := huh.NewForm(
-		huh.NewGroup(
-			huh.NewInput().
-				Title(fmt.Sprintf("Paste your %s API key:", opt.Label)).
-				Description("The key will be stored securely as a repository secret").
-				EchoMode(huh.EchoModePassword).
-				Value(&apiKey).
-				Validate(func(s string) error {
-					if len(s) < 10 {
-						return fmt.Errorf("API key appears to be too short")
-					}
-					return nil
-				}),
-		),
-	).WithAccessible(console.IsAccessibleMode())
+		huh.NewGroup(selectField),
+	).WithTheme(styles.HuhTheme).WithAccessible(console.IsAccessibleMode())
 
-	if err := form.Run(); err != nil {
-		return fmt.Errorf("failed to get %s API key: %w", opt.Label, err)
+	if err := form.RunWithContext(c.Ctx); err != nil {
+		return fmt.Errorf("failed to select Copilot authentication method: %w", err)
 	}
 
-	// Store in environment for later use
-	_ = os.Setenv(opt.SecretName, apiKey)
-	fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("%s API key received", opt.Label)))
-
+	c.applyCopilotAuthMethodChoice(authMethod)
 	return nil
+}
+
+// applyCopilotAuthMethodChoice records the user's Copilot auth method selection and prints
+// the corresponding status message. It is pure (no I/O beyond stderr) and intentionally
+// separated from the huh form so the assignment logic is unit-testable without mocking the TUI.
+func (c *AddInteractiveConfig) applyCopilotAuthMethodChoice(authMethod string) {
+	if authMethod == authMethodCopilotRequests {
+		c.UseCopilotRequests = true
+		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Selected copilot-requests: permissions.copilot-requests: write will be added to your workflow"))
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("No COPILOT_GITHUB_TOKEN secret is required — Copilot usage is billed to your org's Copilot seat."))
+	} else {
+		c.UseCopilotRequests = false
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("A fine-grained PAT with Copilot Requests permission will be required."))
+	}
 }

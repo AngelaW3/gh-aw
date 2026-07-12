@@ -12,17 +12,20 @@ import (
 // TestParseOnSection tests command, reaction, and stop-after parsing from frontmatter
 func TestParseOnSection(t *testing.T) {
 	tests := []struct {
-		name                string
-		frontmatter         map[string]any
-		workflowData        *WorkflowData
-		markdownPath        string
-		expectedError       bool
-		expectedCommand     []string
-		expectedReaction    string
-		expectedLockAgent   bool
-		expectedOn          string
-		checkCommandEvents  bool
-		expectedOtherEvents map[string]any
+		name                        string
+		frontmatter                 map[string]any
+		workflowData                *WorkflowData
+		markdownPath                string
+		expectedError               bool
+		expectedCommand             []string
+		expectedReaction            string
+		expectedLockAgent           bool
+		expectedOn                  string
+		expectedCentralized         bool
+		expectedLabelDecentralized  bool
+		checkCommandEvents          bool
+		expectedOtherEvents         map[string]any
+		expectedConcurrencyContains string
 	}{
 		{
 			name: "slash_command trigger with default command from filename",
@@ -128,6 +131,45 @@ func TestParseOnSection(t *testing.T) {
 			workflowData:  &WorkflowData{},
 			markdownPath:  "/path/to/test.md",
 			expectedError: true,
+		},
+		{
+			name: "slash_command centralized strategy allows non-slash events",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"slash_command": map[string]any{
+						"strategy": "centralized",
+					},
+					"issue_comment": map[string]any{
+						"types": []string{"created"},
+					},
+				},
+			},
+			workflowData:        &WorkflowData{CommandCentralized: true},
+			markdownPath:        "/path/to/test.md",
+			expectedError:       false,
+			expectedCommand:     []string{"test"},
+			expectedReaction:    "eyes",
+			expectedCentralized: true,
+			checkCommandEvents:  true,
+		},
+		{
+			name: "label_command decentralized strategy allows non-label events",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"label_command": map[string]any{
+						"name":     "ci-doctor",
+						"strategy": "decentralized",
+					},
+					"pull_request": map[string]any{
+						"types": []string{"opened"},
+					},
+				},
+			},
+			workflowData:               &WorkflowData{LabelCommandDecentralized: true},
+			markdownPath:               "/path/to/test.md",
+			expectedError:              false,
+			expectedReaction:           "eyes",
+			expectedLabelDecentralized: true,
 		},
 		{
 			name: "slash_command conflicts with issues",
@@ -277,198 +319,16 @@ func TestParseOnSection(t *testing.T) {
 				if tt.expectedReaction != "" {
 					assert.Equal(t, tt.expectedReaction, tt.workflowData.AIReaction, "Reaction mismatch")
 				}
+				assert.Equal(t, tt.expectedCentralized, tt.workflowData.CommandCentralized, "CommandCentralized mismatch")
+				assert.Equal(t, tt.expectedLabelDecentralized, tt.workflowData.LabelCommandDecentralized, "LabelCommandDecentralized mismatch")
 				assert.Equal(t, tt.expectedLockAgent, tt.workflowData.LockForAgent, "LockForAgent mismatch")
+				if tt.expectedConcurrencyContains != "" {
+					assert.Contains(t, tt.workflowData.Concurrency, tt.expectedConcurrencyContains)
+				}
 				if tt.checkCommandEvents {
 					assert.NotNil(t, tt.workflowData.CommandOtherEvents, "CommandOtherEvents should be set")
 					if tt.expectedOtherEvents != nil {
-						// Basic check that other events were extracted
-						assert.NotEmpty(t, tt.workflowData.CommandOtherEvents, "CommandOtherEvents should not be empty")
-					}
-				}
-			}
-		})
-	}
-}
-
-// TestCompilerGenerateJobName tests job name sanitization from Compiler method
-func TestCompilerGenerateJobName(t *testing.T) {
-	tests := []struct {
-		name         string
-		workflowName string
-		expected     string
-	}{
-		{
-			name:         "simple lowercase name",
-			workflowName: "test",
-			expected:     "test",
-		},
-		{
-			name:         "uppercase converted to lowercase",
-			workflowName: "TestWorkflow",
-			expected:     "testworkflow",
-		},
-		{
-			name:         "spaces replaced with hyphens",
-			workflowName: "Test Workflow Name",
-			expected:     "test-workflow-name",
-		},
-		{
-			name:         "special characters replaced",
-			workflowName: "test:workflow.name,here",
-			expected:     "test-workflow-name-here",
-		},
-		{
-			name:         "slashes replaced",
-			workflowName: "test/workflow\\name",
-			expected:     "test-workflow-name",
-		},
-		{
-			name:         "parentheses and at symbol replaced",
-			workflowName: "test(workflow)@name",
-			expected:     "test-workflow-name",
-		},
-		{
-			name:         "quotes removed",
-			workflowName: `test'workflow"name`,
-			expected:     "testworkflowname",
-		},
-		{
-			name:         "multiple consecutive hyphens collapsed",
-			workflowName: "test---workflow--name",
-			expected:     "test-workflow-name",
-		},
-		{
-			name:         "leading and trailing hyphens removed",
-			workflowName: "-test-workflow-",
-			expected:     "test-workflow",
-		},
-		{
-			name:         "empty string gets prefix",
-			workflowName: "",
-			expected:     "workflow-",
-		},
-		{
-			name:         "starts with number gets prefix",
-			workflowName: "123test",
-			expected:     "workflow-123test",
-		},
-		{
-			name:         "starts with letter is valid",
-			workflowName: "a123",
-			expected:     "a123",
-		},
-		{
-			name:         "starts with underscore is valid",
-			workflowName: "_test",
-			expected:     "_test",
-		},
-		{
-			name:         "complex real-world name",
-			workflowName: "Fix Bug: API Timeout (Issue #123)",
-			expected:     "fix-bug-api-timeout-issue-#123", // # is not replaced
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			c := &Compiler{}
-			result := c.generateJobName(tt.workflowName)
-			assert.Equal(t, tt.expected, result, "Job name mismatch")
-		})
-	}
-}
-
-// TestCompilerMergeSafeJobsFromIncludes tests safe-jobs merging from included files via Compiler
-func TestCompilerMergeSafeJobsFromIncludes(t *testing.T) {
-	tests := []struct {
-		name                string
-		topSafeJobs         map[string]*SafeJobConfig
-		includedContentJSON string
-		expectError         bool
-		expectedJobNames    []string
-		checkConflict       bool
-	}{
-		{
-			name:                "empty included content",
-			topSafeJobs:         map[string]*SafeJobConfig{"job1": {}},
-			includedContentJSON: "",
-			expectError:         false,
-			expectedJobNames:    []string{"job1"},
-		},
-		{
-			name:                "empty JSON object",
-			topSafeJobs:         map[string]*SafeJobConfig{"job1": {}},
-			includedContentJSON: "{}",
-			expectError:         false,
-			expectedJobNames:    []string{"job1"},
-		},
-		{
-			name:        "merge with no conflicts",
-			topSafeJobs: map[string]*SafeJobConfig{"job1": {}},
-			includedContentJSON: `{
-				"safe-outputs": {
-					"jobs": {
-						"job2": {}
-					}
-				}
-			}`,
-			expectError:      false,
-			expectedJobNames: []string{"job1", "job2"},
-		},
-		{
-			name:        "conflict between top and included jobs",
-			topSafeJobs: map[string]*SafeJobConfig{"job1": {}},
-			includedContentJSON: `{
-				"safe-outputs": {
-					"jobs": {
-						"job1": {}
-					}
-				}
-			}`,
-			expectError:   true,
-			checkConflict: true,
-		},
-		{
-			name:                "invalid JSON",
-			topSafeJobs:         map[string]*SafeJobConfig{"job1": {}},
-			includedContentJSON: "invalid json",
-			expectError:         false,
-			expectedJobNames:    []string{"job1"}, // Should return original jobs
-		},
-		{
-			name:        "nil top safe-jobs",
-			topSafeJobs: nil,
-			includedContentJSON: `{
-				"safe-outputs": {
-					"jobs": {
-						"job1": {}
-					}
-				}
-			}`,
-			expectError:      false,
-			expectedJobNames: []string{}, // Since parseSafeJobsConfig returns empty map for invalid config
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			c := &Compiler{}
-			result, err := c.mergeSafeJobsFromIncludes(tt.topSafeJobs, tt.includedContentJSON)
-
-			if tt.expectError {
-				require.Error(t, err, "Expected an error but got none")
-				if tt.checkConflict {
-					assert.Contains(t, err.Error(), "conflict", "Error should mention conflict")
-				}
-			} else {
-				require.NoError(t, err, "Expected no error but got one")
-				assert.NotNil(t, result, "Result should not be nil")
-				// Check job names if specified
-				if len(tt.expectedJobNames) > 0 {
-					assert.Len(t, result, len(tt.expectedJobNames), "Job count mismatch")
-					for _, jobName := range tt.expectedJobNames {
-						_, exists := result[jobName]
-						assert.True(t, exists, "Job %s should exist", jobName)
+						assert.Equal(t, tt.expectedOtherEvents, tt.workflowData.CommandOtherEvents, "CommandOtherEvents mismatch")
 					}
 				}
 			}
@@ -553,6 +413,41 @@ func TestCompilerMergeSafeJobsFromIncludedConfigs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExtractCommandConfig_CentralizedStrategy(t *testing.T) {
+	c := &Compiler{}
+	names, events, centralized, placeholder := c.extractCommandConfig(map[string]any{
+		"on": map[string]any{
+			"slash_command": map[string]any{
+				"name":     "deploy",
+				"events":   []any{"issue_comment"},
+				"strategy": "centralized",
+			},
+		},
+	})
+
+	assert.Equal(t, []string{"deploy"}, names)
+	assert.Equal(t, []string{"issue_comment"}, events)
+	assert.True(t, centralized)
+	assert.Empty(t, placeholder)
+}
+
+func TestExtractCommandConfig_Placeholder(t *testing.T) {
+	c := &Compiler{}
+	names, events, centralized, placeholder := c.extractCommandConfig(map[string]any{
+		"on": map[string]any{
+			"slash_command": map[string]any{
+				"name":        "review-bot",
+				"placeholder": "to review this PR",
+			},
+		},
+	})
+
+	assert.Equal(t, []string{"review-bot"}, names)
+	assert.Nil(t, events)
+	assert.False(t, centralized)
+	assert.Equal(t, "to review this PR", placeholder)
 }
 
 // TestApplyDefaultTools tests default tool application logic
@@ -881,7 +776,7 @@ func TestCompilerIsSandboxEnabled(t *testing.T) {
 			name: "sandbox SRT enabled via ID",
 			sandboxConfig: &SandboxConfig{
 				Agent: &AgentSandboxConfig{
-					ID: "srt",
+					ID: "awf",
 				},
 			},
 			expected: true,
@@ -890,7 +785,7 @@ func TestCompilerIsSandboxEnabled(t *testing.T) {
 			name: "sandbox SRT enabled via Type (legacy)",
 			sandboxConfig: &SandboxConfig{
 				Agent: &AgentSandboxConfig{
-					Type: SandboxTypeSRT,
+					Type: SandboxTypeAWF,
 				},
 			},
 			expected: true,
@@ -907,14 +802,14 @@ func TestCompilerIsSandboxEnabled(t *testing.T) {
 		{
 			name: "legacy type field SRT",
 			sandboxConfig: &SandboxConfig{
-				Type: SandboxTypeSRT,
+				Type: SandboxTypeAWF,
 			},
 			expected: true,
 		},
 		{
 			name: "legacy type field runtime",
 			sandboxConfig: &SandboxConfig{
-				Type: SandboxTypeRuntime,
+				Type: SandboxTypeAWF,
 			},
 			expected: true,
 		},
@@ -1015,68 +910,6 @@ func TestParseOnSectionWithParsedFrontmatter(t *testing.T) {
 				require.NoError(t, err, "Expected no error but got one")
 				if tt.expectedReaction != "" {
 					assert.Equal(t, tt.expectedReaction, workflowData.AIReaction, "Reaction mismatch")
-				}
-			}
-		})
-	}
-}
-
-// TestCompilerMergeSafeJobsFromIncludesEdgeCases tests edge cases for safe-jobs merging
-func TestCompilerMergeSafeJobsFromIncludesEdgeCases(t *testing.T) {
-	tests := []struct {
-		name                string
-		topSafeJobs         map[string]*SafeJobConfig
-		includedContentJSON string
-		expectNil           bool
-		expectError         bool
-	}{
-		{
-			name: "malformed safe-outputs structure",
-			includedContentJSON: `{
-				"safe-outputs": "not a map"
-			}`,
-			topSafeJobs: map[string]*SafeJobConfig{"job1": {}},
-			expectError: false, // Should handle gracefully
-		},
-		{
-			name: "safe-outputs.jobs not a map",
-			includedContentJSON: `{
-				"safe-outputs": {
-					"jobs": "not a map"
-				}
-			}`,
-			topSafeJobs: map[string]*SafeJobConfig{"job1": {}},
-			expectError: false,
-		},
-		{
-			name: "deeply nested invalid structure",
-			includedContentJSON: `{
-				"safe-outputs": {
-					"jobs": {
-						"job1": {
-							"nested": {
-								"invalid": "structure"
-							}
-						}
-					}
-				}
-			}`,
-			topSafeJobs: map[string]*SafeJobConfig{"job2": {}},
-			expectError: false, // Should merge without error
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			c := &Compiler{}
-			result, err := c.mergeSafeJobsFromIncludes(tt.topSafeJobs, tt.includedContentJSON)
-
-			if tt.expectError {
-				assert.Error(t, err, "Expected an error but got none")
-			} else {
-				require.NoError(t, err, "Expected no error but got one")
-				if !tt.expectNil {
-					assert.NotNil(t, result, "Result should not be nil")
 				}
 			}
 		})
@@ -1190,41 +1023,6 @@ func TestApplyDefaultToolsBashWithGitAndDefaults(t *testing.T) {
 		}
 	}
 	assert.True(t, hasGitCommand, "Should have git commands when CreatePullRequests is configured")
-}
-
-// TestCompilerGenerateJobNameUnicodeHandling tests that Unicode characters are handled
-func TestCompilerGenerateJobNameUnicodeHandling(t *testing.T) {
-	tests := []struct {
-		name             string
-		workflowName     string
-		shouldHavePrefix bool
-	}{
-		{
-			name:             "emoji in name",
-			workflowName:     "test 🚀 workflow",
-			shouldHavePrefix: false, // Emoji is removed, starts with 't'
-		},
-		{
-			name:             "japanese characters",
-			workflowName:     "テスト workflow",
-			shouldHavePrefix: true, // Starts with non-ASCII, needs prefix
-		},
-		{
-			name:             "accented characters",
-			workflowName:     "café workflow",
-			shouldHavePrefix: false, // Starts with 'c'
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			c := &Compiler{}
-			result := c.generateJobName(tt.workflowName)
-
-			hasPrefix := len(result) > 9 && result[:9] == "workflow-"
-			assert.Equal(t, tt.shouldHavePrefix, hasPrefix, "Prefix presence mismatch")
-		})
-	}
 }
 
 // TestCompilerMergeSafeJobsFromIncludedConfigsMultipleConflicts tests multiple config merging with conflicts
@@ -1349,24 +1147,27 @@ func TestApplyDefaultToolsComplexScenarios(t *testing.T) {
 
 // TestParseOnSectionReactionMapFormat tests reaction with map format
 func TestParseOnSectionReactionMapFormat(t *testing.T) {
-	// This test covers the case where reaction might be provided as a map
-	// though the current implementation expects string or int
 	c := &Compiler{}
 	workflowData := &WorkflowData{}
 
-	// Test that invalid type (map) is handled
 	frontmatter := map[string]any{
 		"on": map[string]any{
 			"reaction": map[string]any{
-				"type": "heart",
+				"type":          "heart",
+				"pull-requests": false,
 			},
 		},
 	}
 
 	err := c.parseOnSection(frontmatter, workflowData, "/path/to/test.md")
-
-	// The parseReactionValue function should return an error for map type
-	assert.Error(t, err, "Should error on map type reaction")
+	require.NoError(t, err, "reaction map format should be accepted")
+	assert.Equal(t, "heart", workflowData.AIReaction, "reaction type should be parsed from reaction.type")
+	require.NotNil(t, workflowData.ReactionIssues, "reaction issue target flag should be set")
+	assert.True(t, *workflowData.ReactionIssues, "reaction issues target should default to true")
+	require.NotNil(t, workflowData.ReactionPullRequests, "reaction pull request target flag should be set")
+	assert.False(t, *workflowData.ReactionPullRequests, "reaction pull request target should match parsed value")
+	require.NotNil(t, workflowData.ReactionDiscussions, "reaction discussion target flag should be set")
+	assert.True(t, *workflowData.ReactionDiscussions, "reaction discussions target should default to true")
 }
 
 // TestCompilerNeedsGitCommandsAllOutputTypes tests all safe output types for git command requirements
@@ -1403,10 +1204,10 @@ func TestCompilerIsSandboxEnabledPrecedence(t *testing.T) {
 	config := &SandboxConfig{
 		Agent: &AgentSandboxConfig{
 			ID:       "awf",
-			Type:     SandboxTypeSRT,
+			Type:     SandboxTypeAWF,
 			Disabled: true,
 		},
-		Type: SandboxTypeSRT,
+		Type: SandboxTypeAWF,
 	}
 	networkPerms := &NetworkPermissions{
 		Firewall: &FirewallConfig{Enabled: true},
@@ -1425,82 +1226,6 @@ func TestCompilerIsSandboxEnabledPrecedence(t *testing.T) {
 
 	result = isSandboxEnabled(config2, nil)
 	assert.True(t, result, "ID field should take precedence over Type field")
-}
-
-// TestCompilerGenerateJobNameAllSpecialChars tests all special character replacements
-func TestCompilerGenerateJobNameAllSpecialChars(t *testing.T) {
-	c := &Compiler{}
-
-	// Test string with all special characters
-	input := `Test:Workflow.Name,Here/There\Back@Email'Single"Double()Parens`
-	result := c.generateJobName(input)
-
-	// Should only contain lowercase letters, numbers, hyphens, and underscores
-	assert.NotContains(t, result, ":", "Colon should be removed")
-	assert.NotContains(t, result, ".", "Period should be removed")
-	assert.NotContains(t, result, ",", "Comma should be removed")
-	assert.NotContains(t, result, "/", "Forward slash should be removed")
-	assert.NotContains(t, result, "\\", "Backslash should be removed")
-	assert.NotContains(t, result, "@", "At symbol should be removed")
-	assert.NotContains(t, result, "'", "Single quote should be removed")
-	assert.NotContains(t, result, "\"", "Double quote should be removed")
-	assert.NotContains(t, result, "(", "Open paren should be removed")
-	assert.NotContains(t, result, ")", "Close paren should be removed")
-	assert.NotContains(t, result, "--", "Multiple hyphens should be collapsed")
-}
-
-// TestCompilerMergeSafeJobsFromIncludesJSONEdgeCases tests JSON parsing edge cases
-func TestCompilerMergeSafeJobsFromIncludesJSONEdgeCases(t *testing.T) {
-	tests := []struct {
-		name                string
-		includedContentJSON string
-		expectSuccess       bool
-	}{
-		{
-			name:                "null value",
-			includedContentJSON: "null",
-			expectSuccess:       true, // Should handle gracefully
-		},
-		{
-			name:                "array instead of object",
-			includedContentJSON: "[]",
-			expectSuccess:       true,
-		},
-		{
-			name:                "number",
-			includedContentJSON: "123",
-			expectSuccess:       true,
-		},
-		{
-			name:                "boolean",
-			includedContentJSON: "true",
-			expectSuccess:       true,
-		},
-		{
-			name:                "truncated JSON",
-			includedContentJSON: `{"safe-outputs": {`,
-			expectSuccess:       true, // Invalid JSON handled gracefully
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			c := &Compiler{}
-			topSafeJobs := map[string]*SafeJobConfig{"job1": {}}
-
-			result, err := c.mergeSafeJobsFromIncludes(topSafeJobs, tt.includedContentJSON)
-
-			if tt.expectSuccess {
-				require.NoError(t, err, "Should handle edge case gracefully")
-				assert.NotNil(t, result, "Result should not be nil")
-				// Should preserve original jobs
-				_, exists := result["job1"]
-				assert.True(t, exists, "Original job should be preserved")
-			} else {
-				require.Error(t, err, "Should error on invalid input")
-			}
-		})
-	}
 }
 
 // TestApplyDefaultToolsNilInputRecovery tests that nil inputs are handled safely

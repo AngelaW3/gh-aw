@@ -1,4 +1,5 @@
-// This file provides validation for GitHub Actions event filter mutual exclusivity.
+// This file provides validation for GitHub Actions event filter mutual exclusivity
+// and glob pattern validity.
 //
 // # Filter Validation
 //
@@ -7,10 +8,21 @@
 //   - branches and branches-ignore in the same event
 //   - paths and paths-ignore in the same event
 //
+// # Glob Pattern Validation
+//
+// This file also validates that glob patterns used in event filters are syntactically valid
+// according to GitHub Actions glob syntax, using the glob validator in glob_validation.go:
+//   - Branch and tag patterns use validateRefGlob
+//   - Path patterns use validatePathGlob
+//
+// A notable check is that path patterns starting with "./" are always invalid in GitHub Actions.
+//
 // # Validation Functions
 //
-//   - ValidateEventFilters() - Main entry point for filter validation
+//   - ValidateEventFilters() - Main entry point for filter mutual-exclusivity validation
+//   - ValidateGlobPatterns() - Main entry point for glob pattern syntax validation
 //   - validateFilterExclusivity() - Validates a single event's filter configuration
+//   - validateGlobList() - Validates a list of glob patterns for a given filter key
 //
 // # GitHub Actions Requirements
 //
@@ -26,6 +38,7 @@
 //   - It validates event filter configurations
 //   - It checks for GitHub Actions filter requirements
 //   - It validates mutual exclusivity of filter options
+//   - It validates glob pattern syntax in event filters
 //
 // For general validation, see validation.go.
 // For detailed documentation, see scratchpad/validation-architecture.md
@@ -34,11 +47,10 @@ package workflow
 
 import (
 	"fmt"
-
-	"github.com/github/gh-aw/pkg/logger"
+	"strings"
 )
 
-var filterValidationLog = logger.New("workflow:filter_validation")
+var filterValidationLog = newValidationLogger("filter")
 
 // ValidateEventFilters checks for GitHub Actions filter mutual exclusivity rules
 func ValidateEventFilters(frontmatter map[string]any) error {
@@ -90,7 +102,12 @@ func validateFilterExclusivity(eventVal any, eventName string) error {
 
 	if hasBranches && hasBranchesIgnore {
 		filterValidationLog.Printf("ERROR: Event '%s' has both 'branches' and 'branches-ignore' filters", eventName)
-		return fmt.Errorf("%s event cannot specify both 'branches' and 'branches-ignore' - they are mutually exclusive per GitHub Actions requirements. Use either 'branches' to include specific branches, or 'branches-ignore' to exclude specific branches, but not both", eventName)
+		return NewValidationError(
+			"on."+eventName,
+			"branches + branches-ignore",
+			eventName+" event cannot specify both 'branches' and 'branches-ignore'; expected exactly one branch filter because they are mutually exclusive in GitHub Actions",
+			fmt.Sprintf("Use one branch filter for on.%s:\n\non:\n  %s:\n    branches:\n      - main\n    # OR\n    # branches-ignore:\n    #   - release/**", eventName, eventName),
+		)
 	}
 
 	// Check paths/paths-ignore
@@ -99,9 +116,107 @@ func validateFilterExclusivity(eventVal any, eventName string) error {
 
 	if hasPaths && hasPathsIgnore {
 		filterValidationLog.Printf("ERROR: Event '%s' has both 'paths' and 'paths-ignore' filters", eventName)
-		return fmt.Errorf("%s event cannot specify both 'paths' and 'paths-ignore' - they are mutually exclusive per GitHub Actions requirements. Use either 'paths' to include specific paths, or 'paths-ignore' to exclude specific paths, but not both", eventName)
+		return NewValidationError(
+			"on."+eventName,
+			"paths + paths-ignore",
+			eventName+" event cannot specify both 'paths' and 'paths-ignore'; expected exactly one path filter because they are mutually exclusive in GitHub Actions",
+			fmt.Sprintf("Use one path filter for on.%s:\n\non:\n  %s:\n    paths:\n      - src/**\n    # OR\n    # paths-ignore:\n    #   - docs/**", eventName, eventName),
+		)
 	}
 
 	filterValidationLog.Printf("Event '%s' filters are valid", eventName)
+	return nil
+}
+
+// refFilterKeys are the event filter keys whose patterns must be valid Git ref globs.
+var refFilterKeys = []string{"branches", "branches-ignore", "tags", "tags-ignore"}
+
+// pathFilterKeys are the event filter keys whose patterns must be valid path globs.
+var pathFilterKeys = []string{"paths", "paths-ignore"}
+
+// globValidationEvents are the GitHub Actions event types that support branch/tag/path filters.
+var globValidationEvents = []string{"push", "pull_request", "pull_request_target", "workflow_run"}
+
+// ValidateGlobPatterns validates branch, tag, and path glob patterns in the 'on' section
+// of a workflow's frontmatter. It returns the first validation error encountered, if any.
+func ValidateGlobPatterns(frontmatter map[string]any) error {
+	filterValidationLog.Print("Validating glob patterns in event filters")
+
+	on, exists := frontmatter["on"]
+	if !exists {
+		return nil
+	}
+
+	onMap, ok := on.(map[string]any)
+	if !ok {
+		return nil
+	}
+
+	for _, eventName := range globValidationEvents {
+		eventVal, exists := onMap[eventName]
+		if !exists {
+			continue
+		}
+		eventMap, ok := eventVal.(map[string]any)
+		if !ok {
+			continue
+		}
+
+		// Validate ref globs (branches, tags, branches-ignore, tags-ignore)
+		for _, key := range refFilterKeys {
+			if err := validateGlobList(eventMap, eventName, key, false); err != nil {
+				return err
+			}
+		}
+
+		// Validate path globs (paths, paths-ignore)
+		for _, key := range pathFilterKeys {
+			if err := validateGlobList(eventMap, eventName, key, true); err != nil {
+				return err
+			}
+		}
+	}
+
+	filterValidationLog.Print("Glob pattern validation completed successfully")
+	return nil
+}
+
+// validateGlobList validates each pattern in a filter list (e.g. branches, paths).
+// When isPath is true, validatePathGlob is used; otherwise validateRefGlob.
+func validateGlobList(eventMap map[string]any, eventName, filterKey string, isPath bool) error {
+	val, exists := eventMap[filterKey]
+	if !exists {
+		return nil
+	}
+
+	patterns := parseStringSliceAny(val, nil)
+	if len(patterns) == 0 {
+		// Skip when the value is absent, empty, or a non-list type.
+		// parseStringSliceAny returns nil for unrecognised types (e.g., int, bool);
+		// those type errors are handled separately by schema validation.
+		return nil
+	}
+
+	for _, pat := range patterns {
+		var errs []invalidGlobPattern
+		if isPath {
+			errs = validatePathGlob(pat)
+		} else {
+			errs = validateRefGlob(pat)
+		}
+		if len(errs) > 0 {
+			msgs := make([]string, 0, len(errs))
+			for _, e := range errs {
+				msgs = append(msgs, e.Message)
+			}
+			filterValidationLog.Printf("ERROR: invalid glob pattern %q in %s.%s: %s", pat, eventName, filterKey, strings.Join(msgs, "; "))
+			return NewValidationError(
+				fmt.Sprintf("on.%s.%s", eventName, filterKey),
+				pat,
+				"expected a valid GitHub Actions glob pattern: "+strings.Join(msgs, "; "),
+				fmt.Sprintf("Use valid glob syntax for on.%s.%s:\n\non:\n  %s:\n    %s:\n      - src/**", eventName, filterKey, eventName, filterKey),
+			)
+		}
+	}
 	return nil
 }

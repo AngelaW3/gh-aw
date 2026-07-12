@@ -5,14 +5,22 @@ package workflow
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/github/gh-aw/pkg/semverutil"
 	"github.com/github/gh-aw/pkg/stringutil"
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/testutil"
 )
+
+func containsEnvValue(stepContent, key, value string) bool {
+	return strings.Contains(stepContent, key+": "+value) ||
+		strings.Contains(stepContent, key+`: "`+value+`"`)
+}
 
 func TestCopilotEngine(t *testing.T) {
 	engine := NewCopilotEngine()
@@ -30,20 +38,14 @@ func TestCopilotEngine(t *testing.T) {
 		t.Error("Expected copilot engine to not be experimental")
 	}
 
-	if !engine.SupportsToolsAllowlist() {
+	capabilities := engine.GetCapabilities()
+
+	if !capabilities.ToolsAllowlist {
 		t.Error("Expected copilot engine to support tools allowlist")
 	}
 
-	if !engine.SupportsHTTPTransport() {
-		t.Error("Expected copilot engine to support HTTP transport")
-	}
-
-	if engine.SupportsMaxTurns() {
-		t.Error("Expected copilot engine to not support max-turns yet")
-	}
-
-	if !engine.SupportsPlugins() {
-		t.Error("Expected copilot engine to support plugins")
+	if !capabilities.MaxTurns {
+		t.Error("Expected copilot engine to support max-turns")
 	}
 
 	// Test declared output files (session files are copied to logs folder)
@@ -60,15 +62,12 @@ func TestCopilotEngine(t *testing.T) {
 func TestCopilotEngineDefaultDetectionModel(t *testing.T) {
 	engine := NewCopilotEngine()
 
-	// Test that GetDefaultDetectionModel returns the expected constant
+	// CopilotEngine does not hardcode a detection model - it falls through to the
+	// BaseEngine default (empty string), allowing the Copilot CLI to use its native
+	// default model (currently claude-sonnet-4.6), matching the main agent behavior.
 	defaultModel := engine.GetDefaultDetectionModel()
-	if defaultModel != string(constants.DefaultCopilotDetectionModel) {
-		t.Errorf("Expected default detection model '%s', got '%s'", string(constants.DefaultCopilotDetectionModel), defaultModel)
-	}
-
-	// Verify the expected value
-	if defaultModel != "gpt-5.1-codex-mini" {
-		t.Errorf("Expected 'gpt-5.1-codex-mini' as default detection model, got '%s'", defaultModel)
+	if defaultModel != "" {
+		t.Errorf("Expected empty default detection model (native CLI default), got '%s'", defaultModel)
 	}
 }
 
@@ -77,7 +76,6 @@ func TestOtherEnginesNoDefaultDetectionModel(t *testing.T) {
 	engines := []CodingAgentEngine{
 		NewClaudeEngine(),
 		NewCodexEngine(),
-		NewCustomEngine(),
 	}
 
 	for _, engine := range engines {
@@ -88,30 +86,15 @@ func TestOtherEnginesNoDefaultDetectionModel(t *testing.T) {
 	}
 }
 
-func TestOtherEnginesNoPluginSupport(t *testing.T) {
-	// Test that only Copilot engine supports plugins
-	engines := []CodingAgentEngine{
-		NewClaudeEngine(),
-		NewCodexEngine(),
-		NewCustomEngine(),
-	}
-
-	for _, engine := range engines {
-		if engine.SupportsPlugins() {
-			t.Errorf("Expected engine '%s' to not support plugins, but it does", engine.GetID())
-		}
-	}
-}
-
 func TestCopilotEngineInstallationSteps(t *testing.T) {
 	engine := NewCopilotEngine()
 
 	// Test with no version (firewall feature disabled by default)
 	workflowData := &WorkflowData{}
 	steps := engine.GetInstallationSteps(workflowData)
-	// When firewall is disabled: secret validation + install (no Node.js needed with new installer) = 2 steps
-	if len(steps) != 2 {
-		t.Errorf("Expected 2 installation steps (secret validation + install), got %d", len(steps))
+	// Secret validation is now in the activation job; installation only has the install step = 1 step
+	if len(steps) != 1 {
+		t.Errorf("Expected 1 installation step (install), got %d", len(steps))
 	}
 
 	// Test with version (firewall feature disabled by default)
@@ -119,9 +102,25 @@ func TestCopilotEngineInstallationSteps(t *testing.T) {
 		EngineConfig: &EngineConfig{Version: "1.0.0"},
 	}
 	stepsWithVersion := engine.GetInstallationSteps(workflowDataWithVersion)
-	// When firewall is disabled: secret validation + install (no Node.js needed with new installer) = 2 steps
-	if len(stepsWithVersion) != 2 {
-		t.Errorf("Expected 2 installation steps with version (secret validation + install), got %d", len(stepsWithVersion))
+	// Secret validation is now in the activation job; installation only has the install step = 1 step
+	if len(stepsWithVersion) != 1 {
+		t.Errorf("Expected 1 installation step with version (install), got %d", len(stepsWithVersion))
+	}
+
+	workflowDataWithSDK := &WorkflowData{
+		EngineConfig: &EngineConfig{CopilotSDK: true},
+	}
+	stepsWithSDK := engine.GetInstallationSteps(workflowDataWithSDK)
+	if len(stepsWithSDK) != 2 {
+		t.Fatalf("Expected 2 installation steps with copilot-sdk enabled, got %d", len(stepsWithSDK))
+	}
+	sdkInstallStep := strings.Join(stepsWithSDK[1], "\n")
+	if !strings.Contains(sdkInstallStep, "name: Install GitHub Copilot SDK (Node.js)") {
+		t.Fatalf("Expected SDK install step name, got:\n%s", sdkInstallStep)
+	}
+	expectedSDKInstall := "cd \"${GITHUB_WORKSPACE}\" && npm install --ignore-scripts --no-save @github/copilot-sdk@" + string(constants.DefaultCopilotSDKVersion)
+	if !strings.Contains(sdkInstallStep, expectedSDKInstall) {
+		t.Fatalf("Expected SDK install command %q, got:\n%s", expectedSDKInstall, sdkInstallStep)
 	}
 }
 
@@ -132,9 +131,9 @@ func TestCopilotEngineExecutionSteps(t *testing.T) {
 	}
 	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
 
-	// GetExecutionSteps only returns the execution step, not Squid logs or cleanup
+	// GetExecutionSteps returns 1 step: copilot execution
 	if len(steps) != 1 {
-		t.Fatalf("Expected 1 step (copilot execution), got %d", len(steps))
+		t.Fatalf("Expected 1 execution step, got %d", len(steps))
 	}
 
 	// Check the execution step
@@ -153,8 +152,20 @@ func TestCopilotEngineExecutionSteps(t *testing.T) {
 		t.Errorf("Expected command to contain log file name in step content:\n%s", stepContent)
 	}
 
+	if !strings.Contains(stepContent, "--prompt-file /tmp/gh-aw/aw-prompts/prompt.txt") {
+		t.Errorf("Expected command to pass prompt file path directly, got:\n%s", stepContent)
+	}
+
+	if strings.Contains(stepContent, "COPILOT_CLI_INSTRUCTION=") {
+		t.Errorf("Expected command to avoid loading prompt into shell variable, got:\n%s", stepContent)
+	}
+
 	if !strings.Contains(stepContent, "COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}") {
 		t.Errorf("Expected COPILOT_GITHUB_TOKEN environment variable in step content:\n%s", stepContent)
+	}
+
+	if !strings.Contains(stepContent, constants.CopilotCLIIntegrationIDEnvVar+": "+constants.CopilotCLIIntegrationIDValue) {
+		t.Errorf("Expected %s environment variable in step content:\n%s", constants.CopilotCLIIntegrationIDEnvVar, stepContent)
 	}
 
 	// Test that GITHUB_HEAD_REF and GITHUB_REF_NAME are present for branch resolution
@@ -170,6 +181,19 @@ func TestCopilotEngineExecutionSteps(t *testing.T) {
 		t.Errorf("Expected GITHUB_WORKSPACE environment variable in step content:\n%s", stepContent)
 	}
 
+	if !strings.Contains(stepContent, "RUNNER_TEMP: ${{ runner.temp }}") {
+		t.Errorf("Expected RUNNER_TEMP environment variable in step content:\n%s", stepContent)
+	}
+
+	// Test that GITHUB_SERVER_URL and GITHUB_API_URL are present for GitHub Enterprise compatibility
+	if !strings.Contains(stepContent, "GITHUB_SERVER_URL: ${{ github.server_url }}") {
+		t.Errorf("Expected GITHUB_SERVER_URL environment variable in step content:\n%s", stepContent)
+	}
+
+	if !strings.Contains(stepContent, "GITHUB_API_URL: ${{ github.api_url }}") {
+		t.Errorf("Expected GITHUB_API_URL environment variable in step content:\n%s", stepContent)
+	}
+
 	// Test that GH_AW_SAFE_OUTPUTS is not present when SafeOutputs is nil
 	if strings.Contains(stepContent, "GH_AW_SAFE_OUTPUTS") {
 		t.Error("Expected GH_AW_SAFE_OUTPUTS to not be present when SafeOutputs is nil")
@@ -178,6 +202,11 @@ func TestCopilotEngineExecutionSteps(t *testing.T) {
 	// Test that --disable-builtin-mcps flag is present
 	if !strings.Contains(stepContent, "--disable-builtin-mcps") {
 		t.Errorf("Expected --disable-builtin-mcps flag in command, got:\n%s", stepContent)
+	}
+
+	// Test that --no-ask-user IS present for detection jobs (SafeOutputs == nil)
+	if !strings.Contains(stepContent, "--no-ask-user") {
+		t.Errorf("Expected --no-ask-user to be present for detection jobs, got:\n%s", stepContent)
 	}
 
 	// Test that mkdir commands are present for --add-dir directories
@@ -195,6 +224,38 @@ func TestCopilotEngineExecutionSteps(t *testing.T) {
 	}
 }
 
+// TestCopilotEngineDisablesRubberDuck verifies that the Copilot engine execution steps
+// write a settings file that disables the rubber-duck sub-agent, reducing token overhead
+// and latency for Copilot engine runs.
+func TestCopilotEngineDisablesRubberDuck(t *testing.T) {
+	engine := NewCopilotEngine()
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+	}
+	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+
+	if len(steps) != 1 {
+		t.Fatalf("Expected 1 execution step, got %d", len(steps))
+	}
+
+	stepContent := strings.Join([]string(steps[0]), "\n")
+
+	// The step should create the Copilot config directory and write a settings file
+	// that disables the rubber-duck sub-agent.
+	if !strings.Contains(stepContent, "mkdir -p \"$HOME/.copilot\"") {
+		t.Errorf("Expected 'mkdir -p \"$HOME/.copilot\"' in step content:\n%s", stepContent)
+	}
+	if !strings.Contains(stepContent, copilotSettingsContent) {
+		t.Errorf("Expected copilot settings content %q in step content:\n%s", copilotSettingsContent, stepContent)
+	}
+	if !strings.Contains(stepContent, copilotSettingsPath) {
+		t.Errorf("Expected copilot settings path %q in step content:\n%s", copilotSettingsPath, stepContent)
+	}
+	if !strings.Contains(stepContent, "rm -f \""+copilotSettingsPath+"\"") {
+		t.Errorf("Expected cleanup command to remove copilot settings path %q in step content:\n%s", copilotSettingsPath, stepContent)
+	}
+}
+
 func TestCopilotEngineExecutionStepsWithOutput(t *testing.T) {
 	engine := NewCopilotEngine()
 	workflowData := &WorkflowData{
@@ -203,17 +264,344 @@ func TestCopilotEngineExecutionStepsWithOutput(t *testing.T) {
 	}
 	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
 
-	// GetExecutionSteps only returns the execution step
+	// GetExecutionSteps returns 1 step: execution
 	if len(steps) != 1 {
-		t.Fatalf("Expected 1 step (copilot execution), got %d", len(steps))
+		t.Fatalf("Expected 1 execution step, got %d", len(steps))
 	}
 
 	// Check the execution step
 	stepContent := strings.Join([]string(steps[0]), "\n")
 
 	// Test that GH_AW_SAFE_OUTPUTS is present when SafeOutputs is not nil
-	if !strings.Contains(stepContent, "GH_AW_SAFE_OUTPUTS: ${{ env.GH_AW_SAFE_OUTPUTS }}") {
+	if !strings.Contains(stepContent, "GH_AW_SAFE_OUTPUTS: ${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS }}") {
 		t.Errorf("Expected GH_AW_SAFE_OUTPUTS environment variable when SafeOutputs is not nil in step content:\n%s", stepContent)
+	}
+}
+
+func TestCopilotEngineExecutionStepsWithCopilotSDK(t *testing.T) {
+	engine := NewCopilotEngine()
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		EngineConfig: &EngineConfig{
+			CopilotSDK: true,
+		},
+	}
+
+	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+	if len(steps) != 1 {
+		t.Fatalf("Expected 1 execution step, got %d", len(steps))
+	}
+
+	stepContent := strings.Join([]string(steps[0]), "\n")
+
+	if strings.Contains(stepContent, "--transport http") {
+		t.Fatalf("Expected main copilot command to avoid --transport http when copilot-sdk is enabled, got:\n%s", stepContent)
+	}
+
+	// SDK URI env var must be set so the driver and SDK client can locate the sidecar.
+	expectedURI := constants.CopilotSDKURIEnvVar + ": http://127.0.0.1:" + strconv.Itoa(constants.DefaultCopilotSDKPort)
+	if !strings.Contains(stepContent, expectedURI) {
+		t.Fatalf("Expected %s in step env, got:\n%s", expectedURI, stepContent)
+	}
+	expectedMaxToolDenials := constants.EnvVarMaxToolDenials + ": " + strconv.Itoa(constants.DefaultMaxToolDenials)
+	if !strings.Contains(stepContent, expectedMaxToolDenials) {
+		t.Fatalf("Expected %s in step env, got:\n%s", expectedMaxToolDenials, stepContent)
+	}
+	defaultTimeoutMinutes := strconv.Itoa(int(constants.DefaultAgenticWorkflowTimeout / time.Minute))
+	expectedTimeoutEnv := "GH_AW_TIMEOUT_MINUTES: " + defaultTimeoutMinutes
+	if !containsEnvValue(stepContent, "GH_AW_TIMEOUT_MINUTES", defaultTimeoutMinutes) {
+		t.Fatalf("Expected %s in step env, got:\n%s", expectedTimeoutEnv, stepContent)
+	}
+	if !strings.Contains(stepContent, `npm root -g`) || !strings.Contains(stepContent, `export NODE_PATH=`) {
+		t.Fatalf("Expected SDK mode command to configure NODE_PATH from npm global root, got:\n%s", stepContent)
+	}
+	if !strings.Contains(stepContent, `${GITHUB_WORKSPACE:-$PWD}/node_modules`) {
+		t.Fatalf("Expected SDK mode command to configure NODE_PATH from workspace node_modules, got:\n%s", stepContent)
+	}
+	if !strings.Contains(stepContent, `${NODE_PATH:+:${NODE_PATH}}`) {
+		t.Fatalf("Expected SDK mode command to preserve existing NODE_PATH entries, got:\n%s", stepContent)
+	}
+
+	// Driver mode: GH_AW_COPILOT_SDK_DRIVER must be set so the harness delegates to the driver.
+	if !strings.Contains(stepContent, constants.CopilotSDKDriverEnvVar+": 1") {
+		t.Fatalf("Expected %s: 1 in step env, got:\n%s", constants.CopilotSDKDriverEnvVar, stepContent)
+	}
+
+	// GH_AW_COPILOT_SDK_SERVER_ARGS must carry the JSON-encoded server arg list.
+	if !strings.Contains(stepContent, constants.CopilotSDKServerArgsEnvVar+":'") &&
+		!strings.Contains(stepContent, constants.CopilotSDKServerArgsEnvVar+": '") {
+		// Try the plain (no-quotes) form too — YAML scalar style varies.
+		if !strings.Contains(stepContent, constants.CopilotSDKServerArgsEnvVar+":") {
+			t.Fatalf("Expected %s to be set in step env, got:\n%s", constants.CopilotSDKServerArgsEnvVar, stepContent)
+		}
+	}
+	// The server args value must include the headless sidecar control flags.
+	if !strings.Contains(stepContent, `"--headless"`) {
+		t.Fatalf("Expected GH_AW_COPILOT_SDK_SERVER_ARGS to include --headless, got:\n%s", stepContent)
+	}
+	if !strings.Contains(stepContent, `"--port"`) {
+		t.Fatalf("Expected GH_AW_COPILOT_SDK_SERVER_ARGS to include --port, got:\n%s", stepContent)
+	}
+	if !strings.Contains(stepContent, `"--disable-builtin-mcps"`) {
+		t.Fatalf("Expected GH_AW_COPILOT_SDK_SERVER_ARGS to include --disable-builtin-mcps, got:\n%s", stepContent)
+	}
+	if !strings.Contains(stepContent, `"--no-ask-user"`) {
+		t.Fatalf("Expected GH_AW_COPILOT_SDK_SERVER_ARGS to include --no-ask-user, got:\n%s", stepContent)
+	}
+
+	// Driver mode: the harness command must reference copilot_sdk_driver.cjs.
+	if !strings.Contains(stepContent, "copilot_sdk_driver.cjs") {
+		t.Fatalf("Expected SDK driver mode command to include copilot_sdk_driver.cjs, got:\n%s", stepContent)
+	}
+
+	// No stdin pipe: configuration is in env vars, not piped JSON.
+	if strings.Contains(stepContent, "| { ") {
+		t.Fatalf("Expected SDK driver mode to not use stdin pipe (| { ... }), got:\n%s", stepContent)
+	}
+
+	// --prompt-file must never appear: the driver reads the prompt via GH_AW_PROMPT.
+	if strings.Contains(stepContent, "--prompt-file") {
+		t.Fatalf("Expected SDK mode to omit --prompt-file CLI arg (prompt is read via GH_AW_PROMPT env var), got:\n%s", stepContent)
+	}
+
+	// The promptFile JSON field must not appear (old stdin-payload format is gone).
+	if strings.Contains(stepContent, `"promptFile"`) {
+		t.Fatalf("Expected SDK driver mode to not embed promptFile JSON (old stdin format), got:\n%s", stepContent)
+	}
+}
+
+func TestCopilotEngineExecutionStepsWithCopilotSDKTimeoutExpression(t *testing.T) {
+	engine := NewCopilotEngine()
+	workflowData := &WorkflowData{
+		Name:           "test-workflow",
+		TimeoutMinutes: "timeout-minutes: ${{ inputs.timeout }}",
+		EngineConfig: &EngineConfig{
+			CopilotSDK: true,
+		},
+	}
+
+	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+	if len(steps) != 1 {
+		t.Fatalf("Expected 1 execution step, got %d", len(steps))
+	}
+
+	stepContent := strings.Join([]string(steps[0]), "\n")
+	if !strings.Contains(stepContent, "timeout-minutes: ${{ inputs.timeout }}") {
+		t.Fatalf("Expected timeout-minutes expression in step, got:\n%s", stepContent)
+	}
+	if !containsEnvValue(stepContent, "GH_AW_TIMEOUT_MINUTES", "${{ inputs.timeout }}") {
+		t.Fatalf("Expected GH_AW_TIMEOUT_MINUTES expression in step env, got:\n%s", stepContent)
+	}
+}
+
+func TestCopilotEngineExecutionStepsWithCopilotSDKCustomDriver(t *testing.T) {
+	engine := NewCopilotEngine()
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		EngineConfig: &EngineConfig{
+			CopilotSDK: true,
+			Driver:     ".github/drivers/custom_copilot_sdk_driver.cjs",
+		},
+	}
+
+	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+	if len(steps) != 1 {
+		t.Fatalf("Expected 1 execution step, got %d", len(steps))
+	}
+
+	stepContent := strings.Join([]string(steps[0]), "\n")
+	if !strings.Contains(stepContent, "custom_copilot_sdk_driver.cjs") {
+		t.Fatalf("Expected SDK driver mode command to include custom_copilot_sdk_driver.cjs, got:\n%s", stepContent)
+	}
+	if !strings.Contains(stepContent, `${GITHUB_WORKSPACE}/.github/drivers/custom_copilot_sdk_driver.cjs`) {
+		t.Fatalf("Expected custom SDK driver to resolve as ${GITHUB_WORKSPACE}/<path>, got:\n%s", stepContent)
+	}
+	if strings.Contains(stepContent, "/actions/copilot_sdk_driver.cjs") {
+		t.Fatalf("Expected built-in SDK driver to be replaced, got:\n%s", stepContent)
+	}
+}
+
+func TestCopilotEngineExecutionStepsWithCopilotSDKMaxToolDenialsOverride(t *testing.T) {
+	engine := NewCopilotEngine()
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		EngineConfig: &EngineConfig{
+			CopilotSDK:     true,
+			MaxToolDenials: "${{ inputs.max-tool-denials }}",
+		},
+	}
+
+	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+	if len(steps) != 1 {
+		t.Fatalf("Expected 1 execution step, got %d", len(steps))
+	}
+
+	stepContent := strings.Join([]string(steps[0]), "\n")
+	if !strings.Contains(stepContent, constants.EnvVarMaxToolDenials+": ${{ inputs.max-tool-denials }}") &&
+		!strings.Contains(stepContent, constants.EnvVarMaxToolDenials+`: "${{ inputs.max-tool-denials }}"`) {
+		t.Fatalf("Expected %s to include workflow expression override, got:\n%s", constants.EnvVarMaxToolDenials, stepContent)
+	}
+}
+
+func TestCopilotEngineExecutionStepsWithCopilotSDKPythonDriver(t *testing.T) {
+	engine := NewCopilotEngine()
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		EngineConfig: &EngineConfig{
+			CopilotSDK: true,
+			Driver:     "my_driver.py",
+		},
+	}
+
+	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+	if len(steps) != 1 {
+		t.Fatalf("Expected 1 execution step, got %d", len(steps))
+	}
+
+	stepContent := strings.Join([]string(steps[0]), "\n")
+	if !strings.Contains(stepContent, "python3") {
+		t.Fatalf("Expected Python SDK driver mode to use python3 runtime, got:\n%s", stepContent)
+	}
+	if !strings.Contains(stepContent, "my_driver.py") {
+		t.Fatalf("Expected SDK driver mode to include my_driver.py, got:\n%s", stepContent)
+	}
+}
+
+func TestCopilotEngineExecutionStepsWithCopilotSDKTypeScriptDriver(t *testing.T) {
+	engine := NewCopilotEngine()
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		EngineConfig: &EngineConfig{
+			CopilotSDK: true,
+			Driver:     "my_driver.ts",
+		},
+	}
+
+	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+	if len(steps) != 1 {
+		t.Fatalf("Expected 1 execution step, got %d", len(steps))
+	}
+
+	stepContent := strings.Join([]string(steps[0]), "\n")
+	if !strings.Contains(stepContent, "ts-node") {
+		t.Fatalf("Expected TypeScript SDK driver mode to use ts-node runtime, got:\n%s", stepContent)
+	}
+	if !strings.Contains(stepContent, "my_driver.ts") {
+		t.Fatalf("Expected SDK driver mode to include my_driver.ts, got:\n%s", stepContent)
+	}
+}
+
+func TestCopilotEngineExecutionStepsWithCopilotSDKRubyDriver(t *testing.T) {
+	engine := NewCopilotEngine()
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		EngineConfig: &EngineConfig{
+			CopilotSDK: true,
+			Driver:     "my_driver.rb",
+		},
+	}
+
+	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+	if len(steps) != 1 {
+		t.Fatalf("Expected 1 execution step, got %d", len(steps))
+	}
+
+	stepContent := strings.Join([]string(steps[0]), "\n")
+	if !strings.Contains(stepContent, "ruby") {
+		t.Fatalf("Expected Ruby SDK driver mode to use ruby runtime, got:\n%s", stepContent)
+	}
+	if !strings.Contains(stepContent, "my_driver.rb") {
+		t.Fatalf("Expected SDK driver mode to include my_driver.rb, got:\n%s", stepContent)
+	}
+}
+
+func TestCopilotEngineExecutionStepsWithCopilotSDKArbitraryDriver(t *testing.T) {
+	engine := NewCopilotEngine()
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		EngineConfig: &EngineConfig{
+			CopilotSDK: true,
+			Driver:     "my-copilot-driver",
+		},
+	}
+
+	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+	if len(steps) != 1 {
+		t.Fatalf("Expected 1 execution step, got %d", len(steps))
+	}
+
+	stepContent := strings.Join([]string(steps[0]), "\n")
+	if !strings.Contains(stepContent, "my-copilot-driver") {
+		t.Fatalf("Expected arbitrary SDK driver mode to include driver name, got:\n%s", stepContent)
+	}
+	// Arbitrary driver should NOT be prefixed with SetupActionDestinationShell path
+	if strings.Contains(stepContent, SetupActionDestinationShell+"/my-copilot-driver") {
+		t.Fatalf("Expected arbitrary SDK driver not to be prefixed with setup action path, got:\n%s", stepContent)
+	}
+}
+
+func TestCopilotEngineExecutionStepsWithCopilotSDKPermissionConfig(t *testing.T) {
+	engine := NewCopilotEngine()
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		EngineConfig: &EngineConfig{
+			CopilotSDK: true,
+		},
+		Tools: map[string]any{
+			"bash": []any{"git"},
+			"edit": nil,
+		},
+	}
+
+	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+	if len(steps) != 1 {
+		t.Fatalf("Expected 1 execution step, got %d", len(steps))
+	}
+
+	stepContent := strings.Join([]string(steps[0]), "\n")
+	if strings.Contains(stepContent, `"permissionConfig":{`) {
+		t.Fatalf("Expected SDK driver mode to avoid legacy permissionConfig stdin JSON payload, got:\n%s", stepContent)
+	}
+	if !strings.Contains(stepContent, `"--allow-tool"`) ||
+		!strings.Contains(stepContent, `"shell(git:*)"`) ||
+		!strings.Contains(stepContent, `"write"`) {
+		t.Fatalf("Expected GH_AW_COPILOT_SDK_SERVER_ARGS to include normalized allow-tool entries, got:\n%s", stepContent)
+	}
+}
+
+func TestCopilotEngineExecutionStepsAlwaysInjectsIntegrationIDAfterEnvMerges(t *testing.T) {
+	engine := NewCopilotEngine()
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		EngineConfig: &EngineConfig{
+			Env: map[string]string{
+				constants.CopilotCLIIntegrationIDEnvVar: "override-from-engine",
+			},
+		},
+		SandboxConfig: &SandboxConfig{
+			Agent: &AgentSandboxConfig{
+				Env: map[string]string{
+					constants.CopilotCLIIntegrationIDEnvVar: "override-from-agent",
+				},
+			},
+		},
+	}
+
+	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+	if len(steps) != 1 {
+		t.Fatalf("Expected 1 execution step, got %d", len(steps))
+	}
+
+	stepContent := strings.Join([]string(steps[0]), "\n")
+	expected := constants.CopilotCLIIntegrationIDEnvVar + ": " + constants.CopilotCLIIntegrationIDValue
+	if !strings.Contains(stepContent, expected) {
+		t.Fatalf("Expected integration ID env to be forced to %q, got:\n%s", expected, stepContent)
+	}
+	if strings.Contains(stepContent, constants.CopilotCLIIntegrationIDEnvVar+": override-from-agent") {
+		t.Fatalf("Expected agent override to be ignored for %s, got:\n%s", constants.CopilotCLIIntegrationIDEnvVar, stepContent)
+	}
+	if strings.Contains(stepContent, constants.CopilotCLIIntegrationIDEnvVar+": override-from-engine") {
+		t.Fatalf("Expected engine override to be ignored for %s, got:\n%s", constants.CopilotCLIIntegrationIDEnvVar, stepContent)
 	}
 }
 
@@ -240,10 +628,12 @@ func TestCopilotEngineComputeToolArguments(t *testing.T) {
 	engine := NewCopilotEngine()
 
 	tests := []struct {
-		name        string
-		tools       map[string]any
-		safeOutputs *SafeOutputsConfig
-		expected    []string
+		name         string
+		tools        map[string]any
+		safeOutputs  *SafeOutputsConfig
+		mcpScripts   *MCPScriptsConfig
+		workflowData *WorkflowData
+		expected     []string
 	}{
 		{
 			name:     "empty tools",
@@ -310,7 +700,9 @@ func TestCopilotEngineComputeToolArguments(t *testing.T) {
 			safeOutputs: &SafeOutputsConfig{
 				CreateIssues: &CreateIssuesConfig{},
 			},
-			expected: []string{"--allow-tool", "safeoutputs", "--allow-tool", "shell(git status)", "--allow-tool", "shell(npm test)", "--allow-tool", "write"},
+			// safeoutputs is always CLI-mounted when safe-outputs is configured, so
+			// shell(safeoutputs:*) is also added to the restricted bash allowlist.
+			expected: []string{"--allow-tool", "safeoutputs", "--allow-tool", "shell(git status)", "--allow-tool", "shell(npm test)", "--allow-tool", "shell(safeoutputs:*)", "--allow-tool", "write"},
 		},
 		{
 			name:  "safe outputs with safe_outputs config",
@@ -420,11 +812,352 @@ func TestCopilotEngineComputeToolArguments(t *testing.T) {
 			},
 			expected: []string{"--allow-tool", "github(get_file_contents)", "--allow-tool", "github(list_commits)", "--allow-tool", "shell(echo)", "--allow-tool", "shell(ls)", "--allow-tool", "write"},
 		},
+		// Stem command tests - commands that Copilot CLI matches with subcommands
+		{
+			name: "stem command gets wildcard suffix",
+			tools: map[string]any{
+				"bash": []any{"dotnet"},
+			},
+			expected: []string{"--allow-tool", "shell(dotnet:*)"},
+		},
+		{
+			name: "multiple stem commands get wildcard suffix",
+			tools: map[string]any{
+				"bash": []any{"cargo", "go", "npm"},
+			},
+			expected: []string{"--allow-tool", "shell(cargo:*)", "--allow-tool", "shell(go:*)", "--allow-tool", "shell(npm:*)"},
+		},
+		{
+			name: "stem command with space does not get wildcard",
+			tools: map[string]any{
+				"bash": []any{"dotnet build"},
+			},
+			expected: []string{"--allow-tool", "shell(dotnet build)"},
+		},
+		{
+			name: "stem command with explicit colon does not get wildcard",
+			tools: map[string]any{
+				"bash": []any{"git:checkout"},
+			},
+			expected: []string{"--allow-tool", "shell(git:checkout)"},
+		},
+		{
+			name: "non-stem command does not get wildcard",
+			tools: map[string]any{
+				"bash": []any{"echo", "ls"},
+			},
+			expected: []string{"--allow-tool", "shell(echo)", "--allow-tool", "shell(ls)"},
+		},
+		{
+			name: "curl and wget get wildcard as stem commands",
+			tools: map[string]any{
+				"bash": []any{"curl", "wget"},
+			},
+			expected: []string{"--allow-tool", "shell(curl:*)", "--allow-tool", "shell(wget:*)"},
+		},
+		{
+			name: "mixed stem and non-stem commands",
+			tools: map[string]any{
+				"bash": []any{"dotnet", "echo", "npm", "curl", "git status"},
+			},
+			expected: []string{"--allow-tool", "shell(curl:*)", "--allow-tool", "shell(dotnet:*)", "--allow-tool", "shell(echo)", "--allow-tool", "shell(git status)", "--allow-tool", "shell(npm:*)"},
+		},
+		{
+			name: "all stem commands get wildcard",
+			tools: map[string]any{
+				"bash": []any{"git", "gh", "npm", "yarn", "cargo", "go", "pip", "dotnet", "flutter"},
+			},
+			expected: []string{
+				"--allow-tool", "shell(cargo:*)",
+				"--allow-tool", "shell(dotnet:*)",
+				"--allow-tool", "shell(flutter:*)",
+				"--allow-tool", "shell(gh:*)",
+				"--allow-tool", "shell(git:*)",
+				"--allow-tool", "shell(go:*)",
+				"--allow-tool", "shell(npm:*)",
+				"--allow-tool", "shell(pip:*)",
+				"--allow-tool", "shell(yarn:*)",
+			},
+		},
+		{
+			name: "stem command with existing :* wildcard passes through",
+			tools: map[string]any{
+				"bash": []any{"git:*"},
+			},
+			expected: []string{"--allow-tool", "shell(git:*)"},
+		},
+		{
+			name: "cli-proxy with restricted bash allows safeoutputs cli",
+			tools: map[string]any{
+				"bash": []any{"echo"},
+			},
+			safeOutputs: &SafeOutputsConfig{
+				NoOp: &NoOpConfig{},
+			},
+			workflowData: &WorkflowData{
+				SafeOutputs: &SafeOutputsConfig{
+					NoOp: &NoOpConfig{},
+				},
+				ParsedTools: &Tools{
+					CLIProxy: true,
+				},
+			},
+			expected: []string{"--allow-tool", "safeoutputs", "--allow-tool", "shell(echo)", "--allow-tool", "shell(safeoutputs:*)"},
+		},
+		{
+			name: "cli-proxy with restricted bash allows mcpscripts cli",
+			tools: map[string]any{
+				"bash": []any{"python3 *"},
+			},
+			mcpScripts: &MCPScriptsConfig{
+				Tools: map[string]*MCPScriptToolConfig{
+					"query": {Name: "query", Description: "test", Script: "return {};"},
+				},
+			},
+			workflowData: &WorkflowData{
+				MCPScripts: &MCPScriptsConfig{
+					Tools: map[string]*MCPScriptToolConfig{
+						"query": {Name: "query", Description: "test", Script: "return {};"},
+					},
+				},
+				ParsedTools: &Tools{
+					CLIProxy: true,
+				},
+			},
+			expected: []string{"--allow-tool", "mcpscripts", "--allow-tool", "shell(mcpscripts:*)", "--allow-tool", "shell(python3)"},
+		},
+		{
+			name: "cli-proxy with restricted bash allows all mounted mcp clis",
+			tools: map[string]any{
+				"bash":       []any{"echo"},
+				"playwright": true,
+				"mymcp": map[string]any{
+					"command": "npx",
+					"args":    []any{"-y", "@acme/mcp-server"},
+				},
+			},
+			safeOutputs: &SafeOutputsConfig{
+				NoOp: &NoOpConfig{},
+			},
+			mcpScripts: &MCPScriptsConfig{
+				Tools: map[string]*MCPScriptToolConfig{
+					"query": {Name: "query", Description: "test", Script: "return {};"},
+				},
+			},
+			workflowData: &WorkflowData{
+				ParsedTools: &Tools{
+					CLIProxy: true,
+				},
+			},
+			expected: []string{
+				"--allow-tool", "mcpscripts",
+				"--allow-tool", "mymcp",
+				"--allow-tool", "safeoutputs",
+				"--allow-tool", "shell(echo)",
+				"--allow-tool", "shell(mcpscripts:*)",
+				"--allow-tool", "shell(mymcp:*)",
+				"--allow-tool", "shell(playwright:*)",
+				"--allow-tool", "shell(safeoutputs:*)",
+			},
+		},
+		{
+			name: "cli-proxy with nil workflow data still allows mounted mcp clis",
+			tools: map[string]any{
+				"bash":           []any{"echo"},
+				"cli-proxy":      true,
+				"playwright":     true,
+				"custom-mcp-cli": map[string]any{"command": "npx", "args": []any{"-y", "@acme/custom-mcp"}},
+			},
+			safeOutputs: &SafeOutputsConfig{
+				NoOp: &NoOpConfig{},
+			},
+			expected: []string{
+				"--allow-tool", "custom-mcp-cli",
+				"--allow-tool", "safeoutputs",
+				"--allow-tool", "shell(custom-mcp-cli:*)",
+				"--allow-tool", "shell(echo)",
+				"--allow-tool", "shell(playwright:*)",
+				"--allow-tool", "shell(safeoutputs:*)",
+			},
+		},
+		{
+			name: "github gh-proxy with restricted bash allows gh cli",
+			tools: map[string]any{
+				"bash": []any{"echo"},
+				"github": map[string]any{
+					"mode": "gh-proxy",
+				},
+			},
+			workflowData: &WorkflowData{
+				Tools: map[string]any{
+					"bash": []any{"echo"},
+					"github": map[string]any{
+						"mode": "gh-proxy",
+					},
+				},
+			},
+			expected: []string{"--allow-tool", "github", "--allow-tool", "shell(echo)", "--allow-tool", "shell(gh:*)"},
+		},
+		// Playwright CLI mode tests - playwright-cli must be auto-allowed when bash is restricted.
+		{
+			name: "playwright cli mode with restricted bash auto-allows playwright-cli",
+			tools: map[string]any{
+				"bash": []any{"echo"},
+				"playwright": map[string]any{
+					"mode": "cli",
+				},
+			},
+			workflowData: &WorkflowData{
+				Tools: map[string]any{
+					"bash": []any{"echo"},
+					"playwright": map[string]any{
+						"mode": "cli",
+					},
+				},
+			},
+			expected: []string{"--allow-tool", "shell(echo)", "--allow-tool", "shell(playwright-cli:*)"},
+		},
+		{
+			name: "playwright cli mode with unrestricted bash does not add playwright-cli",
+			tools: map[string]any{
+				"bash": nil,
+				"playwright": map[string]any{
+					"mode": "cli",
+				},
+			},
+			workflowData: &WorkflowData{
+				Tools: map[string]any{
+					"bash": nil,
+					"playwright": map[string]any{
+						"mode": "cli",
+					},
+				},
+			},
+			expected: []string{"--allow-tool", "shell"},
+		},
+		{
+			name: "playwright cli mode with wildcard bash does not add playwright-cli",
+			tools: map[string]any{
+				"bash": []any{"*"},
+				"playwright": map[string]any{
+					"mode": "cli",
+				},
+			},
+			workflowData: &WorkflowData{
+				Tools: map[string]any{
+					"bash": []any{"*"},
+					"playwright": map[string]any{
+						"mode": "cli",
+					},
+				},
+			},
+			expected: []string{"--allow-all-tools"},
+		},
+		{
+			name: "playwright mcp mode with restricted bash does not add playwright-cli",
+			tools: map[string]any{
+				"bash":       []any{"echo"},
+				"playwright": true,
+			},
+			workflowData: &WorkflowData{
+				Tools: map[string]any{
+					"bash":       []any{"echo"},
+					"playwright": true,
+				},
+			},
+			expected: []string{"--allow-tool", "shell(echo)"},
+		},
+		// Single-quote sanitization tests - commands with single quotes are truncated
+		// to safe prefixes to avoid Copilot CLI startup crashes.
+		{
+			name: "bash tool with single-quoted jq filter is truncated to prefix",
+			tools: map[string]any{
+				"bash": []any{"jq '.data[] | {id, billing}' /tmp/file.json"},
+			},
+			expected: []string{"--allow-tool", "shell(jq)"},
+		},
+		{
+			name: "bash tool with single-quoted filter and leading space trimmed",
+			tools: map[string]any{
+				"bash": []any{"jq '[.data[] | keys] | add | unique' /tmp/file.json"},
+			},
+			expected: []string{"--allow-tool", "shell(jq)"},
+		},
+		{
+			name: "bash tool without single quotes passes through unchanged",
+			tools: map[string]any{
+				"bash": []any{"jq . /tmp/file.json"},
+			},
+			expected: []string{"--allow-tool", "shell(jq . /tmp/file.json)"},
+		},
+		{
+			name: "multiple bash tools: single-quoted ones truncated, others unchanged",
+			tools: map[string]any{
+				"bash": []any{
+					"jq '.data[]' /tmp/file.json",
+					"jq . /tmp/other.json",
+					"cat /tmp/file.json",
+				},
+			},
+			expected: []string{
+				"--allow-tool", "shell(cat /tmp/file.json)",
+				// shell(jq . ...) sorts before shell(jq) because ' ' (32) < ')' (41)
+				"--allow-tool", "shell(jq . /tmp/other.json)",
+				"--allow-tool", "shell(jq)",
+			},
+		},
+		{
+			name: "multiple single-quoted tools with same prefix are deduplicated",
+			tools: map[string]any{
+				"bash": []any{
+					"jq '.filter1'",
+					"jq '.filter2'",
+					"jq '.filter3'",
+				},
+			},
+			// All three sanitize to "jq" → deduplication yields exactly one shell(jq)
+			expected: []string{"--allow-tool", "shell(jq)"},
+		},
+		// Wildcard normalization tests - "cmd *" is normalized to canonical "cmd" form
+		{
+			name: "bash tool with trailing space-star is normalized to canonical prefix",
+			tools: map[string]any{
+				"bash": []any{"jq *"},
+			},
+			expected: []string{"--allow-tool", "shell(jq)"},
+		},
+		{
+			name: "bash tool with trailing space-star on multi-word command is normalized",
+			tools: map[string]any{
+				"bash": []any{"gh issue list *"},
+			},
+			expected: []string{"--allow-tool", "shell(gh issue list)"},
+		},
+		{
+			name: "community-attribution-style wildcard entries are normalized to canonical forms",
+			tools: map[string]any{
+				"bash": []any{"jq *", "sed *", "awk *", "cat *"},
+			},
+			expected: []string{
+				"--allow-tool", "shell(awk)",
+				"--allow-tool", "shell(cat)",
+				"--allow-tool", "shell(jq)",
+				"--allow-tool", "shell(sed)",
+			},
+		},
+		{
+			name: "wildcard and non-wildcard forms of same command are deduplicated",
+			tools: map[string]any{
+				"bash": []any{"jq *", "jq"},
+			},
+			// Both normalize to shell(jq); deduplication yields exactly one entry.
+			expected: []string{"--allow-tool", "shell(jq)"},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := engine.computeCopilotToolArguments(tt.tools, tt.safeOutputs, nil, nil)
+			result := engine.computeCopilotToolArguments(tt.tools, tt.safeOutputs, tt.mcpScripts, tt.workflowData)
 
 			if len(result) != len(tt.expected) {
 				t.Errorf("Expected %d arguments, got %d: %v", len(tt.expected), len(result), result)
@@ -500,9 +1233,8 @@ func TestCopilotEngineExecutionStepsWithToolArguments(t *testing.T) {
 	}
 	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
 
-	// GetExecutionSteps only returns the execution step
 	if len(steps) != 1 {
-		t.Fatalf("Expected 1 step (copilot execution), got %d", len(steps))
+		t.Fatalf("Expected 1 execution step, got %d", len(steps))
 	}
 
 	// Check the execution step contains tool arguments
@@ -586,7 +1318,6 @@ func TestCopilotEngineEditToolAddsAllowAllPaths(t *testing.T) {
 			}
 			steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
 
-			// GetExecutionSteps only returns the execution step
 			if len(steps) != 1 {
 				t.Fatalf("Expected 1 step, got %d", len(steps))
 			}
@@ -633,7 +1364,6 @@ func TestCopilotEngineShellEscaping(t *testing.T) {
 	}
 	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
 
-	// GetExecutionSteps only returns the execution step
 	if len(steps) != 1 {
 		t.Fatalf("Expected 1 step, got %d", len(steps))
 	}
@@ -670,7 +1400,7 @@ func TestCopilotEngineShellEscaping(t *testing.T) {
 	}
 }
 
-func TestCopilotEngineInstructionPromptNotEscaped(t *testing.T) {
+func TestCopilotEnginePromptFilePath(t *testing.T) {
 	engine := NewCopilotEngine()
 	workflowData := &WorkflowData{
 		Name: "test-workflow",
@@ -680,7 +1410,6 @@ func TestCopilotEngineInstructionPromptNotEscaped(t *testing.T) {
 	}
 	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
 
-	// GetExecutionSteps only returns the execution step
 	if len(steps) != 1 {
 		t.Fatalf("Expected 1 step, got %d", len(steps))
 	}
@@ -703,21 +1432,19 @@ func TestCopilotEngineInstructionPromptNotEscaped(t *testing.T) {
 		t.Fatalf("Could not find copilot command in step content:\n%s", stepContent)
 	}
 
-	// The $COPILOT_CLI_INSTRUCTION should NOT be wrapped in additional single quotes
-	if strings.Contains(copilotCommand, `'"$COPILOT_CLI_INSTRUCTION"'`) {
-		t.Errorf("$COPILOT_CLI_INSTRUCTION should not be wrapped in single quotes: %s", copilotCommand)
+	if !strings.Contains(copilotCommand, "--prompt-file /tmp/gh-aw/aw-prompts/prompt.txt") {
+		t.Errorf("Expected prompt to be passed via --prompt-file, got: %s", copilotCommand)
 	}
 
-	// The $COPILOT_CLI_INSTRUCTION should remain double-quoted for variable expansion
-	if !strings.Contains(copilotCommand, `"$COPILOT_CLI_INSTRUCTION"`) {
-		t.Errorf("$COPILOT_CLI_INSTRUCTION should remain double-quoted: %s", copilotCommand)
+	if strings.Contains(copilotCommand, "--prompt ") {
+		t.Errorf("Expected no inline --prompt argument expansion, got: %s", copilotCommand)
 	}
 }
 
 func TestCopilotEngineRenderGitHubMCPConfig(t *testing.T) {
 	tests := []struct {
 		name         string
-		githubTool   any
+		githubTool   map[string]any
 		isLast       bool
 		expectedStrs []string
 	}{
@@ -728,9 +1455,9 @@ func TestCopilotEngineRenderGitHubMCPConfig(t *testing.T) {
 			expectedStrs: []string{
 				`"github": {`,
 				`"type": "stdio",`,
-				`"container": "ghcr.io/github/github-mcp-server:v0.30.3"`,
+				`"container": "ghcr.io/github/github-mcp-server:` + string(constants.DefaultGitHubMCPServerVersion) + `"`,
 				`"env": {`,
-				`"GITHUB_PERSONAL_ACCESS_TOKEN": "\${GITHUB_MCP_SERVER_TOKEN}"`,
+				`"GITHUB_PERSONAL_ACCESS_TOKEN": "\\${GITHUB_MCP_SERVER_TOKEN}"`,
 				`},`,
 			},
 		},
@@ -745,20 +1472,20 @@ func TestCopilotEngineRenderGitHubMCPConfig(t *testing.T) {
 				`"type": "stdio",`,
 				`"container": "ghcr.io/github/github-mcp-server:v1.2.3"`,
 				`"env": {`,
-				`"GITHUB_PERSONAL_ACCESS_TOKEN": "\${GITHUB_MCP_SERVER_TOKEN}"`,
+				`"GITHUB_PERSONAL_ACCESS_TOKEN": "\\${GITHUB_MCP_SERVER_TOKEN}"`,
 				`}`,
 			},
 		},
 		{
 			name: "GitHub MCP with allowed tools",
 			githubTool: map[string]any{
-				"allowed": []string{"list_workflows", "get_file_contents"},
+				"allowed": []string{"actions_list", "get_file_contents"},
 			},
 			isLast: true,
 			expectedStrs: []string{
 				`"github": {`,
 				`"type": "stdio",`,
-				`"container": "ghcr.io/github/github-mcp-server:v0.30.3"`,
+				`"container": "ghcr.io/github/github-mcp-server:` + string(constants.DefaultGitHubMCPServerVersion) + `"`,
 				`"env": {`,
 				`}`,
 			},
@@ -811,7 +1538,6 @@ func TestCopilotEngineGitHubToolsShellEscaping(t *testing.T) {
 	}
 	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
 
-	// GetExecutionSteps only returns the execution step
 	if len(steps) != 1 {
 		t.Fatalf("Expected 1 step, got %d", len(steps))
 	}
@@ -971,7 +1697,6 @@ func TestCopilotEngineExecutionStepsWithCacheMemory(t *testing.T) {
 	}
 	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
 
-	// GetExecutionSteps only returns the execution step
 	if len(steps) != 1 {
 		t.Fatalf("Expected 1 step, got %d", len(steps))
 	}
@@ -1011,7 +1736,6 @@ func TestCopilotEngineExecutionStepsWithCustomAddDirArgs(t *testing.T) {
 	}
 	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
 
-	// GetExecutionSteps only returns the execution step
 	if len(steps) != 1 {
 		t.Fatalf("Expected 1 step, got %d", len(steps))
 	}
@@ -1363,129 +2087,845 @@ func TestCopilotEngineSkipInstallationWithCommand(t *testing.T) {
 	if len(steps) != 0 {
 		t.Errorf("Expected 0 installation steps when command is specified, got %d", len(steps))
 	}
+
+	// Test with custom command + firewall - should still install AWF runtime
+	workflowData = &WorkflowData{
+		EngineConfig: &EngineConfig{Command: "/usr/local/bin/custom-copilot"},
+		NetworkPermissions: &NetworkPermissions{
+			Firewall: &FirewallConfig{Enabled: true},
+		},
+	}
+	steps = engine.GetInstallationSteps(workflowData)
+
+	if len(steps) == 0 {
+		t.Fatal("Expected installation steps when firewall is enabled with custom command")
+	}
+
+	installContent := strings.Join([]string(steps[0]), "\n")
+	if !strings.Contains(installContent, "Install AWF binary") {
+		t.Errorf("Expected AWF installation step when firewall is enabled with custom command, got:\n%s", installContent)
+	}
 }
 
-func TestCopilotEnginePluginDiscoveryInSandboxMode(t *testing.T) {
+func TestCopilotEngineInstallationWithCommandAndCopilotSDK(t *testing.T) {
 	engine := NewCopilotEngine()
 
 	tests := []struct {
-		name                    string
-		plugins                 []string
-		networkPermissions      *NetworkPermissions
-		shouldIncludeCopilotDir bool
+		name          string
+		command       string
+		expectedName  string
+		expectedRun   string
+		withFirewall  bool
+		expectedSteps int
 	}{
 		{
-			name:    "plugins with firewall enabled",
-			plugins: []string{"github/auto-agentics"},
-			networkPermissions: &NetworkPermissions{
-				Allowed: []string{"api.github.com"},
-				Firewall: &FirewallConfig{
-					Enabled: true,
-				},
-			},
-			shouldIncludeCopilotDir: true,
+			name:          "node command uses npm sdk install",
+			command:       "node ./agent.js",
+			expectedName:  "name: Install GitHub Copilot SDK (Node.js)",
+			expectedRun:   "npm install --ignore-scripts --no-save @github/copilot-sdk@" + string(constants.DefaultCopilotSDKVersion),
+			expectedSteps: 1,
 		},
 		{
-			name:    "multiple plugins with firewall enabled",
-			plugins: []string{"github/auto-agentics", "github/test-plugin"},
-			networkPermissions: &NetworkPermissions{
-				Allowed: []string{"api.github.com"},
-				Firewall: &FirewallConfig{
-					Enabled: true,
-				},
-			},
-			shouldIncludeCopilotDir: true,
+			name:          "python command uses pip sdk install",
+			command:       "python3 main.py",
+			expectedName:  "name: Install GitHub Copilot SDK (Python)",
+			expectedRun:   "pip install --disable-pip-version-check github-copilot-sdk==" + string(constants.DefaultCopilotSDKVersion),
+			expectedSteps: 1,
 		},
 		{
-			name:    "no plugins with firewall enabled",
-			plugins: []string{},
-			networkPermissions: &NetworkPermissions{
-				Allowed: []string{"api.github.com"},
-				Firewall: &FirewallConfig{
-					Enabled: true,
-				},
-			},
-			shouldIncludeCopilotDir: false,
+			name:          "go command uses go get sdk install",
+			command:       "go run ./cmd/agent",
+			expectedName:  "name: Install GitHub Copilot SDK (Go)",
+			expectedRun:   "go get github.com/github/copilot-sdk/go@v" + string(constants.DefaultCopilotSDKVersion),
+			expectedSteps: 1,
 		},
 		{
-			name:                    "plugins without firewall (non-sandbox mode)",
-			plugins:                 []string{"github/auto-agentics"},
-			networkPermissions:      nil, // No network permissions = firewall disabled
-			shouldIncludeCopilotDir: false,
+			name:          "rust command uses cargo sdk install",
+			command:       "cargo run --bin agent",
+			expectedName:  "name: Install GitHub Copilot SDK (Rust)",
+			expectedRun:   "cargo add github-copilot-sdk@" + string(constants.DefaultCopilotSDKVersion),
+			expectedSteps: 1,
+		},
+		{
+			name:          "dotnet command uses nuget sdk install",
+			command:       "dotnet run --project src/Agent",
+			expectedName:  "name: Install GitHub Copilot SDK (.NET)",
+			expectedRun:   "dotnet add package GitHub.Copilot.SDK --version " + string(constants.DefaultCopilotSDKVersion),
+			expectedSteps: 1,
+		},
+		{
+			name:          "java command uses maven sdk install",
+			command:       "mvn test",
+			expectedName:  "name: Install GitHub Copilot SDK (Java)",
+			expectedRun:   "mvn -q org.apache.maven.plugins:maven-dependency-plugin:3.8.1:get -Dartifact=com.github:copilot-sdk-java:" + string(constants.DefaultCopilotSDKVersion),
+			expectedSteps: 1,
+		},
+		{
+			name:          "runtime manager java command uses java sdk install",
+			command:       "gradle test",
+			expectedName:  "name: Install GitHub Copilot SDK (Java)",
+			expectedRun:   "mvn -q org.apache.maven.plugins:maven-dependency-plugin:3.8.1:get -Dartifact=com.github:copilot-sdk-java:" + string(constants.DefaultCopilotSDKVersion),
+			expectedSteps: 1,
+		},
+		{
+			name:          "unsupported runtime falls back to node sdk install",
+			command:       "bun run agent.ts",
+			expectedName:  "name: Install GitHub Copilot SDK (Node.js)",
+			expectedRun:   "npm install --ignore-scripts --no-save @github/copilot-sdk@" + string(constants.DefaultCopilotSDKVersion),
+			expectedSteps: 1,
+		},
+		{
+			name:          "env wrapper command is detected",
+			command:       "env FOO=bar python script.py",
+			expectedName:  "name: Install GitHub Copilot SDK (Python)",
+			expectedRun:   "pip install --disable-pip-version-check github-copilot-sdk==" + string(constants.DefaultCopilotSDKVersion),
+			expectedSteps: 1,
+		},
+		{
+			name:          "custom command with firewall keeps awf and sdk installs",
+			command:       "python script.py",
+			expectedName:  "name: Install GitHub Copilot SDK (Python)",
+			expectedRun:   "pip install --disable-pip-version-check github-copilot-sdk==" + string(constants.DefaultCopilotSDKVersion),
+			withFirewall:  true,
+			expectedSteps: 2,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			workflowData := &WorkflowData{
-				Name: "test-workflow",
-				PluginInfo: &PluginInfo{
-					Plugins: tt.plugins,
+				EngineConfig: &EngineConfig{
+					Command:    tt.command,
+					CopilotSDK: true,
 				},
-				NetworkPermissions: tt.networkPermissions,
 			}
-			steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
-
-			// GetExecutionSteps only returns the execution step
-			if len(steps) != 1 {
-				t.Fatalf("Expected 1 step, got %d", len(steps))
-			}
-
-			stepContent := strings.Join([]string(steps[0]), "\n")
-
-			// Check for --add-dir /home/runner/.copilot/ in the copilot command
-			hasCopilotDir := strings.Contains(stepContent, "--add-dir /home/runner/.copilot/")
-
-			if tt.shouldIncludeCopilotDir && !hasCopilotDir {
-				t.Errorf("Expected step to contain '--add-dir /home/runner/.copilot/' when plugins are declared in sandbox mode, but it was missing:\n%s", stepContent)
-			}
-
-			if !tt.shouldIncludeCopilotDir && hasCopilotDir {
-				t.Errorf("Expected step to NOT contain '--add-dir /home/runner/.copilot/' when conditions not met, but it was present:\n%s", stepContent)
-			}
-
-			// When plugins are declared in sandbox mode, verify the directory is added after workspace
-			if tt.shouldIncludeCopilotDir {
-				// Check that both workspace and copilot directories are present
-				if !strings.Contains(stepContent, "--add-dir \"${GITHUB_WORKSPACE}\"") {
-					t.Errorf("Expected workspace directory in --add-dir:\n%s", stepContent)
+			if tt.withFirewall {
+				workflowData.NetworkPermissions = &NetworkPermissions{
+					Firewall: &FirewallConfig{Enabled: true},
 				}
+			}
 
-				// Verify the ordering - copilot dir should appear after workspace dir
-				workspaceIdx := strings.Index(stepContent, "--add-dir \"${GITHUB_WORKSPACE}\"")
-				copilotIdx := strings.Index(stepContent, "--add-dir /home/runner/.copilot/")
-				if copilotIdx <= workspaceIdx {
-					t.Errorf("Expected copilot directory to appear after workspace directory in --add-dir flags")
+			steps := engine.GetInstallationSteps(workflowData)
+			if len(steps) != tt.expectedSteps {
+				t.Fatalf("Expected %d installation steps, got %d", tt.expectedSteps, len(steps))
+			}
+
+			sdkStepContent := strings.Join(steps[0], "\n")
+			if !strings.Contains(sdkStepContent, tt.expectedName) {
+				t.Fatalf("Expected SDK install step name %q, got:\n%s", tt.expectedName, sdkStepContent)
+			}
+			if !strings.Contains(sdkStepContent, tt.expectedRun) {
+				t.Fatalf("Expected SDK install command %q, got:\n%s", tt.expectedRun, sdkStepContent)
+			}
+
+			if tt.withFirewall {
+				awfStepContent := strings.Join(steps[1], "\n")
+				if !strings.Contains(awfStepContent, "Install AWF binary") {
+					t.Fatalf("Expected AWF installation step with firewall enabled, got:\n%s", awfStepContent)
 				}
 			}
 		})
 	}
 }
 
-func TestCopilotEnginePluginDiscoveryWithSRT(t *testing.T) {
+// TestCopilotEngineInstallationWithCopilotSDKDriver tests that using copilot-sdk-driver
+// with various language extensions triggers the correct SDK install step.
+func TestCopilotEngineInstallationWithCopilotSDKDriver(t *testing.T) {
 	engine := NewCopilotEngine()
 
-	// Test with SRT enabled (via sandbox config)
+	tests := []struct {
+		name         string
+		driver       string
+		expectedName string
+		expectedRun  string
+	}{
+		{
+			name:         "js driver uses npm sdk install",
+			driver:       "my_driver.cjs",
+			expectedName: "name: Install GitHub Copilot SDK (Node.js)",
+			expectedRun:  "npm install --ignore-scripts --no-save @github/copilot-sdk@" + string(constants.DefaultCopilotSDKVersion),
+		},
+		{
+			name:         "python driver uses pip sdk install",
+			driver:       "my_driver.py",
+			expectedName: "name: Install GitHub Copilot SDK (Python)",
+			expectedRun:  "pip install --disable-pip-version-check github-copilot-sdk==" + string(constants.DefaultCopilotSDKVersion),
+		},
+		{
+			name:         "typescript driver installs ts-node toolchain and sdk",
+			driver:       "my_driver.ts",
+			expectedName: "name: Install GitHub Copilot SDK (TypeScript)",
+			expectedRun:  "npm install --ignore-scripts --no-save @github/copilot-sdk@" + string(constants.DefaultCopilotSDKVersion) + " ts-node typescript",
+		},
+		{
+			name:         "ruby driver uses npm sdk install fallback",
+			driver:       "my_driver.rb",
+			expectedName: "name: Install GitHub Copilot SDK (Node.js)",
+			expectedRun:  "npm install --ignore-scripts --no-save @github/copilot-sdk@" + string(constants.DefaultCopilotSDKVersion),
+		},
+		{
+			name:         "arbitrary command driver uses npm sdk install fallback",
+			driver:       "my-copilot-driver",
+			expectedName: "name: Install GitHub Copilot SDK (Node.js)",
+			expectedRun:  "npm install --ignore-scripts --no-save @github/copilot-sdk@" + string(constants.DefaultCopilotSDKVersion),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			workflowData := &WorkflowData{
+				EngineConfig: &EngineConfig{
+					CopilotSDK: true,
+					Driver:     tt.driver,
+				},
+			}
+
+			steps := engine.GetInstallationSteps(workflowData)
+			if len(steps) != 2 {
+				t.Fatalf("Expected 2 installation steps (Copilot CLI + SDK), got %d", len(steps))
+			}
+
+			sdkStepContent := strings.Join(steps[1], "\n")
+			if !strings.Contains(sdkStepContent, tt.expectedName) {
+				t.Fatalf("Expected SDK install step name %q, got:\n%s", tt.expectedName, sdkStepContent)
+			}
+			if !strings.Contains(sdkStepContent, tt.expectedRun) {
+				t.Fatalf("Expected SDK install command %q, got:\n%s", tt.expectedRun, sdkStepContent)
+			}
+		})
+	}
+}
+
+// TestGenerateCopilotSessionFileCopyStep verifies the generated step copies session state files.
+func TestGenerateCopilotSessionFileCopyStep(t *testing.T) {
+	step := generateCopilotSessionFileCopyStep()
+	content := strings.Join([]string(step), "\n")
+
+	if !strings.Contains(content, "Copy Copilot session state files to logs") {
+		t.Error("Step should have a descriptive name")
+	}
+	if !strings.Contains(content, "always()") {
+		t.Error("Step should run always()")
+	}
+	if !strings.Contains(content, "continue-on-error: true") {
+		t.Error("Step should be marked continue-on-error")
+	}
+	if !strings.Contains(content, "copy_copilot_session_state.sh") {
+		t.Error("Step should invoke copy_copilot_session_state.sh")
+	}
+	if !strings.Contains(content, "${RUNNER_TEMP}/gh-aw/actions/") {
+		t.Error("Step should reference script via ${RUNNER_TEMP}/gh-aw/actions/")
+	}
+}
+
+func TestCopilotEngineEnvOverridesTokenExpression(t *testing.T) {
+	engine := NewCopilotEngine()
+
+	t.Run("engine env overrides default token expression", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			Name: "test-workflow",
+			EngineConfig: &EngineConfig{
+				Env: map[string]string{
+					"COPILOT_GITHUB_TOKEN": "${{ secrets.MY_ORG_COPILOT_TOKEN }}",
+				},
+			},
+		}
+
+		steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+		if len(steps) != 1 {
+			t.Fatalf("Expected 1 step, got %d", len(steps))
+		}
+
+		stepContent := strings.Join([]string(steps[0]), "\n")
+
+		// engine.env override should replace the default token expression
+		if !strings.Contains(stepContent, "COPILOT_GITHUB_TOKEN: ${{ secrets.MY_ORG_COPILOT_TOKEN }}") {
+			t.Errorf("Expected engine.env to override COPILOT_GITHUB_TOKEN, got:\n%s", stepContent)
+		}
+		if strings.Contains(stepContent, "COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}") {
+			t.Errorf("Default COPILOT_GITHUB_TOKEN expression should be replaced by engine.env override, got:\n%s", stepContent)
+		}
+	})
+
+	t.Run("engine env adds extra environment variables", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			Name: "test-workflow",
+			EngineConfig: &EngineConfig{
+				Env: map[string]string{
+					"CUSTOM_VAR": "custom-value",
+				},
+			},
+		}
+
+		steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+		if len(steps) != 1 {
+			t.Fatalf("Expected 1 step, got %d", len(steps))
+		}
+
+		stepContent := strings.Join([]string(steps[0]), "\n")
+
+		if !strings.Contains(stepContent, "CUSTOM_VAR: custom-value") {
+			t.Errorf("Expected engine.env to add CUSTOM_VAR, got:\n%s", stepContent)
+		}
+	})
+}
+
+// TestCopilotEngineBYOKOmitsCopilotGitHubToken verifies that COPILOT_GITHUB_TOKEN is
+// NOT injected into the execution step env when BYOK mode is active
+// (i.e. COPILOT_PROVIDER_BASE_URL is set in engine.env). Forwarding the GitHub identity
+// token to a third-party provider would be a credential leak.
+func TestCopilotEngineBYOKOmitsCopilotGitHubToken(t *testing.T) {
+	engine := NewCopilotEngine()
+
+	t.Run("COPILOT_GITHUB_TOKEN absent when COPILOT_PROVIDER_BASE_URL is set (BYOK)", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			Name: "test-workflow",
+			EngineConfig: &EngineConfig{
+				Env: map[string]string{
+					constants.CopilotProviderBaseURL: "https://api.openai.com/v1",
+					constants.CopilotProviderAPIKey:  "${{ secrets.PROVIDER_API_KEY }}",
+				},
+			},
+		}
+
+		steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+		if len(steps) != 1 {
+			t.Fatalf("Expected 1 step, got %d", len(steps))
+		}
+
+		stepContent := strings.Join([]string(steps[0]), "\n")
+
+		// COPILOT_GITHUB_TOKEN must not appear at all — not even its default expression.
+		if strings.Contains(stepContent, "COPILOT_GITHUB_TOKEN:") {
+			t.Errorf("COPILOT_GITHUB_TOKEN should be absent in BYOK mode, got:\n%s", stepContent)
+		}
+	})
+
+	t.Run("COPILOT_GITHUB_TOKEN absent with COPILOT_PROVIDER_BASE_URL only (no API key)", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			Name: "test-workflow",
+			EngineConfig: &EngineConfig{
+				Env: map[string]string{
+					constants.CopilotProviderBaseURL: "http://localhost:11434/v1",
+				},
+			},
+		}
+
+		steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+		if len(steps) != 1 {
+			t.Fatalf("Expected 1 step, got %d", len(steps))
+		}
+
+		stepContent := strings.Join([]string(steps[0]), "\n")
+
+		if strings.Contains(stepContent, "COPILOT_GITHUB_TOKEN:") {
+			t.Errorf("COPILOT_GITHUB_TOKEN should be absent in BYOK mode (local provider), got:\n%s", stepContent)
+		}
+	})
+
+	t.Run("COPILOT_GITHUB_TOKEN present when COPILOT_PROVIDER_BASE_URL is not set (standard mode)", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			Name:         "test-workflow",
+			EngineConfig: &EngineConfig{},
+		}
+
+		steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+		if len(steps) != 1 {
+			t.Fatalf("Expected 1 step, got %d", len(steps))
+		}
+
+		stepContent := strings.Join([]string(steps[0]), "\n")
+
+		if !strings.Contains(stepContent, "COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}") {
+			t.Errorf("COPILOT_GITHUB_TOKEN should be present in standard (non-BYOK) mode, got:\n%s", stepContent)
+		}
+	})
+
+	t.Run("AWF command omits --exclude-env COPILOT_GITHUB_TOKEN in BYOK mode", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			Name: "test-workflow",
+			EngineConfig: &EngineConfig{
+				Env: map[string]string{
+					constants.CopilotProviderBaseURL: "http://localhost:11434/v1",
+				},
+			},
+			SandboxConfig: &SandboxConfig{
+				Agent: &AgentSandboxConfig{Type: SandboxTypeAWF},
+			},
+		}
+
+		steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+		if len(steps) != 1 {
+			t.Fatalf("Expected 1 step, got %d", len(steps))
+		}
+
+		stepContent := strings.Join([]string(steps[0]), "\n")
+		if strings.Contains(stepContent, "--exclude-env COPILOT_GITHUB_TOKEN") {
+			t.Errorf("AWF command should not exclude COPILOT_GITHUB_TOKEN in BYOK mode, got:\n%s", stepContent)
+		}
+	})
+}
+
+func TestCopilotEngineSetsDummyAPIKey(t *testing.T) {
+	engine := NewCopilotEngine()
+
+	t.Run("COPILOT_API_KEY is set when AWF sandbox is enabled", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			Name:         "test-workflow",
+			EngineConfig: &EngineConfig{ID: "copilot"},
+			SandboxConfig: &SandboxConfig{
+				Agent: &AgentSandboxConfig{Type: SandboxTypeAWF},
+			},
+		}
+
+		steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+		if len(steps) != 1 {
+			t.Fatalf("Expected 1 step, got %d", len(steps))
+		}
+
+		stepContent := strings.Join([]string(steps[0]), "\n")
+
+		// COPILOT_DUMMY_BYOK holds the literal sentinel in the env: block (not *_API_KEY shaped).
+		expectedDummyVar := constants.CopilotBYOKDummyAPIKeyEnvVar + ": " + constants.CopilotBYOKDummyAPIKey
+		if !strings.Contains(stepContent, expectedDummyVar) {
+			t.Errorf("Expected %s to be set in env: block when AWF sandbox is enabled, got:\n%s", constants.CopilotBYOKDummyAPIKeyEnvVar, stepContent)
+		}
+
+		// COPILOT_API_KEY must be exported via shell expansion in the run: script,
+		// NOT as a literal in the env: block (GitHub Actions env: values are not shell-expanded).
+		expectedExport := `export COPILOT_API_KEY="$` + constants.CopilotBYOKDummyAPIKeyEnvVar + `"`
+		if !strings.Contains(stepContent, expectedExport) {
+			t.Errorf("Expected run: script to contain %q for correct shell expansion, got:\n%s", expectedExport, stepContent)
+		}
+
+		// Sanity-check: COPILOT_API_KEY must NOT appear in the env: block as a key.
+		// That would put a token-shaped literal next to an *_API_KEY key.
+		if strings.Contains(stepContent, "          COPILOT_API_KEY:") {
+			t.Errorf("COPILOT_API_KEY must not appear as an env: key; got:\n%s", stepContent)
+		}
+
+		if !strings.Contains(stepContent, "AWF_REFLECT_ENABLED: 1") {
+			t.Errorf("Expected AWF_REFLECT_ENABLED to be set when AWF sandbox is enabled, got:\n%s", stepContent)
+		}
+	})
+
+	t.Run("COPILOT_API_KEY is NOT set when sandbox.agent: false", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			Name:         "test-workflow",
+			EngineConfig: &EngineConfig{ID: "copilot"},
+			SandboxConfig: &SandboxConfig{
+				Agent: &AgentSandboxConfig{Disabled: true},
+			},
+		}
+
+		steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+		if len(steps) != 1 {
+			t.Fatalf("Expected 1 step, got %d", len(steps))
+		}
+
+		stepContent := strings.Join([]string(steps[0]), "\n")
+		if strings.Contains(stepContent, "COPILOT_API_KEY") {
+			t.Errorf("Expected COPILOT_API_KEY to be absent when sandbox.agent: false, got:\n%s", stepContent)
+		}
+		if strings.Contains(stepContent, constants.CopilotBYOKDummyAPIKeyEnvVar) {
+			t.Errorf("Expected %s to be absent when sandbox.agent: false, got:\n%s", constants.CopilotBYOKDummyAPIKeyEnvVar, stepContent)
+		}
+		if strings.Contains(stepContent, "AWF_REFLECT_ENABLED") {
+			t.Errorf("Expected AWF_REFLECT_ENABLED to be absent when sandbox.agent: false, got:\n%s", stepContent)
+		}
+	})
+}
+
+func TestCopilotEngineHarnessScript(t *testing.T) {
+	engine := NewCopilotEngine()
+
+	t.Run("GetHarnessScriptName returns copilot_harness.cjs", func(t *testing.T) {
+		if engine.GetHarnessScriptName() != "copilot_harness.cjs" {
+			t.Errorf("Expected 'copilot_harness.cjs', got '%s'", engine.GetHarnessScriptName())
+		}
+	})
+
+	t.Run("Execution step uses driver in non-sandbox mode", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			Name:         "test-workflow",
+			EngineConfig: &EngineConfig{ID: "copilot"},
+			Tools:        make(map[string]any),
+			SafeOutputs:  nil,
+		}
+
+		steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/agent-stdio.log")
+		if len(steps) == 0 {
+			t.Fatal("Expected at least one step")
+		}
+
+		stepContent := strings.Join([]string(steps[0]), "\n")
+
+		// The driver should be used in the command
+		if !strings.Contains(stepContent, "copilot_harness.cjs") {
+			t.Errorf("Expected copilot_harness.cjs in execution step, got:\n%s", stepContent)
+		}
+		if !strings.Contains(stepContent, nodeRuntimeResolutionCommand) {
+			t.Errorf("Expected runtime node resolution logic in execution step, got:\n%s", stepContent)
+		}
+
+		// Driver should appear before the copilot args
+		driverIdx := strings.Index(stepContent, "copilot_harness.cjs")
+		promptIdx := strings.Index(stepContent, "--prompt")
+		if driverIdx == -1 || promptIdx == -1 {
+			t.Fatal("Could not find both copilot_harness.cjs and --prompt in step")
+		}
+		if driverIdx > promptIdx {
+			t.Error("Expected copilot_harness.cjs to appear before --prompt")
+		}
+	})
+
+	t.Run("Execution step uses configured custom driver instead of built-in", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			Name: "test-workflow",
+			EngineConfig: &EngineConfig{
+				ID:            "copilot",
+				HarnessScript: "custom_copilot_harness.cjs",
+			},
+			Tools: make(map[string]any),
+		}
+
+		steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/agent-stdio.log")
+		if len(steps) == 0 {
+			t.Fatal("Expected at least one step")
+		}
+
+		stepContent := strings.Join([]string(steps[0]), "\n")
+
+		if !strings.Contains(stepContent, "custom_copilot_harness.cjs") {
+			t.Errorf("Expected custom driver in execution step, got:\n%s", stepContent)
+		}
+		if strings.Contains(stepContent, "actions/copilot_harness.cjs") {
+			t.Errorf("Expected built-in driver to be replaced, got:\n%s", stepContent)
+		}
+	})
+
+	t.Run("CopilotEngine implements HarnessProvider interface", func(t *testing.T) {
+		var _ HarnessProvider = engine
+	})
+
+	t.Run("Execution serializes engine.command into shell script", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			Name: "test-workflow",
+			EngineConfig: &EngineConfig{
+				ID:      "copilot",
+				Command: `bash -lc 'echo custom command'`,
+			},
+			Tools: make(map[string]any),
+		}
+
+		steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/agent-stdio.log")
+		if len(steps) == 0 {
+			t.Fatal("Expected at least one step")
+		}
+
+		stepContent := strings.Join([]string(steps[0]), "\n")
+
+		if !strings.Contains(stepContent, "copilot_harness.cjs /tmp/gh-aw/engine-command.sh") {
+			t.Errorf("Expected driver to run serialized engine command script, got:\n%s", stepContent)
+		}
+		if !strings.Contains(stepContent, "cat > /tmp/gh-aw/engine-command.sh <<'GH_AW_ENGINE_COMMAND_EOF'") {
+			t.Errorf("Expected step to serialize engine.command into script via heredoc, got:\n%s", stepContent)
+		}
+		if !strings.Contains(stepContent, "GH_AW_ENGINE_COMMAND_EOF") {
+			t.Errorf("Expected step to include heredoc delimiter for script serialization, got:\n%s", stepContent)
+		}
+		if !strings.Contains(stepContent, `sudo chown -R "$(id -u):$(id -g)" "$HOME/.copilot"`) {
+			t.Errorf("Expected step to fix ownership for $HOME/.copilot in custom engine.command mode, got:\n%s", stepContent)
+		}
+	})
+}
+
+func TestCopilotEngineNoAskUser(t *testing.T) {
+	engine := NewCopilotEngine()
+
+	tests := []struct {
+		name         string
+		engineConfig *EngineConfig
+		safeOutputs  *SafeOutputsConfig
+		expectNoAsk  bool
+		description  string
+	}{
+		{
+			name:         "default version emits --no-ask-user for agent job",
+			engineConfig: nil,
+			safeOutputs:  &SafeOutputsConfig{},
+			expectNoAsk:  true,
+			description:  "default version is >= 1.0.19",
+		},
+		{
+			name:         "latest version emits --no-ask-user for agent job",
+			engineConfig: &EngineConfig{Version: "latest"},
+			safeOutputs:  &SafeOutputsConfig{},
+			expectNoAsk:  true,
+			description:  "latest always supports --no-ask-user",
+		},
+		{
+			name:         "version 1.0.19 emits --no-ask-user",
+			engineConfig: &EngineConfig{Version: "1.0.19"},
+			safeOutputs:  &SafeOutputsConfig{},
+			expectNoAsk:  true,
+			description:  "1.0.19 is the minimum supported version",
+		},
+		{
+			name:         "version 1.0.20 emits --no-ask-user",
+			engineConfig: &EngineConfig{Version: "1.0.20"},
+			safeOutputs:  &SafeOutputsConfig{},
+			expectNoAsk:  true,
+			description:  "1.0.20 > 1.0.19",
+		},
+		{
+			name:         "version 1.0.18 does not emit --no-ask-user",
+			engineConfig: &EngineConfig{Version: "1.0.18"},
+			safeOutputs:  &SafeOutputsConfig{},
+			expectNoAsk:  false,
+			description:  "1.0.18 < 1.0.19",
+		},
+		{
+			name:         "version 1.0.0 does not emit --no-ask-user",
+			engineConfig: &EngineConfig{Version: "1.0.0"},
+			safeOutputs:  &SafeOutputsConfig{},
+			expectNoAsk:  false,
+			description:  "1.0.0 < 1.0.19",
+		},
+		{
+			name:         "detection job emits --no-ask-user with default version",
+			engineConfig: nil,
+			safeOutputs:  nil, // nil SafeOutputs = detection job
+			expectNoAsk:  true,
+			description:  "--no-ask-user is emitted for both agent and detection jobs",
+		},
+		{
+			name:         "detection job with old version does not emit --no-ask-user",
+			engineConfig: &EngineConfig{Version: "1.0.18"},
+			safeOutputs:  nil,
+			expectNoAsk:  false,
+			description:  "detection job with old version still respects version gate",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			workflowData := &WorkflowData{
+				Name:         "test-workflow",
+				EngineConfig: tt.engineConfig,
+				SafeOutputs:  tt.safeOutputs,
+			}
+
+			steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/agent-stdio.log")
+			if len(steps) == 0 {
+				t.Fatal("Expected at least one step")
+			}
+
+			stepContent := strings.Join([]string(steps[0]), "\n")
+			hasNoAsk := strings.Contains(stepContent, "--no-ask-user")
+
+			if tt.expectNoAsk && !hasNoAsk {
+				t.Errorf("%s: expected --no-ask-user in step, got:\n%s", tt.description, stepContent)
+			}
+			if !tt.expectNoAsk && hasNoAsk {
+				t.Errorf("%s: expected --no-ask-user NOT in step, got:\n%s", tt.description, stepContent)
+			}
+		})
+	}
+}
+
+func TestBuildEngineCommandScriptSetup(t *testing.T) {
+	setup := buildEngineCommandScriptSetup("/usr/local/bin/custom-copilot")
+
+	if !strings.Contains(setup, "umask 0177") {
+		t.Fatalf("Expected restrictive umask in script setup, got:\n%s", setup)
+	}
+	if !strings.Contains(setup, "chmod 700 /tmp/gh-aw/engine-command.sh") {
+		t.Fatalf("Expected owner-only execute permissions, got:\n%s", setup)
+	}
+	if !strings.Contains(setup, "cat > /tmp/gh-aw/engine-command.sh <<'GH_AW_ENGINE_COMMAND_EOF'") {
+		t.Fatalf("Expected heredoc-based script materialization, got:\n%s", setup)
+	}
+	if !strings.Contains(setup, "set -eo pipefail") {
+		t.Fatalf("Expected script strict mode without -u, got:\n%s", setup)
+	}
+	if strings.Contains(setup, "set -euo pipefail") {
+		t.Fatalf("Expected script strict mode to drop -u, got:\n%s", setup)
+	}
+	if !strings.Contains(setup, "set +o histexpand") {
+		t.Fatalf("Expected histexpand disabled in engine command script, got:\n%s", setup)
+	}
+	if !strings.Contains(setup, `/usr/local/bin/custom-copilot "$@"`) {
+		t.Fatalf("Expected custom command to forward driver args, got:\n%s", setup)
+	}
+}
+
+func TestCopilotSupportsNoAskUser(t *testing.T) {
+	defaultSupported := semverutil.Compare(
+		string(constants.DefaultCopilotVersion),
+		string(constants.CopilotNoAskUserMinVersion),
+	) >= 0
+
+	tests := []struct {
+		name         string
+		engineConfig *EngineConfig
+		expected     bool
+	}{
+		{
+			name:         "nil config uses default version gate",
+			engineConfig: nil,
+			expected:     defaultSupported,
+		},
+		{
+			name:         "empty version uses default version gate",
+			engineConfig: &EngineConfig{},
+			expected:     defaultSupported,
+		},
+		{
+			name:         "latest is always supported",
+			engineConfig: &EngineConfig{Version: "latest"},
+			expected:     true,
+		},
+		{
+			name:         "LATEST (uppercase) is always supported",
+			engineConfig: &EngineConfig{Version: "LATEST"},
+			expected:     true,
+		},
+		{
+			name:         "exact minimum version 1.0.19 is supported",
+			engineConfig: &EngineConfig{Version: "1.0.19"},
+			expected:     true,
+		},
+		{
+			name:         "version with v-prefix v1.0.19 is supported",
+			engineConfig: &EngineConfig{Version: "v1.0.19"},
+			expected:     true,
+		},
+		{
+			name:         "version above minimum 1.0.20 is supported",
+			engineConfig: &EngineConfig{Version: "1.0.20"},
+			expected:     true,
+		},
+		{
+			name:         "version below minimum 1.0.18 is not supported",
+			engineConfig: &EngineConfig{Version: "1.0.18"},
+			expected:     false,
+		},
+		{
+			name:         "version 1.0.0 is not supported",
+			engineConfig: &EngineConfig{Version: "1.0.0"},
+			expected:     false,
+		},
+		{
+			name:         "non-semver branch name returns false (conservative)",
+			engineConfig: &EngineConfig{Version: "main"},
+			expected:     false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := copilotSupportsNoAskUser(tt.engineConfig)
+			if result != tt.expected {
+				t.Errorf("copilotSupportsNoAskUser(%v) = %v, want %v", tt.engineConfig, result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestSanitizeCopilotShellCommand(t *testing.T) {
+	tests := []struct {
+		name            string
+		input           string
+		expectedOutput  string
+		expectedChanged bool
+	}{
+		{
+			name:            "no single quotes - unchanged",
+			input:           "jq . /tmp/file.json",
+			expectedOutput:  "jq . /tmp/file.json",
+			expectedChanged: false,
+		},
+		{
+			name:            "single-quoted jq filter - truncated to prefix",
+			input:           "jq '.data[] | {id, billing}' /tmp/file.json",
+			expectedOutput:  "jq",
+			expectedChanged: true,
+		},
+		{
+			name:            "single-quoted jq array filter - truncated to prefix",
+			input:           "jq '[.data[] | keys] | add | unique' /tmp/file.json",
+			expectedOutput:  "jq",
+			expectedChanged: true,
+		},
+		{
+			name:            "plain command without quotes - unchanged",
+			input:           "cat /tmp/file.json",
+			expectedOutput:  "cat /tmp/file.json",
+			expectedChanged: false,
+		},
+		{
+			name:            "empty string - unchanged",
+			input:           "",
+			expectedOutput:  "",
+			expectedChanged: false,
+		},
+		{
+			name:            "single quote at start - empty prefix",
+			input:           "'quoted from start'",
+			expectedOutput:  "",
+			expectedChanged: true,
+		},
+		{
+			name:            "trailing whitespace trimmed after truncation",
+			input:           "grep  '.pattern'",
+			expectedOutput:  "grep",
+			expectedChanged: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			output, changed := sanitizeCopilotShellCommand(tt.input)
+			if output != tt.expectedOutput {
+				t.Errorf("sanitizeCopilotShellCommand(%q) output = %q, want %q", tt.input, output, tt.expectedOutput)
+			}
+			if changed != tt.expectedChanged {
+				t.Errorf("sanitizeCopilotShellCommand(%q) changed = %v, want %v", tt.input, changed, tt.expectedChanged)
+			}
+		})
+	}
+}
+
+func TestCopilotEngineLLMProviderAnthropicAutoBYOK(t *testing.T) {
+	engine := NewCopilotEngine()
 	workflowData := &WorkflowData{
 		Name: "test-workflow",
-		PluginInfo: &PluginInfo{
-			Plugins: []string{"github/auto-agentics"},
+		EngineConfig: &EngineConfig{
+			LLMProvider: "anthropic",
 		},
-		SandboxConfig: &SandboxConfig{
-			Type: "sandbox-runtime",
+		NetworkPermissions: &NetworkPermissions{
+			Firewall: &FirewallConfig{Enabled: true},
 		},
 	}
+
 	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
-
-	// GetExecutionSteps only returns the execution step
 	if len(steps) != 1 {
-		t.Fatalf("Expected 1 step, got %d", len(steps))
+		t.Fatalf("Expected 1 execution step, got %d", len(steps))
 	}
-
 	stepContent := strings.Join([]string(steps[0]), "\n")
 
-	// Should include --add-dir /home/runner/.copilot/ when SRT is enabled with plugins
-	if !strings.Contains(stepContent, "--add-dir /home/runner/.copilot/") {
-		t.Errorf("Expected step to contain '--add-dir /home/runner/.copilot/' when plugins are declared with SRT enabled, but it was missing:\n%s", stepContent)
+	if !strings.Contains(stepContent, "GH_AW_LLM_PROVIDER: anthropic") {
+		t.Errorf("Expected GH_AW_LLM_PROVIDER override, got:\n%s", stepContent)
+	}
+	if !strings.Contains(stepContent, "COPILOT_PROVIDER_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}") {
+		t.Errorf("Expected COPILOT_PROVIDER_API_KEY derived from Anthropic secret, got:\n%s", stepContent)
+	}
+	expectedBaseURL := "COPILOT_PROVIDER_BASE_URL: http://host.docker.internal:" + strconv.Itoa(constants.ClaudeLLMGatewayPort)
+	if !strings.Contains(stepContent, expectedBaseURL) {
+		t.Errorf("Expected COPILOT_PROVIDER_BASE_URL for anthropic gateway, got:\n%s", stepContent)
+	}
+	if strings.Contains(stepContent, "COPILOT_GITHUB_TOKEN:") {
+		t.Errorf("COPILOT_GITHUB_TOKEN should be omitted in auto-BYOK mode, got:\n%s", stepContent)
 	}
 }

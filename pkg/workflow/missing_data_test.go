@@ -102,8 +102,8 @@ func TestMissingDataSafeOutput(t *testing.T) {
 				if safeOutputs.MissingData == nil {
 					t.Error("Expected MissingData config to be present, but it was nil")
 				} else {
-					if safeOutputs.MissingData.Max != tt.expectMax {
-						t.Errorf("Expected Max=%d, got Max=%d", tt.expectMax, safeOutputs.MissingData.Max)
+					if templatableIntValue(safeOutputs.MissingData.Max) != tt.expectMax {
+						t.Errorf("Expected Max=%d, got Max=%v", tt.expectMax, safeOutputs.MissingData.Max)
 					}
 				}
 			} else {
@@ -121,7 +121,7 @@ func TestMissingDataConfigParsing(t *testing.T) {
 		configData   map[string]any
 		expectNil    bool
 		expectMax    int
-		expectIssue  bool
+		expectIssue  *string
 		expectTitle  string
 		expectLabels []string
 	}{
@@ -132,7 +132,7 @@ func TestMissingDataConfigParsing(t *testing.T) {
 			},
 			expectNil:    false,
 			expectMax:    0,
-			expectIssue:  true,
+			expectIssue:  strPtr("false"),
 			expectTitle:  "[missing data]",
 			expectLabels: []string{},
 		},
@@ -145,7 +145,20 @@ func TestMissingDataConfigParsing(t *testing.T) {
 			},
 			expectNil:    false,
 			expectMax:    0,
-			expectIssue:  false,
+			expectIssue:  strPtr("false"),
+			expectTitle:  "[missing data]",
+			expectLabels: []string{},
+		},
+		{
+			name: "Config with create-issue as expression",
+			configData: map[string]any{
+				"missing-data": map[string]any{
+					"create-issue": "${{ inputs.create-missing-data-issue }}",
+				},
+			},
+			expectNil:    false,
+			expectMax:    0,
+			expectIssue:  strPtr("${{ inputs.create-missing-data-issue }}"),
 			expectTitle:  "[missing data]",
 			expectLabels: []string{},
 		},
@@ -160,7 +173,7 @@ func TestMissingDataConfigParsing(t *testing.T) {
 			},
 			expectNil:    false,
 			expectMax:    10,
-			expectIssue:  true,
+			expectIssue:  strPtr("false"),
 			expectTitle:  "[data needed]",
 			expectLabels: []string{"data", "blocked"},
 		},
@@ -171,7 +184,7 @@ func TestMissingDataConfigParsing(t *testing.T) {
 			},
 			expectNil:    true,
 			expectMax:    0,
-			expectIssue:  false,
+			expectIssue:  nil,
 			expectTitle:  "",
 			expectLabels: nil,
 		},
@@ -193,12 +206,20 @@ func TestMissingDataConfigParsing(t *testing.T) {
 				t.Fatal("Expected non-nil config, but got nil")
 			}
 
-			if config.Max != tt.expectMax {
-				t.Errorf("Expected Max=%d, got Max=%d", tt.expectMax, config.Max)
+			if templatableIntValue(config.Max) != tt.expectMax {
+				t.Errorf("Expected Max=%d, got Max=%v", tt.expectMax, config.Max)
 			}
 
-			if config.CreateIssue != tt.expectIssue {
-				t.Errorf("Expected CreateIssue=%v, got CreateIssue=%v", tt.expectIssue, config.CreateIssue)
+			if tt.expectIssue == nil {
+				if config.CreateIssue != nil {
+					t.Errorf("Expected CreateIssue=nil, got CreateIssue=%q", *config.CreateIssue)
+				}
+			} else {
+				if config.CreateIssue == nil {
+					t.Errorf("Expected CreateIssue=%q, got CreateIssue=nil", *tt.expectIssue)
+				} else if *config.CreateIssue != *tt.expectIssue {
+					t.Errorf("Expected CreateIssue=%q, got CreateIssue=%q", *tt.expectIssue, *config.CreateIssue)
+				}
 			}
 
 			if config.TitlePrefix != tt.expectTitle {
@@ -207,82 +228,6 @@ func TestMissingDataConfigParsing(t *testing.T) {
 
 			if len(config.Labels) != len(tt.expectLabels) {
 				t.Errorf("Expected %d labels, got %d", len(tt.expectLabels), len(config.Labels))
-			}
-		})
-	}
-}
-
-func TestBuildCreateOutputMissingDataJob(t *testing.T) {
-	tests := []struct {
-		name      string
-		config    *MissingDataConfig
-		expectErr bool
-	}{
-		{
-			name: "Basic config without issue creation",
-			config: &MissingDataConfig{
-				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: 0},
-				CreateIssue:          false,
-				TitlePrefix:          "[missing data]",
-				Labels:               []string{},
-			},
-			expectErr: false,
-		},
-		{
-			name: "Config with issue creation",
-			config: &MissingDataConfig{
-				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: 5},
-				CreateIssue:          true,
-				TitlePrefix:          "[data needed]",
-				Labels:               []string{"data", "blocked"},
-			},
-			expectErr: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			compiler := NewCompiler()
-
-			data := &WorkflowData{
-				Name:   "Test Workflow",
-				Source: "test.md",
-				SafeOutputs: &SafeOutputsConfig{
-					MissingData: tt.config,
-				},
-			}
-
-			job, err := compiler.buildCreateOutputMissingDataJob(data, "agent")
-
-			if tt.expectErr {
-				if err == nil {
-					t.Error("Expected error but got nil")
-				}
-				return
-			}
-
-			if err != nil {
-				t.Errorf("Unexpected error: %v", err)
-				return
-			}
-
-			if job == nil {
-				t.Fatal("Expected job but got nil")
-			}
-
-			// Verify job name
-			if job.Name != "missing_data" {
-				t.Errorf("Expected job name 'missing_data', got %q", job.Name)
-			}
-
-			// Verify depends on agent job
-			if len(job.Needs) != 1 || job.Needs[0] != "agent" {
-				t.Errorf("Expected job to depend on 'agent', got %v", job.Needs)
-			}
-
-			// Verify condition contains missing_data type check
-			if job.If == "" {
-				t.Error("Expected job condition but got empty string")
 			}
 		})
 	}

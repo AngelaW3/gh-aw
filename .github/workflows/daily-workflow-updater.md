@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🔧"
 name: Daily Workflow Updater
 description: Automatically updates GitHub Actions versions and creates a PR if changes are detected
 on:
@@ -12,14 +14,18 @@ permissions:
   pull-requests: read
   issues: read
 
+  copilot-requests: write
 tracker-id: daily-workflow-updater
-engine: copilot
+engine:
+  id: copilot
+  copilot-sdk: true
 strict: true
 
 network:
   allowed:
     - defaults
     - github
+    - go
 
 safe-outputs:
   create-pull-request:
@@ -27,16 +33,19 @@ safe-outputs:
     title-prefix: "[actions] "
     labels: [dependencies, automation]
     draft: false
+    protected-files: allowed
 
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets: [default]
   bash: true
 
 timeout-minutes: 15
 
 imports:
-  - shared/mood.md
+  - shared/otlp.md
 ---
 
 {{#runtime-import? .github/shared-instructions.md}}
@@ -118,15 +127,20 @@ If `.github/aw/actions-lock.json` has changes:
 
 **PR Body Template**:
 ```markdown
-## GitHub Actions Updates - [Date]
+### GitHub Actions Updates - [Date]
 
 This PR updates GitHub Actions versions in `.github/aw/actions-lock.json` to their latest compatible releases.
+
+<details>
+<summary>📦 Actions Updated (full list)</summary>
 
 ### Actions Updated
 
 [List each action that was updated with before/after versions, e.g.:]
 - `actions/checkout`: v4 → v5
 - `actions/setup-node`: v5 → v6
+
+</details>
 
 ### Summary
 
@@ -197,3 +211,5 @@ git status
 - Process handles edge cases gracefully
 
 Good luck keeping our GitHub Actions up to date!
+
+{{#runtime-import shared/noop-reminder.md}}

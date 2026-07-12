@@ -5,6 +5,7 @@ package workflow
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -229,7 +230,7 @@ This is a test workflow.
 	}
 
 	// Compile the workflow
-	compiler := NewCompilerWithVersion("v1.0.0")
+	compiler := NewCompiler(WithVersion("v1.0.0"))
 	err := compiler.CompileWorkflow(testFile)
 	if err != nil {
 		t.Fatalf("Unexpected error compiling workflow: %v", err)
@@ -254,9 +255,9 @@ This is a test workflow.
 	}
 
 	expectedDisclaimer := []string{
-		"# To update this file, edit the corresponding .md file and run:",
+		"# To update this file, edit",
 		"#   gh aw compile",
-		"# For more information: https://github.com/github/gh-aw/blob/main/.github/aw/github-agentic-workflows.md",
+		"# For more information: https://github.github.com/gh-aw/introduction/overview/",
 	}
 
 	for _, line := range expectedDisclaimer {
@@ -272,7 +273,7 @@ This is a test workflow.
 	}
 
 	// Check that the first 4 lines are comment lines (disclaimer)
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		if !strings.HasPrefix(lines[i], "#") {
 			t.Errorf("Line %d should be a comment (disclaimer), but got: %s", i+1, lines[i])
 		}
@@ -291,6 +292,16 @@ This is a test workflow.
 	// Check that the first content line starts the actual workflow with name:
 	if !strings.HasPrefix(firstContentLine, "name:") {
 		t.Errorf("First non-comment line should start with 'name:', but got: %s", firstContentLine)
+	}
+
+	quotedTopLevelOn := regexp.MustCompile(`(?m)^"on":(?:\s|$)`)
+	unquotedTopLevelOn := regexp.MustCompile(`(?m)^on:(?:\s|$)`)
+
+	if quotedTopLevelOn.MatchString(lockContent) {
+		t.Errorf("Expected top-level on key to be unquoted, but found quoted form in generated YAML:\n%s", lockContent)
+	}
+	if !unquotedTopLevelOn.MatchString(lockContent) {
+		t.Errorf("Expected generated YAML to contain unquoted top-level on key, but it did not:\n%s", lockContent)
 	}
 }
 
@@ -619,7 +630,7 @@ This is a test workflow to verify description field rendering.
 				}
 
 				// Verify description comes after standard header and before workflow content
-				headerEndPattern := "# For more information: https://github.com/github/gh-aw/blob/main/.github/aw/github-agentic-workflows.md"
+				headerEndPattern := "# For more information: https://github.github.com/gh-aw/introduction/overview/"
 				workflowStartPattern := `name: "`
 
 				headerPos := strings.Index(lockContent, headerEndPattern)
@@ -646,81 +657,6 @@ This is a test workflow to verify description field rendering.
 
 			// Clean up generated lock file
 			os.Remove(lockFile)
-		})
-	}
-}
-
-func TestGenerateJobName(t *testing.T) {
-	compiler := NewCompiler()
-
-	tests := []struct {
-		name         string
-		workflowName string
-		expected     string
-	}{
-		{
-			name:         "simple name",
-			workflowName: "Test Workflow",
-			expected:     "test-workflow",
-		},
-		{
-			name:         "name with special characters",
-			workflowName: "The Linter Maniac",
-			expected:     "the-linter-maniac",
-		},
-		{
-			name:         "name with colon",
-			workflowName: "Playground: Everything Echo Test",
-			expected:     "playground-everything-echo-test",
-		},
-		{
-			name:         "name with parentheses",
-			workflowName: "Daily Plan (Automatic)",
-			expected:     "daily-plan-automatic",
-		},
-		{
-			name:         "name with slashes",
-			workflowName: "CI/CD Pipeline",
-			expected:     "ci-cd-pipeline",
-		},
-		{
-			name:         "name with quotes",
-			workflowName: "Test \"Production\" System",
-			expected:     "test-production-system",
-		},
-		{
-			name:         "name with multiple spaces",
-			workflowName: "Multiple   Spaces   Test",
-			expected:     "multiple-spaces-test",
-		},
-		{
-			name:         "single word",
-			workflowName: "Build",
-			expected:     "build",
-		},
-		{
-			name:         "empty string",
-			workflowName: "",
-			expected:     "workflow-",
-		},
-		{
-			name:         "starts with number",
-			workflowName: "2024 Release",
-			expected:     "workflow-2024-release",
-		},
-		{
-			name:         "name with @ symbol",
-			workflowName: "@mergefest - Merge Parent Branch Changes",
-			expected:     "mergefest-merge-parent-branch-changes",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := compiler.generateJobName(tt.workflowName)
-			if result != tt.expected {
-				t.Errorf("generateJobName(%q) = %q, expected %q", tt.workflowName, result, tt.expected)
-			}
 		})
 	}
 }

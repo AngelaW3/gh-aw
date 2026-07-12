@@ -14,7 +14,7 @@ This implementation adds a Golang base parser for firewall logs that mirrors the
 
 ### 1. `pkg/cli/firewall_log.go` (396 lines)
 Core parser implementation with:
-- Comprehensive package documentation
+- Package documentation
 - Field-for-field parity with JavaScript parser
 - Same validation rules and regex patterns
 - Request classification logic (allowed/denied)
@@ -68,14 +68,14 @@ Firewall logs use a space-separated format with 10 fields:
 
 ```text
 timestamp client_ip:port domain dest_ip:port proto method status decision url user_agent
-```text
+```
 
 ### Example Log Entries
 
 ```text
 1761332530.474 172.30.0.20:35288 api.enterprise.githubcopilot.com:443 140.82.112.22:443 1.1 CONNECT 200 TCP_TUNNEL:HIER_DIRECT api.enterprise.githubcopilot.com:443 "-"
 1761332531.123 172.30.0.20:35289 blocked.example.com:443 140.82.112.23:443 1.1 CONNECT 403 NONE_NONE:HIER_NONE blocked.example.com:443 "-"
-```text
+```
 
 ### Field Descriptions
 
@@ -136,7 +136,7 @@ Allowed Domains:
 Blocked Domains:
   ✗ blocked-domain.example.com:443 (2 requests)
   ✗ blocked.malicious.site:443 (1 requests)
-```text
+```
 
 ### JSON Output
 
@@ -175,7 +175,7 @@ Blocked Domains:
     }
   }
 }
-```text
+```
 
 ## Integration Points
 
@@ -200,7 +200,7 @@ The `audit` command now automatically:
 
 - **Minimal overhead:** Parser only runs when firewall logs are present
 - **Efficient parsing:** Single-pass scanning with buffered I/O
-- **Smart caching:** Results cached in `run_summary.json`
+- **Result caching:** Results cached in `run_summary.json`
 - **Concurrent processing:** Runs are processed in parallel
 
 ## Testing
@@ -210,17 +210,17 @@ The `audit` command now automatically:
 make test-unit
 # or
 go test ./pkg/cli -run "Firewall|IsRequest"
-```text
+```
 
 ### Integration Tests (2 total)
 ```bash
 go test ./pkg/cli -run TestFirewallLogIntegration
-```text
+```
 
 ### All Tests
 ```bash
 make agent-finish
-```text
+```
 
 ## Validation Results
 
@@ -254,7 +254,7 @@ make agent-finish
 
 ## Documentation
 
-- ✓ Comprehensive package documentation in `firewall_log.go`
+- ✓ Package documentation in `firewall_log.go`
 - ✓ Field mapping and validation rules documented
 - ✓ Input format specification with examples
 - ✓ Output examples for console and JSON

@@ -144,6 +144,44 @@ func TestReplaceSecretsWithEnvVars(t *testing.T) {
 	}
 }
 
+func TestReplaceSecretsWithBashVars(t *testing.T) {
+	tests := []struct {
+		name     string
+		value    string
+		expected string
+	}{
+		{
+			name:     "Replace single secret",
+			value:    "${{ secrets.SENTRY_ACCESS_TOKEN }}",
+			expected: "${SENTRY_ACCESS_TOKEN}",
+		},
+		{
+			name:     "Replace secret with default",
+			value:    "${{ secrets.DD_SITE || 'datadoghq.com' }}",
+			expected: "${DD_SITE}",
+		},
+		{
+			name:     "Replace in Bearer token",
+			value:    "Bearer ${{ secrets.TOKEN }}",
+			expected: "Bearer ${TOKEN}",
+		},
+		{
+			name:     "No replacement needed",
+			value:    "static-value",
+			expected: "static-value",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := ReplaceSecretsWithBashVars(tt.value)
+			if result != tt.expected {
+				t.Errorf("Expected %q, got %q", tt.expected, result)
+			}
+		})
+	}
+}
+
 func TestRenderSharedMCPConfig_HTTPWithHeaderSecrets(t *testing.T) {
 	toolConfig := map[string]any{
 		"type": "http",
@@ -173,9 +211,9 @@ func TestRenderSharedMCPConfig_HTTPWithHeaderSecrets(t *testing.T) {
 	// Check that headers use env var references instead of secret expressions
 	expectedHeaderChecks := []string{
 		`"headers": {`,
-		`"DD_API_KEY": "\${DD_API_KEY}"`,
-		`"DD_APPLICATION_KEY": "\${DD_APPLICATION_KEY}"`,
-		`"DD_SITE": "\${DD_SITE}"`,
+		`"DD_API_KEY": "\\${DD_API_KEY}"`,
+		`"DD_APPLICATION_KEY": "\\${DD_APPLICATION_KEY}"`,
+		`"DD_SITE": "\\${DD_SITE}"`,
 	}
 
 	for _, expected := range expectedHeaderChecks {
@@ -187,9 +225,9 @@ func TestRenderSharedMCPConfig_HTTPWithHeaderSecrets(t *testing.T) {
 	// Check that env passthrough section is present
 	expectedEnvChecks := []string{
 		`"env": {`,
-		`"DD_API_KEY": "\${DD_API_KEY}"`,
-		`"DD_APPLICATION_KEY": "\${DD_APPLICATION_KEY}"`,
-		`"DD_SITE": "\${DD_SITE}"`,
+		`"DD_API_KEY": "\\${DD_API_KEY}"`,
+		`"DD_APPLICATION_KEY": "\\${DD_APPLICATION_KEY}"`,
+		`"DD_SITE": "\\${DD_SITE}"`,
 	}
 
 	for _, expected := range expectedEnvChecks {
@@ -338,4 +376,119 @@ func TestRenderSharedMCPConfig_PropertyOrder(t *testing.T) {
 	if typeIdx >= urlIdx || urlIdx >= headersIdx || headersIdx >= toolsIdx || toolsIdx >= envIdx {
 		t.Errorf("Properties are not in expected order (type, url, headers, tools, env):\n%s", result)
 	}
+}
+
+func TestRenderSharedMCPConfig_WithAuth(t *testing.T) {
+	t.Run("renders auth after headers with type and audience", func(t *testing.T) {
+		toolConfig := map[string]any{
+			"type": "http",
+			"url":  "https://my-server.example.com/mcp",
+			"headers": map[string]any{
+				"X-Custom-Header": "custom-value",
+			},
+			"auth": map[string]any{
+				"type":     "github-oidc",
+				"audience": "https://my-server.example.com",
+			},
+		}
+
+		renderer := MCPConfigRenderer{
+			IndentLevel:           "  ",
+			Format:                "json",
+			RequiresCopilotFields: true,
+		}
+
+		var output strings.Builder
+		err := renderSharedMCPConfig(&output, "my-server", toolConfig, renderer)
+		if err != nil {
+			t.Fatalf("renderSharedMCPConfig failed: %v", err)
+		}
+
+		result := output.String()
+
+		// Auth block is rendered
+		if !strings.Contains(result, `"auth": {`) {
+			t.Errorf("Expected auth block not found in output:\n%s", result)
+		}
+		if !strings.Contains(result, `"type": "github-oidc"`) {
+			t.Errorf("Expected auth.type not found in output:\n%s", result)
+		}
+		if !strings.Contains(result, `"audience": "https://my-server.example.com"`) {
+			t.Errorf("Expected auth.audience not found in output:\n%s", result)
+		}
+
+		// Property order: type < url < headers < auth < tools
+		typeIdx := strings.Index(result, `"type": "http"`)
+		urlIdx := strings.Index(result, `"url":`)
+		headersIdx := strings.Index(result, `"headers":`)
+		authIdx := strings.Index(result, `"auth":`)
+		toolsIdx := strings.Index(result, `"tools":`)
+
+		if typeIdx == -1 || urlIdx == -1 || headersIdx == -1 || authIdx == -1 || toolsIdx == -1 {
+			t.Fatalf("Missing required properties in output:\n%s", result)
+		}
+
+		if typeIdx >= urlIdx || urlIdx >= headersIdx || headersIdx >= authIdx || authIdx >= toolsIdx {
+			t.Errorf("Properties not in expected order (type, url, headers, auth, tools):\n%s", result)
+		}
+	})
+
+	t.Run("renders auth without audience (type only)", func(t *testing.T) {
+		toolConfig := map[string]any{
+			"type": "http",
+			"url":  "https://my-server.example.com/mcp",
+			"auth": map[string]any{
+				"type": "github-oidc",
+			},
+		}
+
+		renderer := MCPConfigRenderer{
+			IndentLevel:           "  ",
+			Format:                "json",
+			RequiresCopilotFields: true,
+		}
+
+		var output strings.Builder
+		err := renderSharedMCPConfig(&output, "my-server", toolConfig, renderer)
+		if err != nil {
+			t.Fatalf("renderSharedMCPConfig failed: %v", err)
+		}
+
+		result := output.String()
+
+		if !strings.Contains(result, `"auth": {`) {
+			t.Errorf("Expected auth block not found:\n%s", result)
+		}
+		if !strings.Contains(result, `"type": "github-oidc"`) {
+			t.Errorf("Expected auth.type not found:\n%s", result)
+		}
+		if strings.Contains(result, `"audience"`) {
+			t.Errorf("Unexpected audience field in output:\n%s", result)
+		}
+	})
+
+	t.Run("no auth block when auth is absent", func(t *testing.T) {
+		toolConfig := map[string]any{
+			"type": "http",
+			"url":  "https://my-server.example.com/mcp",
+		}
+
+		renderer := MCPConfigRenderer{
+			IndentLevel:           "  ",
+			Format:                "json",
+			RequiresCopilotFields: true,
+		}
+
+		var output strings.Builder
+		err := renderSharedMCPConfig(&output, "my-server", toolConfig, renderer)
+		if err != nil {
+			t.Fatalf("renderSharedMCPConfig failed: %v", err)
+		}
+
+		result := output.String()
+
+		if strings.Contains(result, `"auth"`) {
+			t.Errorf("Unexpected auth block in output:\n%s", result)
+		}
+	})
 }

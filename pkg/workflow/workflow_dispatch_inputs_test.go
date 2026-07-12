@@ -5,6 +5,7 @@ package workflow
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -56,6 +57,24 @@ engine: copilot
 Test workflow with boolean input`,
 			wantType:    "boolean",
 			wantDefault: "false",
+		},
+		{
+			name: "number input type",
+			markdown: `---
+on:
+  workflow_dispatch:
+    inputs:
+      retries:
+        description: 'Number of retries'
+        type: number
+        default: 3
+        required: false
+engine: copilot
+---
+# Test Workflow
+Test workflow with number input`,
+			wantType:    "number",
+			wantDefault: "3",
 		},
 		{
 			name: "choice input type",
@@ -141,7 +160,9 @@ Test workflow with choice input`,
 				t.Fatalf("Expected 'inputs' to be a map, got %T", workflowDispatch["inputs"])
 			}
 
-			// Get the first (and only) input
+			// Get the first (and only) user-defined input
+			// (aw_context is automatically injected by the compiler and should be filtered out)
+			delete(inputs, "aw_context")
 			if len(inputs) != 1 {
 				t.Fatalf("Expected 1 input, got %d", len(inputs))
 			}
@@ -180,10 +201,14 @@ Test workflow with choice input`,
 						defaultStr = "false"
 					}
 				case int:
-					defaultStr = string(rune(v))
+					defaultStr = strconv.Itoa(v)
+				case int64:
+					defaultStr = strconv.FormatInt(v, 10)
 				case float64:
 					if v == float64(int(v)) {
-						defaultStr = strings.TrimSuffix(strings.TrimSuffix(string(rune(int(v))), ".0"), ".")
+						defaultStr = strconv.FormatInt(int64(v), 10)
+					} else {
+						defaultStr = strconv.FormatFloat(v, 'f', -1, 64)
 					}
 				}
 				// For numeric types, we need a more flexible comparison
@@ -414,9 +439,10 @@ Test workflow with all input types`
 	inputs := workflowDispatch["inputs"].(map[string]any)
 
 	// Verify all inputs exist
+	// (aw_context is automatically injected by the compiler)
 	expectedInputs := []string{"message", "debug", "count", "environment", "deploy_target"}
-	if len(inputs) != len(expectedInputs) {
-		t.Fatalf("Expected %d inputs, got %d", len(expectedInputs), len(inputs))
+	if len(inputs) != len(expectedInputs)+1 {
+		t.Fatalf("Expected %d inputs (including aw_context), got %d", len(expectedInputs)+1, len(inputs))
 	}
 
 	for _, inputName := range expectedInputs {

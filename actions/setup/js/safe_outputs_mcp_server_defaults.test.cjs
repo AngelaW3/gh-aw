@@ -2,26 +2,53 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "fs";
 import path from "path";
 import { spawn } from "child_process";
-(describe.sequential("safe_outputs_mcp_server.cjs defaults handling", () => {
+
+// Check if ${RUNNER_TEMP}/gh-aw/safeoutputs is writable (only available in agent container)
+function canWriteToDefaultPath() {
+  try {
+    const testDir = `${process.env.RUNNER_TEMP}/gh-aw/safeoutputs`;
+    if (!fs.existsSync(testDir)) {
+      fs.mkdirSync(testDir, { recursive: true });
+    }
+    const testFile = path.join(testDir, ".write-test");
+    fs.writeFileSync(testFile, "test");
+    fs.unlinkSync(testFile);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const canWriteDefault = canWriteToDefaultPath();
+
+// Skip tests that require /opt access when running locally without permissions
+(describe.skipIf(!canWriteDefault).sequential("safe_outputs_mcp_server.cjs defaults handling", () => {
   let originalEnv, tempConfigFile, tempOutputDir;
   (beforeEach(() => {
     ((originalEnv = { ...process.env }),
       (tempOutputDir = path.join("/tmp", `test_safe_outputs_defaults_${Date.now()}`)),
       fs.mkdirSync(tempOutputDir, { recursive: !0 }),
       (tempConfigFile = path.join(tempOutputDir, "config.json")),
-      fs.existsSync("/opt/gh-aw/safeoutputs") || fs.mkdirSync("/opt/gh-aw/safeoutputs", { recursive: !0 }));
-    const defaultConfigPath = path.join("/opt/gh-aw/safeoutputs", "config.json");
+      fs.existsSync(`${process.env.RUNNER_TEMP}/gh-aw/safeoutputs`) || fs.mkdirSync(`${process.env.RUNNER_TEMP}/gh-aw/safeoutputs`, { recursive: !0 }));
+    const defaultConfigPath = path.join(`${process.env.RUNNER_TEMP}/gh-aw/safeoutputs`, "config.json");
     fs.writeFileSync(defaultConfigPath, JSON.stringify({ create_issue: !0, missing_tool: !0 }));
-    const toolsJsonPath = path.join("/opt/gh-aw/safeoutputs", "tools.json"),
+    const toolsJsonPath = path.join(`${process.env.RUNNER_TEMP}/gh-aw/safeoutputs`, "tools.json"),
       toolsJsonContent = fs.readFileSync(path.join(__dirname, "safe_outputs_tools.json"), "utf8");
     fs.writeFileSync(toolsJsonPath, toolsJsonContent);
   }),
     afterEach(() => {
-      ((process.env = originalEnv), fs.existsSync(tempConfigFile) && fs.unlinkSync(tempConfigFile), fs.existsSync(tempOutputDir) && fs.rmSync(tempOutputDir, { recursive: !0, force: !0 }));
+      (Object.keys(process.env).forEach(k => {
+        if (!(k in originalEnv)) delete process.env[k];
+      }),
+        Object.assign(process.env, originalEnv),
+        fs.existsSync(tempConfigFile) && fs.unlinkSync(tempConfigFile),
+        fs.existsSync(tempOutputDir) && fs.rmSync(tempOutputDir, { recursive: !0, force: !0 }));
     }),
     it("should use default output file when GH_AW_SAFE_OUTPUTS is not set", async () => {
-      (delete process.env.GH_AW_SAFE_OUTPUTS, delete process.env.GH_AW_SAFE_OUTPUTS_CONFIG_PATH, fs.existsSync("/opt/gh-aw/safeoutputs") || fs.mkdirSync("/opt/gh-aw/safeoutputs", { recursive: !0 }));
-      const defaultConfigPath = path.join("/opt/gh-aw/safeoutputs", "config.json");
+      (delete process.env.GH_AW_SAFE_OUTPUTS,
+        delete process.env.GH_AW_SAFE_OUTPUTS_CONFIG_PATH,
+        fs.existsSync(`${process.env.RUNNER_TEMP}/gh-aw/safeoutputs`) || fs.mkdirSync(`${process.env.RUNNER_TEMP}/gh-aw/safeoutputs`, { recursive: !0 }));
+      const defaultConfigPath = path.join(`${process.env.RUNNER_TEMP}/gh-aw/safeoutputs`, "config.json");
       fs.writeFileSync(defaultConfigPath, JSON.stringify({ create_issue: !0, missing_tool: !0 }));
       const serverPath = path.join(__dirname, "safe_outputs_mcp_server.cjs");
       return new Promise((resolve, reject) => {
@@ -45,16 +72,17 @@ import { spawn } from "child_process";
           setTimeout(() => {
             (child.kill(),
               clearTimeout(timeout),
-              expect(stderr).toContain("GH_AW_SAFE_OUTPUTS not set, using default: /opt/gh-aw/safeoutputs/outputs.jsonl"),
-              expect(stderr).toContain("Reading config from file: /opt/gh-aw/safeoutputs/config.json"),
+              expect(stderr).toContain(`GH_AW_SAFE_OUTPUTS not set, using default: ${process.env.RUNNER_TEMP}/gh-aw/safeoutputs/outputs.jsonl`),
+              expect(stderr).toContain(`Reading config from file: ${process.env.RUNNER_TEMP}/gh-aw/safeoutputs/config.json`),
               resolve());
           }, 2e3));
       });
     }),
     it("should read config from default file when config file exists", async () => {
       (delete process.env.GH_AW_SAFE_OUTPUTS, delete process.env.GH_AW_SAFE_OUTPUTS_CONFIG_PATH);
-      const defaultConfigFile = path.join("/opt/gh-aw/safeoutputs", "config.json");
-      (fs.existsSync("/opt/gh-aw/safeoutputs") || fs.mkdirSync("/opt/gh-aw/safeoutputs", { recursive: !0 }), fs.writeFileSync(defaultConfigFile, JSON.stringify({ create_issue: { enabled: !0 }, add_comment: { enabled: !0, max: 3 } })));
+      const defaultConfigFile = path.join(`${process.env.RUNNER_TEMP}/gh-aw/safeoutputs`, "config.json");
+      (fs.existsSync(`${process.env.RUNNER_TEMP}/gh-aw/safeoutputs`) || fs.mkdirSync(`${process.env.RUNNER_TEMP}/gh-aw/safeoutputs`, { recursive: !0 }),
+        fs.writeFileSync(defaultConfigFile, JSON.stringify({ create_issue: { enabled: !0 }, add_comment: { enabled: !0, max: 3 } })));
       const serverPath = path.join(__dirname, "safe_outputs_mcp_server.cjs");
       return new Promise((resolve, reject) => {
         const timeout = setTimeout(() => {
@@ -74,7 +102,7 @@ import { spawn } from "child_process";
             (child.kill(),
               clearTimeout(timeout),
               fs.existsSync(defaultConfigFile) && fs.unlinkSync(defaultConfigFile),
-              expect(stderr).toContain("Reading config from file: /opt/gh-aw/safeoutputs/config.json"),
+              expect(stderr).toContain(`Reading config from file: ${process.env.RUNNER_TEMP}/gh-aw/safeoutputs/config.json`),
               expect(stderr).toContain("Successfully parsed config from file with 2 configuration keys"),
               expect(stderr).toContain("Final processed config:"),
               expect(stderr).toContain("create_issue"),
@@ -83,7 +111,9 @@ import { spawn } from "child_process";
       });
     }),
     it("should use empty config when default file does not exist", async () => {
-      (delete process.env.GH_AW_SAFE_OUTPUTS, delete process.env.GH_AW_SAFE_OUTPUTS_CONFIG_PATH, fs.existsSync("/opt/gh-aw/safeoutputs/config.json") && fs.unlinkSync("/opt/gh-aw/safeoutputs/config.json"));
+      (delete process.env.GH_AW_SAFE_OUTPUTS,
+        delete process.env.GH_AW_SAFE_OUTPUTS_CONFIG_PATH,
+        fs.existsSync(`${process.env.RUNNER_TEMP}/gh-aw/safeoutputs/config.json`) && fs.unlinkSync(`${process.env.RUNNER_TEMP}/gh-aw/safeoutputs/config.json`));
       const serverPath = path.join(__dirname, "safe_outputs_mcp_server.cjs");
       return new Promise((resolve, reject) => {
         const timeout = setTimeout(() => {
@@ -102,7 +132,7 @@ import { spawn } from "child_process";
           setTimeout(() => {
             (child.kill(),
               clearTimeout(timeout),
-              expect(stderr).toContain("Config file does not exist at: /opt/gh-aw/safeoutputs/config.json"),
+              expect(stderr).toContain(`Config file does not exist at: ${process.env.RUNNER_TEMP}/gh-aw/safeoutputs/config.json`),
               expect(stderr).toContain("Using minimal default configuration"),
               expect(stderr).toContain("Final processed config: {}"),
               resolve());
@@ -140,6 +170,7 @@ import { spawn } from "child_process";
     }));
 }),
   describe.sequential("safe_outputs_mcp_server.cjs branch parameter handling", () => {
+    const toolsJsonPath = path.join(__dirname, "safe_outputs_tools.json");
     (it("should have optional branch parameter for create_pull_request", async () => {
       const tempConfigPath = path.join("/tmp", `test-config-${Date.now()}-${Math.random().toString(36).substring(7)}.json`);
       fs.writeFileSync(tempConfigPath, JSON.stringify({ create_pull_request: {} }));
@@ -148,7 +179,10 @@ import { spawn } from "child_process";
         const timeout = setTimeout(() => {
             (child.kill(), reject(new Error("Test timeout")));
           }, 5e3),
-          child = spawn("node", [serverPath], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, GH_AW_SAFE_OUTPUTS_CONFIG_PATH: tempConfigPath, GH_AW_SAFE_OUTPUTS: "/tmp/gh-aw/test-outputs.jsonl" } });
+          child = spawn("node", [serverPath], {
+            stdio: ["pipe", "pipe", "pipe"],
+            env: { ...process.env, GH_AW_SAFE_OUTPUTS_CONFIG_PATH: tempConfigPath, GH_AW_SAFE_OUTPUTS: "/tmp/gh-aw/test-outputs.jsonl", GH_AW_SAFE_OUTPUTS_TOOLS_PATH: toolsJsonPath },
+          });
         let receivedMessages = [];
         (child.stdout.on("data", data => {
           data
@@ -188,7 +222,7 @@ import { spawn } from "child_process";
           }, 500));
       });
     }),
-      it("should have optional branch parameter for push_to_pull_request_branch", async () => {
+      it("should not expose a branch parameter for push_to_pull_request_branch", async () => {
         const tempConfigPath = path.join("/tmp", `test-config-${Date.now()}-${Math.random().toString(36).substring(7)}.json`);
         fs.writeFileSync(tempConfigPath, JSON.stringify({ push_to_pull_request_branch: {} }));
         const serverPath = path.join(__dirname, "safe_outputs_mcp_server.cjs");
@@ -196,7 +230,10 @@ import { spawn } from "child_process";
           const timeout = setTimeout(() => {
               (child.kill(), reject(new Error("Test timeout")));
             }, 5e3),
-            child = spawn("node", [serverPath], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, GH_AW_SAFE_OUTPUTS_CONFIG_PATH: tempConfigPath, GH_AW_SAFE_OUTPUTS: `/tmp/gh-aw/test-outputs-push-${Date.now()}.jsonl` } });
+            child = spawn("node", [serverPath], {
+              stdio: ["pipe", "pipe", "pipe"],
+              env: { ...process.env, GH_AW_SAFE_OUTPUTS_CONFIG_PATH: tempConfigPath, GH_AW_SAFE_OUTPUTS: `/tmp/gh-aw/test-outputs-push-${Date.now()}.jsonl`, GH_AW_SAFE_OUTPUTS_TOOLS_PATH: toolsJsonPath },
+            });
           let receivedMessages = [];
           (child.stdout.on("data", data => {
             data
@@ -229,15 +266,31 @@ import { spawn } from "child_process";
               (expect(pushTool).toBeDefined(),
                 expect(pushTool.inputSchema.required).toEqual(["message"]),
                 expect(pushTool.inputSchema.required).not.toContain("branch"),
-                expect(pushTool.inputSchema.properties.branch).toBeDefined(),
-                expect(pushTool.inputSchema.properties.branch.description).toContain("If omitted"),
-                expect(pushTool.inputSchema.properties.branch.description).toContain("current"),
+                // The agent must not be able to specify a branch — it's always
+                // derived from the pull request's head ref. See issue #37835.
+                expect(pushTool.inputSchema.properties.branch).toBeUndefined(),
+                expect(pushTool.description).toMatch(/derived from the pull request/i),
                 resolve());
             }, 500));
         });
       }));
   }),
   describe.sequential("safe_outputs_mcp_server.cjs tool call response format", () => {
+    const toolsJsonPath = path.join(__dirname, "safe_outputs_tools.json");
+    // Provide a target repo so the create_issue handler's resolveAndValidateRepo
+    // succeeds without depending on the ambient CI env (GITHUB_REPOSITORY).
+    let prevTargetRepoSlug;
+    beforeEach(() => {
+      prevTargetRepoSlug = process.env.GH_AW_TARGET_REPO_SLUG;
+      process.env.GH_AW_TARGET_REPO_SLUG = "test-owner/test-repo";
+    });
+    afterEach(() => {
+      if (prevTargetRepoSlug === undefined) {
+        delete process.env.GH_AW_TARGET_REPO_SLUG;
+      } else {
+        process.env.GH_AW_TARGET_REPO_SLUG = prevTargetRepoSlug;
+      }
+    });
     (it("should include isError field in tool call responses", async () => {
       const tempConfigPath = path.join("/tmp", `test-config-${Date.now()}-${Math.random().toString(36).substring(7)}.json`);
       fs.writeFileSync(tempConfigPath, JSON.stringify({ create_issue: {} }));
@@ -246,7 +299,10 @@ import { spawn } from "child_process";
         const timeout = setTimeout(() => {
             (child.kill(), reject(new Error("Test timeout")));
           }, 5e3),
-          child = spawn("node", [serverPath], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, GH_AW_SAFE_OUTPUTS_CONFIG_PATH: tempConfigPath, GH_AW_SAFE_OUTPUTS: "/tmp/gh-aw/test-outputs-iserror.jsonl" } });
+          child = spawn("node", [serverPath], {
+            stdio: ["pipe", "pipe", "pipe"],
+            env: { ...process.env, GH_AW_SAFE_OUTPUTS_CONFIG_PATH: tempConfigPath, GH_AW_SAFE_OUTPUTS: "/tmp/gh-aw/test-outputs-iserror.jsonl", GH_AW_SAFE_OUTPUTS_TOOLS_PATH: toolsJsonPath },
+          });
         let receivedMessages = [];
         (child.stdout.on("data", data => {
           data
@@ -268,7 +324,7 @@ import { spawn } from "child_process";
             child.stdin.write(initMessage);
           }, 100),
           setTimeout(() => {
-            const toolCallMessage = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "create_issue", arguments: { title: "Test Issue", body: "Test body" } } }) + "\n";
+            const toolCallMessage = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "create_issue", arguments: { title: "Test Issue", body: "Test body for integration test 32c" } } }) + "\n";
             child.stdin.write(toolCallMessage);
           }, 200),
           setTimeout(() => {
@@ -292,7 +348,15 @@ import { spawn } from "child_process";
           const timeout = setTimeout(() => {
               (child.kill(), reject(new Error("Test timeout")));
             }, 5e3),
-            child = spawn("node", [serverPath], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, GH_AW_SAFE_OUTPUTS_CONFIG_PATH: tempConfigPath, GH_AW_SAFE_OUTPUTS: "/tmp/gh-aw/test-outputs-json-response.jsonl" } });
+            child = spawn("node", [serverPath], {
+              stdio: ["pipe", "pipe", "pipe"],
+              env: {
+                ...process.env,
+                GH_AW_SAFE_OUTPUTS_CONFIG_PATH: tempConfigPath,
+                GH_AW_SAFE_OUTPUTS: "/tmp/gh-aw/test-outputs-json-response.jsonl",
+                GH_AW_SAFE_OUTPUTS_TOOLS_PATH: toolsJsonPath,
+              },
+            });
           let receivedMessages = [];
           (child.stdout.on("data", data => {
             data
@@ -314,7 +378,7 @@ import { spawn } from "child_process";
               child.stdin.write(initMessage);
             }, 100),
             setTimeout(() => {
-              const toolCallMessage = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "create_issue", arguments: { title: "Test Issue", body: "Test body" } } }) + "\n";
+              const toolCallMessage = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "create_issue", arguments: { title: "Test Issue", body: "Test body for integration test 32c" } } }) + "\n";
               child.stdin.write(toolCallMessage);
             }, 200),
             setTimeout(() => {

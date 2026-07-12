@@ -3,25 +3,25 @@ import { describe, it, expect, beforeAll, vi } from "vitest";
 const path = require("path");
 const fs = require("fs");
 const { computeFrontmatterHash, createGitHubFileReader } = require("./frontmatter_hash_pure.cjs");
-const { withRetry, isTransientError } = require("./error_recovery.cjs");
-
-// Retry configuration for live API tests
-const LIVE_API_RETRY_CONFIG = {
-  maxRetries: 3,
-  initialDelayMs: 1000,
-  shouldRetry: isTransientError,
-};
+const { withRetry, RATE_LIMIT_RETRY_CONFIG } = require("./error_recovery.cjs");
 
 /**
- * Wraps a file reader function with retry logic for transient GitHub API errors
+ * Wraps a file reader function with retry logic for transient GitHub API errors.
+ * Uses RATE_LIMIT_RETRY_CONFIG (5 retries, ~30 s initial delay) so that installation-level
+ * rate limit bursts during busy CI windows don't cause spurious test failures.
  * @param {Function} fileReader - The original file reader function
  * @returns {Function} File reader with retry logic
  */
 function createRetryableFileReader(fileReader) {
   return async function (filePath) {
-    return withRetry(async () => fileReader(filePath), LIVE_API_RETRY_CONFIG, `fetch file ${filePath}`);
+    return withRetry(async () => fileReader(filePath), RATE_LIMIT_RETRY_CONFIG, `fetch file ${filePath}`);
   };
 }
+
+// Maximum time to allow the live API test to run. Must accommodate RATE_LIMIT_RETRY_CONFIG's
+// worst-case retry sequence (~30 s + ~60 s + ~120 s + ~240 s + ~240 s = ~11.5 min) plus
+// network and processing overhead. The CI job itself times out at 20 minutes.
+const LIVE_API_TEST_TIMEOUT_MS = 18 * 60 * 1000; // 18 minutes
 
 /**
  * Tests for frontmatter hash computation using GitHub's API to fetch real workflows.
@@ -190,19 +190,30 @@ describe("frontmatter_hash with GitHub API", () => {
       // Compute hash using JavaScript implementation with default file reader
       const jsHash = await computeFrontmatterHash(workflowPath);
 
-      // This hash was computed by the Go implementation:
-      // go test -run TestHashWithRealWorkflow ./pkg/parser/
-      // Output: "Hash for audit-workflows.md: bb5cbd9552401591e9476ae803f1736a88dca3f654f725dadffa5a7dbc31d639"
-      // Note: Hash changed when imports were migrated to use runtime-import macros
-      const goHash = "bb5cbd9552401591e9476ae803f1736a88dca3f654f725dadffa5a7dbc31d639";
+      // Dynamically compute the hash using Go implementation to avoid hardcoded values
+      // that become invalid when workflow files change
+      const { execSync } = await import("child_process");
+      const goTestOutput = execSync("go test -v -run TestHashWithRealWorkflow ./pkg/parser/", {
+        cwd: repoRoot,
+        encoding: "utf8",
+      });
+
+      // Extract hash from Go test output
+      // Expected format: "frontmatter_hash_cross_language_test.go:126: Hash for audit-workflows.md: <hash>"
+      const hashMatch = goTestOutput.match(/Hash for audit-workflows\.md:\s+([a-f0-9]{64})/);
+      if (!hashMatch) {
+        throw new Error(`Failed to extract hash from Go test output. Output:\n${goTestOutput}`);
+      }
+      const goHash = hashMatch[1];
 
       // Verify JavaScript hash matches Go hash
       expect(jsHash).toBe(goHash);
 
       // Log the hash for reference
       console.log(`JavaScript hash for audit-workflows.md: ${jsHash}`);
-      console.log(`Go hash matches: ${jsHash === goHash}`);
-    });
+      console.log(`Go hash for audit-workflows.md: ${goHash}`);
+      console.log(`Hashes match: ${jsHash === goHash}`);
+    }, 60000); // 60 second timeout to allow for Go dependency downloads
 
     it("should produce deterministic hashes across multiple calls", async () => {
       const owner = "github";
@@ -246,7 +257,7 @@ describe("frontmatter_hash with GitHub API", () => {
 
       expect(hash).toMatch(/^[a-f0-9]{64}$/);
 
-      // The workflow has imports like "shared/mcp/gh-aw.md"
+      // The workflow has imports like "shared/mcp/tavily.md"
       // This tests that relative path resolution works correctly with GitHub API
     });
 
@@ -360,14 +371,14 @@ describe("frontmatter_hash with GitHub API", () => {
   });
 
   describe("live GitHub API integration", () => {
-    it("should compute hash using real GitHub API (no mocks)", async () => {
+    it("should compute hash using real GitHub API (no mocks)", { timeout: LIVE_API_TEST_TIMEOUT_MS }, async () => {
       // Skip this test if no GitHub token is available
       // Check multiple possible token environment variables
       const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
       if (!token) {
         console.log("Skipping live API test - no GITHUB_TOKEN or GH_TOKEN available");
         console.log("To run this test, set GITHUB_TOKEN or GH_TOKEN environment variable");
-        console.log("Example: GITHUB_TOKEN=ghp_xxx npm test -- frontmatter_hash_github_api.test.cjs");
+        console.log("Example: GITHUB_TOKEN=ghp_xxx npm run test:js-integration-live-api");
         return;
       }
 
@@ -392,9 +403,19 @@ describe("frontmatter_hash with GitHub API", () => {
       console.log(`\n🔍 Fetching live data from GitHub API: ${owner}/${repo}/${workflowPath}@${ref}`);
 
       // Compute hash using live API data
-      const hash = await computeFrontmatterHash(workflowPath, {
-        fileReader,
-      });
+      let hash;
+      try {
+        hash = await computeFrontmatterHash(workflowPath, {
+          fileReader,
+        });
+      } catch (err) {
+        if (err.message?.toLowerCase().includes("rate limit")) {
+          console.log("Skipping live API test - GitHub API rate limit exceeded");
+          console.log("This is expected when the API rate limit is reached during CI runs");
+          return;
+        }
+        throw err;
+      }
 
       // Verify hash format
       expect(hash).toMatch(/^[a-f0-9]{64}$/);

@@ -1,10 +1,13 @@
+//go:build !js && !wasm
+
 package console
 
 import (
 	"fmt"
 
-	"github.com/charmbracelet/bubbles/progress"
+	"charm.land/bubbles/v2/progress"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/styles"
 )
 
 var progressLog = logger.New("console:progress")
@@ -17,9 +20,9 @@ var progressLog = logger.New("console:progress")
 //   - Indeterminate: When total size is unknown (shows activity indicator)
 //
 // Visual Features:
-//   - Scaled gradient effect from purple (#BD93F9) to cyan (#8BE9FD)
-//   - Smooth color transitions using bubbles v0.21.0+ gradient capabilities
-//   - Gradient scales with filled portion for enhanced visual feedback
+//   - Scaled color blend effect from purple to cyan (adaptive for light/dark terminals)
+//   - Smooth color transitions using bubbles v2 blend capabilities
+//   - Blend scales with filled portion for enhanced visual feedback
 //   - Works well in both light and dark terminal themes
 //
 // The gradient provides visual appeal without affecting functionality:
@@ -37,54 +40,30 @@ type ProgressBar struct {
 // The progress bar automatically adapts to TTY/non-TTY environments
 func NewProgressBar(total int64) *ProgressBar {
 	progressLog.Printf("Creating determinate progress bar: total=%d bytes", total)
-	// Use scaled gradient for improved visual effect
-	// The gradient blends from purple to cyan, creating a smooth
-	// color transition as progress advances. WithScaledGradient
-	// ensures the gradient scales with the filled portion for better
+	// Use scaled color blend for improved visual effect
+	// The blend transitions from purple to cyan, creating a smooth
+	// color transition as progress advances. WithScaled(true)
+	// ensures the blend scales with the filled portion for better
 	// visual feedback.
 	//
 	// Color choices:
-	// - Start (0%): #BD93F9 (purple) - vibrant, attention-grabbing
-	// - End (100%): #8BE9FD (cyan) - cool, completion feeling
-	// These colors work well in both light and dark terminal themes
+	// - Start (0%): ColorPurple - vibrant, attention-grabbing (adaptive for light/dark terminals)
+	// - End (100%): ColorInfo - cool, completion feeling (adaptive for light/dark terminals)
+	// These colors adapt to both light and dark terminal themes
 	prog := progress.New(
-		progress.WithScaledGradient("#BD93F9", "#8BE9FD"),
+		progress.WithColors(styles.ColorPurple, styles.ColorInfo),
+		progress.WithScaled(true),
 		progress.WithWidth(40),
 	)
 
 	// Use muted color for empty portion to maintain focus on progress
-	prog.EmptyColor = "#6272A4" // Muted purple-gray
+	prog.EmptyColor = styles.ColorComment
 
 	return &ProgressBar{
 		progress:      prog,
 		total:         total,
 		current:       0,
 		indeterminate: false,
-		updateCount:   0,
-	}
-}
-
-// NewIndeterminateProgressBar creates a progress bar for when the total size is unknown
-// This mode shows activity without a specific completion percentage, useful for:
-//   - Streaming downloads with unknown size
-//   - Processing unknown number of items
-//   - Operations where duration cannot be predicted
-//
-// The progress bar automatically adapts to TTY/non-TTY environments
-func NewIndeterminateProgressBar() *ProgressBar {
-	progressLog.Print("Creating indeterminate progress bar")
-	prog := progress.New(
-		progress.WithScaledGradient("#BD93F9", "#8BE9FD"),
-		progress.WithWidth(40),
-	)
-
-	prog.EmptyColor = "#6272A4" // Muted purple-gray
-
-	return &ProgressBar{
-		progress:      prog,
-		total:         0,
-		current:       0,
-		indeterminate: true,
 		updateCount:   0,
 	}
 }
@@ -154,22 +133,4 @@ func (p *ProgressBar) Update(current int64) string {
 	}
 
 	return p.progress.ViewAs(percent)
-}
-
-// formatBytes converts bytes to human-readable format (KB, MB, GB)
-func formatBytes(bytes int64) string {
-	const (
-		KB = 1024
-		MB = KB * 1024
-		GB = MB * 1024
-	)
-
-	if bytes < KB {
-		return fmt.Sprintf("%dB", bytes)
-	} else if bytes < MB {
-		return fmt.Sprintf("%.1fKB", float64(bytes)/KB)
-	} else if bytes < GB {
-		return fmt.Sprintf("%.1fMB", float64(bytes)/MB)
-	}
-	return fmt.Sprintf("%.2fGB", float64(bytes)/GB)
 }

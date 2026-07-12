@@ -4,6 +4,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -13,7 +14,7 @@ import (
 
 func TestDownloadRunArtifactsParallel(t *testing.T) {
 	// Test with empty runs slice
-	results := downloadRunArtifactsConcurrent(context.Background(), []WorkflowRun{}, "./test-logs", false, 5)
+	results := downloadRunArtifactsConcurrent(context.Background(), []WorkflowRun{}, "./test-logs", false, 5, "", nil)
 	if len(results) != 0 {
 		t.Errorf("Expected 0 results for empty runs, got %d", len(results))
 	}
@@ -44,7 +45,7 @@ func TestDownloadRunArtifactsParallel(t *testing.T) {
 
 	// This will fail since we don't have real GitHub CLI access,
 	// but we can verify the structure and that no panics occur
-	results = downloadRunArtifactsConcurrent(context.Background(), runs, "./test-logs", false, 5)
+	results = downloadRunArtifactsConcurrent(context.Background(), runs, "./test-logs", false, 5, "", nil)
 
 	// We expect 2 results even if they fail
 	if len(results) != 2 {
@@ -84,7 +85,7 @@ func TestDownloadRunArtifactsParallelMaxRuns(t *testing.T) {
 	}
 
 	// Pass maxRuns=3 as a hint that we need 3 results, but all runs should be processed
-	results := downloadRunArtifactsConcurrent(context.Background(), runs, "./test-logs", false, 3)
+	results := downloadRunArtifactsConcurrent(context.Background(), runs, "./test-logs", false, 3, "", nil)
 
 	// All runs should be processed to account for potential caching/filtering
 	if len(results) != 5 {
@@ -283,7 +284,7 @@ func TestDownloadRunArtifactsParallelWithCancellation(t *testing.T) {
 	}
 
 	// Download with cancelled context
-	results := downloadRunArtifactsConcurrent(ctx, runs, "./test-logs", false, 5)
+	results := downloadRunArtifactsConcurrent(ctx, runs, "./test-logs", false, 5, "", nil)
 
 	// Should get results for all runs
 	if len(results) != 2 {
@@ -295,7 +296,7 @@ func TestDownloadRunArtifactsParallelWithCancellation(t *testing.T) {
 		if !result.Skipped {
 			t.Errorf("Expected result for run %d to be skipped due to cancelled context", result.Run.DatabaseID)
 		}
-		if result.Error != context.Canceled {
+		if !errors.Is(result.Error, context.Canceled) {
 			t.Errorf("Expected error to be context.Canceled for run %d, got %v", result.Run.DatabaseID, result.Error)
 		}
 	}

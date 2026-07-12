@@ -1,8 +1,11 @@
+// This file provides configuration types and parsing for the update-discussion safe output.
+//
+// For shared update entity infrastructure (types, generic parsers, field parsing modes),
+// see update_entity_helpers.go.
+
 package workflow
 
-import (
-	"github.com/github/gh-aw/pkg/logger"
-)
+import "github.com/github/gh-aw/pkg/logger"
 
 var updateDiscussionLog = logger.New("workflow:update_discussion")
 
@@ -13,6 +16,7 @@ type UpdateDiscussionsConfig struct {
 	Body               *bool    `yaml:"body,omitempty"`           // Allow updating discussion body - presence indicates field can be updated
 	Labels             *bool    `yaml:"labels,omitempty"`         // Allow updating discussion labels - presence indicates field can be updated
 	AllowedLabels      []string `yaml:"allowed-labels,omitempty"` // Optional list of allowed labels. If omitted, any labels are allowed (including creating new ones).
+	Footer             *string  `yaml:"footer,omitempty"`         // Controls whether AI-generated footer is added. When false, visible footer is omitted but XML markers are kept.
 }
 
 // parseUpdateDiscussionsConfig handles update-discussion configuration
@@ -24,11 +28,12 @@ func (c *Compiler) parseUpdateDiscussionsConfig(outputMap map[string]any) *Updat
 				{Name: "title", Mode: FieldParsingKeyExistence, Dest: &cfg.Title},
 				{Name: "body", Mode: FieldParsingKeyExistence, Dest: &cfg.Body},
 				{Name: "labels", Mode: FieldParsingKeyExistence, Dest: &cfg.Labels},
+				{Name: "footer", Mode: FieldParsingTemplatableBool, StringDest: &cfg.Footer},
 			}
 		},
 		func(cm map[string]any, cfg *UpdateDiscussionsConfig) {
 			// Parse allowed-labels using shared helper
-			cfg.AllowedLabels = parseAllowedLabelsFromConfig(cm)
+			cfg.AllowedLabels = ParseStringArrayFromConfig(cm, "allowed-labels", updateDiscussionLog)
 			if len(cfg.AllowedLabels) > 0 {
 				updateDiscussionLog.Printf("Allowed labels configured: %v", cfg.AllowedLabels)
 				// If allowed-labels is specified, implicitly enable labels

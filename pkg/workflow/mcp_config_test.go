@@ -3,11 +3,13 @@
 package workflow
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/stringutil"
 
 	"github.com/github/gh-aw/pkg/testutil"
@@ -38,7 +40,7 @@ tools:
 			// With Docker MCP always enabled, default is docker (not services)
 			expectedType:        "docker",
 			expectedCommand:     "docker",
-			expectedDockerImage: "ghcr.io/github/github-mcp-server:v0.30.3",
+			expectedDockerImage: fmt.Sprintf("ghcr.io/github/github-mcp-server:%s", constants.DefaultGitHubMCPServerVersion),
 		},
 	}
 
@@ -101,10 +103,8 @@ This is a test workflow for MCP configuration.
 				if !strings.Contains(lockContent, `"GITHUB_PERSONAL_ACCESS_TOKEN": "$GITHUB_MCP_SERVER_TOKEN"`) {
 					t.Errorf("Expected GITHUB_PERSONAL_ACCESS_TOKEN to use shell variable but didn't find it in:\n%s", lockContent)
 				}
-				// Should NOT contain HTTP configuration
-				if strings.Contains(lockContent, `"type": "http"`) {
-					t.Errorf("Expected no HTTP configuration but found it in:\n%s", lockContent)
-				}
+				// NOTE: We do not check for absence of "type": "http" here because the safe-outputs
+				// MCP server also uses HTTP transport, causing false positives on whole-file scans.
 				// Should NOT contain services configuration
 				if strings.Contains(lockContent, `services:`) {
 					t.Errorf("Expected no services configuration but found it in:\n%s", lockContent)
@@ -122,7 +122,7 @@ This is a test workflow for MCP configuration.
 func TestGenerateGitHubMCPConfig(t *testing.T) {
 	tests := []struct {
 		name         string
-		githubTool   any
+		githubTool   map[string]any
 		expectedType string
 	}{
 		{
@@ -148,9 +148,9 @@ func TestGenerateGitHubMCPConfig(t *testing.T) {
 			expectedType: "docker",
 		},
 		{
-			name:       "non-map github tool",
-			githubTool: "invalid",
-			// With Docker always enabled, invalid tool config defaults to docker (not services)
+			name:       "nil github tool defaults to docker",
+			githubTool: nil,
+			// With Docker always enabled, nil tool config defaults to docker (not services)
 			expectedType: "docker",
 		},
 	}
@@ -173,7 +173,7 @@ func TestGenerateGitHubMCPConfig(t *testing.T) {
 
 			switch tt.expectedType {
 			case "docker":
-				if !strings.Contains(result, `"container": "ghcr.io/github/github-mcp-server:v0.30.3"`) {
+				if !strings.Contains(result, fmt.Sprintf(`"container": "ghcr.io/github/github-mcp-server:%s"`, constants.DefaultGitHubMCPServerVersion)) {
 					t.Errorf("Expected container field with GitHub MCP image but got:\n%s", result)
 				}
 				if strings.Contains(result, `"type": "http"`) {
@@ -187,7 +187,7 @@ func TestGenerateGitHubMCPConfig(t *testing.T) {
 func TestMCPConfigurationEdgeCases(t *testing.T) {
 	tests := []struct {
 		name       string
-		githubTool any
+		githubTool map[string]any
 		isLast     bool
 		expected   string
 	}{

@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/console"
@@ -38,12 +40,12 @@ func IsRunnable(markdownPath string) (bool, error) {
 	// Check if the lock file exists
 	if _, err := os.Stat(cleanLockPath); os.IsNotExist(err) {
 		validationLog.Printf("Lock file does not exist: %s", cleanLockPath)
-		return false, fmt.Errorf("workflow has not been compiled yet - run 'gh aw compile' first")
+		return false, errors.New("workflow has not been compiled yet - run 'gh aw compile' first")
 	}
 
 	// Read the lock file - path is sanitized using filepath.Clean() to prevent path traversal attacks.
 	// The lockPath is derived from markdownPath which comes from trusted sources (CLI arguments, validated workflow paths).
-	contentBytes, err := os.ReadFile(cleanLockPath) // #nosec G304
+	contentBytes, err := os.ReadFile(cleanLockPath) // #nosec G304 -- path is sanitized with filepath.Clean() and derived from trusted CLI argument
 	if err != nil {
 		return false, fmt.Errorf("failed to read lock file: %w", err)
 	}
@@ -91,12 +93,12 @@ func getWorkflowInputs(markdownPath string) (map[string]*workflow.InputDefinitio
 	// Check if the lock file exists
 	if _, err := os.Stat(cleanLockPath); os.IsNotExist(err) {
 		validationLog.Printf("Lock file does not exist: %s", cleanLockPath)
-		return nil, fmt.Errorf("workflow has not been compiled yet - run 'gh aw compile' first")
+		return nil, errors.New("workflow has not been compiled yet - run 'gh aw compile' first")
 	}
 
 	// Read the lock file - path is sanitized using filepath.Clean() to prevent path traversal attacks.
 	// The lockPath is derived from markdownPath which comes from trusted sources (CLI arguments, validated workflow paths).
-	contentBytes, err := os.ReadFile(cleanLockPath) // #nosec G304
+	contentBytes, err := os.ReadFile(cleanLockPath) // #nosec G304 -- path is sanitized with filepath.Clean() and derived from trusted CLI argument
 	if err != nil {
 		return nil, fmt.Errorf("failed to read lock file: %w", err)
 	}
@@ -145,7 +147,13 @@ func getWorkflowInputs(markdownPath string) (map[string]*workflow.InputDefinitio
 	}
 
 	// Parse input definitions
-	return workflow.ParseInputDefinitions(inputsMap), nil
+	parsed := workflow.ParseInputDefinitions(inputsMap)
+
+	// Remove aw_context from the returned inputs - it is an internal input managed by the
+	// agentic workflow system and should never be surfaced to users for prompting or display.
+	delete(parsed, workflow.AwContextInputName)
+
+	return parsed, nil
 }
 
 // validateWorkflowInputs validates that required inputs are provided and checks for typos.
@@ -184,10 +192,10 @@ func validateWorkflowInputs(markdownPath string, providedInputs []string) error 
 		}
 	}
 
-	// Check for required inputs that are missing
+	// Check for required inputs that are missing (ignore inputs with a default value)
 	var missingInputs []string
 	for inputName, inputDef := range workflowInputs {
-		if inputDef.Required {
+		if inputDef.Required && inputDef.Default == nil {
 			if _, exists := providedInputsMap[inputName]; !exists {
 				missingInputs = append(missingInputs, inputName)
 			}
@@ -197,10 +205,7 @@ func validateWorkflowInputs(markdownPath string, providedInputs []string) error 
 	// Check for typos in provided input names
 	var typos []string
 	var suggestions []string
-	validInputNames := make([]string, 0, len(workflowInputs))
-	for inputName := range workflowInputs {
-		validInputNames = append(validInputNames, inputName)
-	}
+	validInputNames := slices.Collect(maps.Keys(workflowInputs))
 
 	for providedName := range providedInputsMap {
 		// Check if this is a valid input name
@@ -222,31 +227,57 @@ func validateWorkflowInputs(markdownPath string, providedInputs []string) error 
 		var errorParts []string
 
 		if len(missingInputs) > 0 {
-			errorParts = append(errorParts, fmt.Sprintf("Missing required input(s): %s", strings.Join(missingInputs, ", ")))
+			errorParts = append(errorParts, "Missing required input(s): "+strings.Join(missingInputs, ", "))
 		}
 
 		if len(typos) > 0 {
-			errorParts = append(errorParts, fmt.Sprintf("Invalid input name(s):\n  %s", strings.Join(suggestions, "\n  ")))
+			errorParts = append(errorParts, "Invalid input name(s):\n  "+strings.Join(suggestions, "\n  "))
 		}
 
 		// Add helpful information about valid inputs
 		if len(workflowInputs) > 0 {
 			var inputDescriptions []string
-			for name, def := range workflowInputs {
+			sortedNames := slices.Sorted(maps.Keys(workflowInputs))
+			for _, name := range sortedNames {
+				def := workflowInputs[name]
 				required := ""
-				if def.Required {
+				if def.Required && def.Default == nil {
 					required = " (required)"
 				}
 				desc := ""
 				if def.Description != "" {
-					desc = fmt.Sprintf(": %s", def.Description)
+					desc = ": " + def.Description
 				}
-				inputDescriptions = append(inputDescriptions, fmt.Sprintf("  %s%s%s", name, required, desc))
+				defaultStr := ""
+				if def.Default != nil {
+					defaultStr = fmt.Sprintf(" [default: %s]", def.GetDefaultAsString())
+				}
+				inputDescriptions = append(inputDescriptions, fmt.Sprintf("  %s%s%s%s", name, required, desc, defaultStr))
 			}
-			errorParts = append(errorParts, fmt.Sprintf("\nValid inputs:\n%s", strings.Join(inputDescriptions, "\n")))
+
+			// Derive the workflow name for the syntax hint
+			workflowName := strings.TrimSuffix(filepath.Base(markdownPath), ".md")
+			var syntaxExamples []string
+			for _, name := range sortedNames {
+				def := workflowInputs[name]
+				if def.Required && def.Default == nil {
+					syntaxExamples = append(syntaxExamples, fmt.Sprintf("  gh aw run %s -F %s=<value>", workflowName, name))
+				}
+			}
+
+			validInputsMsg := "\nValid inputs:\n" + strings.Join(inputDescriptions, "\n")
+			if len(syntaxExamples) > 0 {
+				validInputsMsg += "\n\nTo set required inputs, use:\n" + strings.Join(syntaxExamples, "\n")
+			}
+			errorParts = append(errorParts, validInputsMsg)
 		}
 
-		return fmt.Errorf("%s", strings.Join(errorParts, "\n\n"))
+		return workflow.NewValidationError(
+			"on.workflow_dispatch.inputs",
+			strings.Join(providedInputs, ", "),
+			strings.Join(errorParts, "\n\n"),
+			fmt.Sprintf("Define and provide valid workflow_dispatch inputs.\n\nExample workflow frontmatter:\n\non:\n  workflow_dispatch:\n    inputs:\n      issue_url:\n        description: \"Issue URL\"\n        required: true\n        type: string\n\nExample command:\n  gh aw run %s -F issue_url=https://github.com/org/repo/issues/123", strings.TrimSuffix(filepath.Base(markdownPath), ".md")),
+		)
 	}
 
 	return nil
@@ -267,7 +298,7 @@ func validateWorkflowInputs(markdownPath string, providedInputs []string) error 
 // This follows the principle that domain-specific validation belongs in domain files.
 func validateRemoteWorkflow(workflowName string, repoOverride string, verbose bool) error {
 	if repoOverride == "" {
-		return fmt.Errorf("repository must be specified for remote workflow validation")
+		return errors.New("repository must be specified for remote workflow validation")
 	}
 
 	// Normalize workflow ID to handle both "workflow-name" and ".github/workflows/workflow-name.md" formats
@@ -283,8 +314,9 @@ func validateRemoteWorkflow(workflowName string, repoOverride string, verbose bo
 	// Use gh CLI to list workflows in the target repository
 	output, err := workflow.RunGH("Listing workflows...", "workflow", "list", "--repo", repoOverride, "--json", "name,path,state")
 	if err != nil {
-		if exitError, ok := err.(*exec.ExitError); ok {
-			return fmt.Errorf("failed to list workflows in repository '%s': %s", repoOverride, string(exitError.Stderr))
+		var exitError *exec.ExitError
+		if errors.As(err, &exitError) {
+			return fmt.Errorf("failed to list workflows in repository '%s': %s: %w", repoOverride, string(exitError.Stderr), err)
 		}
 		return fmt.Errorf("failed to list workflows in repository '%s': %w", repoOverride, err)
 	}

@@ -7,9 +7,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/huh"
+	"charm.land/huh/v2"
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/styles"
 	"github.com/github/gh-aw/pkg/workflow"
 )
 
@@ -29,40 +30,39 @@ func (c *AddInteractiveConfig) checkStatusAndOfferRun(ctx context.Context) error
 
 	// Try a few times to see the workflow in status
 	var workflowFound bool
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		// Wait 2 seconds before each check (including the first)
+		timer := time.NewTimer(2 * time.Second)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			if spinner != nil {
 				spinner.Stop()
 			}
 			return ctx.Err()
-		case <-time.After(2 * time.Second):
+		case <-timer.C:
 			// Continue with check
 		}
 
-		// Use the workflow name from the first spec
-		if len(c.WorkflowSpecs) > 0 {
-			parsed, _ := parseWorkflowSpec(c.WorkflowSpecs[0])
-			if parsed != nil {
+		workflowName := c.primaryWorkflowName()
+		if workflowName != "" {
+			if c.Verbose {
+				fmt.Fprintf(os.Stderr, "Checking workflow status (attempt %d/5) for: %s\n", i+1, workflowName)
+			}
+			// Check if workflow is in status
+			statuses, err := findWorkflowsByFilenamePattern(workflowName, c.RepoOverride, c.Verbose)
+			if err != nil {
 				if c.Verbose {
-					fmt.Fprintf(os.Stderr, "Checking workflow status (attempt %d/5) for: %s\n", i+1, parsed.WorkflowName)
+					fmt.Fprintf(os.Stderr, "Status check error: %v\n", err)
 				}
-				// Check if workflow is in status
-				statuses, err := getWorkflowStatuses(parsed.WorkflowName, c.RepoOverride, c.Verbose)
-				if err != nil {
-					if c.Verbose {
-						fmt.Fprintf(os.Stderr, "Status check error: %v\n", err)
-					}
-				} else if len(statuses) > 0 {
-					if c.Verbose {
-						fmt.Fprintf(os.Stderr, "Found %d workflow(s) matching pattern\n", len(statuses))
-					}
-					workflowFound = true
-					break
-				} else if c.Verbose {
-					fmt.Fprintln(os.Stderr, "No workflows found matching pattern yet")
+			} else if len(statuses) > 0 {
+				if c.Verbose {
+					fmt.Fprintf(os.Stderr, "Found %d workflow(s) matching pattern\n", len(statuses))
 				}
+				workflowFound = true
+				break
+			} else if c.Verbose {
+				fmt.Fprintln(os.Stderr, "No workflows found matching pattern yet")
 			}
 		}
 	}
@@ -109,9 +109,9 @@ func (c *AddInteractiveConfig) checkStatusAndOfferRun(ctx context.Context) error
 				Negative("No, I'll run later").
 				Value(&runNow),
 		),
-	).WithAccessible(console.IsAccessibleMode())
+	).WithTheme(styles.HuhTheme).WithAccessible(console.IsAccessibleMode())
 
-	if err := form.Run(); err != nil {
+	if err := form.RunWithContext(ctx); err != nil {
 		return nil // Not critical, just skip
 	}
 
@@ -121,25 +121,44 @@ func (c *AddInteractiveConfig) checkStatusAndOfferRun(ctx context.Context) error
 	}
 
 	// Run the workflow interactively (collects inputs if the workflow has them)
-	if len(c.WorkflowSpecs) > 0 {
-		parsed, _ := parseWorkflowSpec(c.WorkflowSpecs[0])
-		if parsed != nil {
+	workflowName := c.primaryWorkflowName()
+	if workflowName != "" {
+		fmt.Fprintln(os.Stderr, "")
+
+		// Pull the merged workflow files now that we know GitHub has processed the
+		// merge (workflowFound is true). Doing this here—rather than immediately
+		// after the PR merge—avoids a race where git fetch runs before GitHub's git
+		// objects have been updated, which caused "workflow file not found" errors.
+		if !c.Verbose {
+			fmt.Fprintln(os.Stderr, "Updating local branch (this may take a few seconds)...")
+		}
+		if err := c.updateLocalBranch(); err != nil {
+			addInteractiveLog.Printf("Failed to update local branch: %v", err)
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Could not update local branch: %v", err)))
+			fmt.Fprintln(os.Stderr, "You may need to switch to your repository's default branch (for example 'main') and run 'git pull' manually before running the workflow.")
+		}
+		if !c.Verbose {
+			fmt.Fprintln(os.Stderr, "Finished updating local branch.")
+		}
+
+		if err := RunSpecificWorkflowInteractively(ctx, RunWorkflowOptions{
+			WorkflowName:   workflowName,
+			Verbose:        c.Verbose,
+			EngineOverride: c.EngineOverride,
+			RepoOverride:   c.RepoOverride,
+		}); err != nil {
+			fmt.Fprintln(os.Stderr, console.FormatErrorMessage(fmt.Sprintf("Failed to run workflow: %v", err)))
+			c.showFinalInstructions()
+			return nil
+		}
+
+		// Get the run URL for step 10
+		runInfo, err := getLatestWorkflowRunWithRetry(workflowName+".lock.yml", c.RepoOverride, c.Verbose)
+		if err == nil && runInfo.URL != "" {
 			fmt.Fprintln(os.Stderr, "")
-
-			if err := RunSpecificWorkflowInteractively(ctx, parsed.WorkflowName, c.Verbose, c.EngineOverride, c.RepoOverride, "", false, false, false, false); err != nil {
-				fmt.Fprintln(os.Stderr, console.FormatErrorMessage(fmt.Sprintf("Failed to run workflow: %v", err)))
-				c.showFinalInstructions()
-				return nil
-			}
-
-			// Get the run URL for step 10
-			runInfo, err := getLatestWorkflowRunWithRetry(parsed.WorkflowName+".lock.yml", c.RepoOverride, c.Verbose)
-			if err == nil && runInfo.URL != "" {
-				fmt.Fprintln(os.Stderr, "")
-				fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Workflow triggered successfully!"))
-				fmt.Fprintln(os.Stderr, "")
-				fmt.Fprintf(os.Stderr, "🔗 View workflow run: %s\n", runInfo.URL)
-			}
+			fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Workflow triggered successfully!"))
+			fmt.Fprintln(os.Stderr, "")
+			fmt.Fprintf(os.Stderr, "🔗 View workflow run: %s\n", runInfo.URL)
 		}
 	}
 
@@ -147,9 +166,9 @@ func (c *AddInteractiveConfig) checkStatusAndOfferRun(ctx context.Context) error
 	return nil
 }
 
-// getWorkflowStatuses is a helper to get workflow statuses for a pattern
+// findWorkflowsByFilenamePattern is a helper to find workflows registered in GitHub by filename pattern.
 // The pattern is matched against the workflow filename (basename without extension)
-func getWorkflowStatuses(pattern, repoOverride string, verbose bool) ([]WorkflowStatus, error) {
+func findWorkflowsByFilenamePattern(pattern, repoOverride string, verbose bool) ([]WorkflowStatus, error) {
 	// This would normally call StatusWorkflows but we need just a simple check
 	// For now, we'll use the gh CLI directly
 	// Request 'path' field so we can match by filename, not by workflow name
@@ -183,7 +202,7 @@ func getWorkflowStatuses(pattern, repoOverride string, verbose bool) ([]Workflow
 		if verbose {
 			fmt.Fprintf(os.Stderr, "Workflow with filename '%s' found in workflow list\n", pattern)
 		}
-		return []WorkflowStatus{{Workflow: pattern}}, nil
+		return []WorkflowStatus{{WorkflowListItem: WorkflowListItem{Workflow: pattern}}}, nil
 	}
 
 	if verbose {

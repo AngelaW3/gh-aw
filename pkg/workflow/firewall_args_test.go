@@ -27,23 +27,51 @@ func TestFirewallArgsInCopilotEngine(t *testing.T) {
 		engine := NewCopilotEngine()
 		steps := engine.GetExecutionSteps(workflowData, "test.log")
 
-		if len(steps) == 0 {
-			t.Fatal("Expected at least one execution step")
+		stepContent := requireCopilotExecutionStep(t, steps)
+
+		// Check that the command contains awf (AWF v0.15.0+ uses chroot mode by default)
+		if !strings.Contains(stepContent, "sudo -E awf") {
+			t.Error("Expected command to contain 'sudo -E awf'")
 		}
 
-		stepContent := strings.Join(steps[0], "\n")
-
-		// Check that the command contains --enable-chroot for AWF v0.13.1+ chroot mode
-		if !strings.Contains(stepContent, "awf --enable-chroot") {
-			t.Error("Expected command to contain 'awf --enable-chroot'")
-		}
-
-		if !strings.Contains(stepContent, "--allow-domains") {
-			t.Error("Expected command to contain '--allow-domains'")
+		// With config file support (default AWF version), domains appear in the JSON config
+		// rather than as a --allow-domains CLI flag. Verify the config JSON is written.
+		if !strings.Contains(stepContent, "allowDomains") {
+			t.Error("Expected command to contain 'allowDomains' in the AWF config JSON")
 		}
 
 		if !strings.Contains(stepContent, "--log-level") {
 			t.Error("Expected command to contain '--log-level'")
+		}
+
+		initSnippet := `GH_AW_DOCKER_HOST_PATH_PREFIX_ARGS=""`
+		dockerHostInitSnippet := `GH_AW_DOCKER_HOST=""`
+		dockerHostConditionSnippet := `if [[ "${DOCKER_HOST:-}" =~ ^tcp:// ]]; then`
+		dockerHostAssignmentSnippet := `GH_AW_DOCKER_HOST="${DOCKER_HOST}"`
+		dockerHostArgsRefSnippet := `${GH_AW_DOCKER_HOST:+--docker-host "$GH_AW_DOCKER_HOST"}`
+		conditionSnippet := `if [[ "${DOCKER_HOST:-}" =~ ^tcp:// ]]; then`
+		flagAssignmentSnippet := `GH_AW_DOCKER_HOST_PATH_PREFIX_ARGS="--docker-host-path-prefix /tmp/gh-aw"`
+		argsRefSnippet := `${GH_AW_DOCKER_HOST_PATH_PREFIX_ARGS}`
+
+		dockerHostInitIdx := strings.Index(stepContent, dockerHostInitSnippet)
+		dockerHostConditionIdx := strings.Index(stepContent, dockerHostConditionSnippet)
+		dockerHostAssignmentIdx := strings.Index(stepContent, dockerHostAssignmentSnippet)
+		dockerHostArgsRefIdx := strings.Index(stepContent, dockerHostArgsRefSnippet)
+		initIdx := strings.Index(stepContent, initSnippet)
+		conditionIdx := -1
+		if initIdx != -1 {
+			conditionOffset := strings.Index(stepContent[initIdx:], conditionSnippet)
+			if conditionOffset != -1 {
+				conditionIdx = initIdx + conditionOffset
+			}
+		}
+		flagIdx := strings.Index(stepContent, flagAssignmentSnippet)
+		argsRefIdx := strings.Index(stepContent, argsRefSnippet)
+		if dockerHostInitIdx == -1 || dockerHostConditionIdx == -1 || dockerHostAssignmentIdx == -1 || dockerHostArgsRefIdx == -1 || dockerHostInitIdx >= dockerHostConditionIdx || dockerHostConditionIdx >= dockerHostAssignmentIdx || dockerHostAssignmentIdx >= dockerHostArgsRefIdx {
+			t.Error("Expected command to initialize docker-host variable, evaluate DOCKER_HOST condition, set --docker-host source variable, then expand --docker-host args in AWF invocation")
+		}
+		if initIdx == -1 || conditionIdx == -1 || flagIdx == -1 || argsRefIdx == -1 || initIdx >= conditionIdx || conditionIdx >= flagIdx || flagIdx >= argsRefIdx {
+			t.Error("Expected command to initialize probe variable, evaluate DOCKER_HOST condition, assign docker-host-path-prefix flag, then expand args variable in AWF invocation")
 		}
 
 		// Verify that --log-dir is included in copilot args for log collection
@@ -69,11 +97,7 @@ func TestFirewallArgsInCopilotEngine(t *testing.T) {
 		engine := NewCopilotEngine()
 		steps := engine.GetExecutionSteps(workflowData, "test.log")
 
-		if len(steps) == 0 {
-			t.Fatal("Expected at least one execution step")
-		}
-
-		stepContent := strings.Join(steps[0], "\n")
+		stepContent := requireCopilotExecutionStep(t, steps)
 
 		// Check that custom args are included
 		if !strings.Contains(stepContent, "--custom-arg") {
@@ -88,9 +112,9 @@ func TestFirewallArgsInCopilotEngine(t *testing.T) {
 			t.Error("Expected command to contain custom arg '--another-flag'")
 		}
 
-		// Verify standard flags are still present
-		if !strings.Contains(stepContent, "--allow-domains") {
-			t.Error("Expected command to still contain '--allow-domains'")
+		// With config file support, domains appear in the JSON config (not as --allow-domains)
+		if !strings.Contains(stepContent, "allowDomains") {
+			t.Error("Expected command to still contain 'allowDomains' in the AWF config JSON")
 		}
 	})
 
@@ -111,11 +135,7 @@ func TestFirewallArgsInCopilotEngine(t *testing.T) {
 		engine := NewCopilotEngine()
 		steps := engine.GetExecutionSteps(workflowData, "test.log")
 
-		if len(steps) == 0 {
-			t.Fatal("Expected at least one execution step")
-		}
-
-		stepContent := strings.Join(steps[0], "\n")
+		stepContent := requireCopilotExecutionStep(t, steps)
 
 		// Check that args with spaces are present (they should be escaped)
 		if !strings.Contains(stepContent, "--message") {
@@ -144,21 +164,17 @@ func TestFirewallArgsInCopilotEngine(t *testing.T) {
 		engine := NewCopilotEngine()
 		steps := engine.GetExecutionSteps(workflowData, "test.log")
 
-		if len(steps) == 0 {
-			t.Fatal("Expected at least one execution step")
+		stepContent := requireCopilotExecutionStep(t, steps)
+
+		// Check that AWF is used for transparent host access (AWF v0.15.0+)
+		// Chroot mode is now the default, so no --enable-chroot flag is needed
+		if !strings.Contains(stepContent, "sudo -E awf") {
+			t.Error("Expected AWF command for transparent host access")
 		}
 
-		stepContent := strings.Join(steps[0], "\n")
-
-		// Check that --enable-chroot is used for transparent host access (AWF v0.13.1+)
-		// This replaces the need for explicit binary mounts like --mount /usr/bin/gh:/usr/bin/gh:ro
-		if !strings.Contains(stepContent, "--enable-chroot") {
-			t.Error("Expected AWF command to contain '--enable-chroot' for transparent host access")
-		}
-
-		// Verify that individual binary mounts are no longer used (replaced by chroot)
+		// Verify that individual binary mounts are not used (chroot mode is default)
 		if strings.Contains(stepContent, "--mount /usr/bin/gh:/usr/bin/gh:ro") {
-			t.Error("Individual binary mounts should be replaced by --enable-chroot mode")
+			t.Error("Individual binary mounts should not be present with default chroot mode")
 		}
 	})
 
@@ -178,16 +194,18 @@ func TestFirewallArgsInCopilotEngine(t *testing.T) {
 		engine := NewCopilotEngine()
 		steps := engine.GetExecutionSteps(workflowData, "test.log")
 
-		if len(steps) == 0 {
-			t.Fatal("Expected at least one execution step")
+		stepContent := requireCopilotExecutionStep(t, steps)
+
+		// With config file support (default AWF version), the image tag is expressed in the
+		// JSON config file rather than as a --image-tag CLI flag.
+		// Verify the image tag version appears in the config JSON.
+		expectedVersion := strings.TrimPrefix(string(constants.DefaultFirewallVersion), "v")
+		if !strings.Contains(stepContent, expectedVersion) {
+			t.Errorf("Expected AWF config JSON to contain image tag version '%s'", expectedVersion)
 		}
-
-		stepContent := strings.Join(steps[0], "\n")
-
-		// Check that --image-tag is included with default version (without v prefix)
-		expectedImageTag := "--image-tag " + strings.TrimPrefix(string(constants.DefaultFirewallVersion), "v")
-		if !strings.Contains(stepContent, expectedImageTag) {
-			t.Errorf("Expected AWF command to contain '%s', got:\n%s", expectedImageTag, stepContent)
+		// imageTag field name must be present
+		if !strings.Contains(stepContent, "imageTag") {
+			t.Error("Expected AWF config JSON to contain 'imageTag' field")
 		}
 	})
 
@@ -209,22 +227,46 @@ func TestFirewallArgsInCopilotEngine(t *testing.T) {
 		engine := NewCopilotEngine()
 		steps := engine.GetExecutionSteps(workflowData, "test.log")
 
-		if len(steps) == 0 {
-			t.Fatal("Expected at least one execution step")
-		}
+		stepContent := requireCopilotExecutionStep(t, steps)
 
-		stepContent := strings.Join(steps[0], "\n")
-
-		// Check that --image-tag is included with custom version (without v prefix)
-		expectedImageTag := "--image-tag " + strings.TrimPrefix(customVersion, "v")
+		// Image tag is now always written to the JSON config file, never as a CLI flag.
+		expectedImageTag := `\"imageTag\":\"` + strings.TrimPrefix(customVersion, "v")
 		if !strings.Contains(stepContent, expectedImageTag) {
-			t.Errorf("Expected AWF command to contain '%s', got:\n%s", expectedImageTag, stepContent)
+			t.Errorf("Expected AWF config JSON to contain '%s', got:\n%s", expectedImageTag, stepContent)
 		}
 
-		// Ensure default version is not used when custom version is specified
-		defaultImageTag := "--image-tag " + strings.TrimPrefix(string(constants.DefaultFirewallVersion), "v")
-		if strings.TrimPrefix(customVersion, "v") != strings.TrimPrefix(string(constants.DefaultFirewallVersion), "v") && strings.Contains(stepContent, defaultImageTag) {
-			t.Error("Should use custom version, not default version")
+		// --image-tag must NOT appear as a CLI flag
+		if strings.Contains(stepContent, "--image-tag") {
+			t.Error("--image-tag should not appear as a CLI flag; it is in the config JSON")
+		}
+	})
+
+	t.Run("skips docker-host-path-prefix probe and arg ref when AWF version is too old", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			Name: "test-workflow",
+			EngineConfig: &EngineConfig{
+				ID: "copilot",
+			},
+			NetworkPermissions: &NetworkPermissions{
+				Firewall: &FirewallConfig{
+					Enabled: true,
+					Version: "v0.25.42",
+				},
+			},
+		}
+
+		engine := NewCopilotEngine()
+		steps := engine.GetExecutionSteps(workflowData, "test.log")
+		stepContent := requireCopilotExecutionStep(t, steps)
+
+		if strings.Contains(stepContent, `GH_AW_DOCKER_HOST_PATH_PREFIX_ARGS=""`) {
+			t.Error("Expected command to skip docker-host-path-prefix probe variable initialization for unsupported AWF versions")
+		}
+		if strings.Contains(stepContent, `GH_AW_DOCKER_HOST_PATH_PREFIX_ARGS="--docker-host-path-prefix /tmp/gh-aw"`) {
+			t.Error("Expected command to skip docker-host-path-prefix assignment for unsupported AWF versions")
+		}
+		if strings.Contains(stepContent, `${GH_AW_DOCKER_HOST_PATH_PREFIX_ARGS}`) {
+			t.Error("Expected command to skip docker-host-path-prefix args variable expansion for unsupported AWF versions")
 		}
 	})
 
@@ -245,11 +287,7 @@ func TestFirewallArgsInCopilotEngine(t *testing.T) {
 		engine := NewCopilotEngine()
 		steps := engine.GetExecutionSteps(workflowData, "test.log")
 
-		if len(steps) == 0 {
-			t.Fatal("Expected at least one execution step")
-		}
-
-		stepContent := strings.Join(steps[0], "\n")
+		stepContent := requireCopilotExecutionStep(t, steps)
 
 		// Check that --ssl-bump flag is included
 		if !strings.Contains(stepContent, "--ssl-bump") {
@@ -275,11 +313,7 @@ func TestFirewallArgsInCopilotEngine(t *testing.T) {
 		engine := NewCopilotEngine()
 		steps := engine.GetExecutionSteps(workflowData, "test.log")
 
-		if len(steps) == 0 {
-			t.Fatal("Expected at least one execution step")
-		}
-
-		stepContent := strings.Join(steps[0], "\n")
+		stepContent := requireCopilotExecutionStep(t, steps)
 
 		// Check that --ssl-bump flag is included
 		if !strings.Contains(stepContent, "--ssl-bump") {
@@ -314,11 +348,7 @@ func TestFirewallArgsInCopilotEngine(t *testing.T) {
 		engine := NewCopilotEngine()
 		steps := engine.GetExecutionSteps(workflowData, "test.log")
 
-		if len(steps) == 0 {
-			t.Fatal("Expected at least one execution step")
-		}
-
-		stepContent := strings.Join(steps[0], "\n")
+		stepContent := requireCopilotExecutionStep(t, steps)
 
 		// Check that --ssl-bump flag is NOT included
 		if strings.Contains(stepContent, "--ssl-bump") {

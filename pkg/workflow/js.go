@@ -1,7 +1,6 @@
 package workflow
 
 import (
-	_ "embed"
 	"fmt"
 	"strings"
 
@@ -10,30 +9,10 @@ import (
 
 var jsLog = logger.New("workflow:js")
 
-//go:embed js/safe_outputs_tools.json
-var safeOutputsToolsJSONContent string
-
-// init registers scripts from js.go with the DefaultScriptRegistry
-// Note: Embedded scripts have been removed - scripts are now provided by actions/setup at runtime
-func init() {
-	jsLog.Print("Script registration completed (embedded scripts removed)")
-}
-
 // All getter functions return empty strings since embedded scripts were removed
 
-func getAddCommentScript() string              { return "" }
-func getAddLabelsScript() string               { return "" }
-func getAssignToAgentScript() string           { return "" }
-func getCreateCodeScanningAlertScript() string { return "" }
-func getCreateDiscussionScript() string        { return "" }
-func getCreateIssueScript() string             { return "" }
-
-//nolint:unused // Only used in integration tests
-func getCreatePRReviewCommentScript() string { return "" }
-func getNoOpScript() string                  { return "" }
-func getNotifyCommentErrorScript() string    { return "" }
-func getCreateProjectScript() string         { return "" }
-func getUploadAssetsScript() string          { return "" }
+func getNotifyCommentErrorScript() string { return "" }
+func getUploadAssetsScript() string       { return "" }
 
 // Public Get* functions return empty strings since embedded scripts were removed
 
@@ -43,20 +22,12 @@ func GetJavaScriptSources() map[string]string {
 
 func GetLogParserScript(name string) string {
 	// Return non-empty placeholder to indicate parser exists
-	// Actual script is loaded at runtime via require() from /opt/gh-aw/actions/
+	// Actual script is loaded at runtime via require() from ${RUNNER_TEMP}/gh-aw/actions/
 	return "EXTERNAL_SCRIPT"
 }
 
 func GetLogParserBootstrap() string {
 	return ""
-}
-
-func GetSafeOutputsMCPServerScript() string {
-	return ""
-}
-
-func GetSafeOutputsToolsJSON() string {
-	return safeOutputsToolsJSONContent
 }
 
 func GetReadBufferScript() string {
@@ -75,27 +46,15 @@ func GetMCPLoggerScript() string {
 	return ""
 }
 
-func GetSafeInputsMCPServerScript() string {
+func GetMCPScriptsMCPServerHTTPScript() string {
 	return ""
 }
 
-func GetSafeInputsMCPServerHTTPScript() string {
+func GetMCPScriptsConfigLoaderScript() string {
 	return ""
 }
 
-func GetSafeInputsConfigLoaderScript() string {
-	return ""
-}
-
-func GetSafeInputsToolFactoryScript() string {
-	return ""
-}
-
-func GetSafeInputsBootstrapScript() string {
-	return ""
-}
-
-func GetSafeInputsValidationScript() string {
+func GetMCPScriptsValidationScript() string {
 	return ""
 }
 
@@ -104,26 +63,6 @@ func GetMCPHandlerShellScript() string {
 }
 
 func GetMCPHandlerPythonScript() string {
-	return ""
-}
-
-func GetSafeOutputsConfigScript() string {
-	return ""
-}
-
-func GetSafeOutputsAppendScript() string {
-	return ""
-}
-
-func GetSafeOutputsHandlersScript() string {
-	return ""
-}
-
-func GetSafeOutputsToolsLoaderScript() string {
-	return ""
-}
-
-func GetSafeOutputsBootstrapScript() string {
 	return ""
 }
 
@@ -274,7 +213,7 @@ func isInsideStringLiteral(text string) bool {
 	inDoubleQuote := false
 	inBacktick := false
 
-	for i := 0; i < len(runes); i++ {
+	for i := range runes {
 		switch runes[i] {
 		case '\'':
 			if !inDoubleQuote && !inBacktick {
@@ -321,7 +260,7 @@ func isInsideRegexLiteral(text string) bool {
 	inBacktick := false
 	inRegex := false
 
-	for i := 0; i < len(runes); i++ {
+	for i := range runes {
 		switch runes[i] {
 		case '\'':
 			if !inDoubleQuote && !inBacktick && !inRegex {
@@ -463,8 +402,8 @@ func FormatJavaScriptForYAML(script string) []string {
 	// Remove JavaScript comments first
 	cleanScript := removeJavaScriptComments(script)
 
-	scriptLines := strings.Split(cleanScript, "\n")
-	for _, line := range scriptLines {
+	scriptLines := strings.SplitSeq(cleanScript, "\n")
+	for line := range scriptLines {
 		// Skip empty lines when inlining to YAML
 		if strings.TrimSpace(line) != "" {
 			formattedLines = append(formattedLines, fmt.Sprintf("            %s\n", line))
@@ -488,72 +427,12 @@ func WriteJavaScriptToYAML(yaml *strings.Builder, script string) {
 	// Remove JavaScript comments first
 	cleanScript := removeJavaScriptComments(script)
 
-	scriptLines := strings.Split(cleanScript, "\n")
-	for _, line := range scriptLines {
+	scriptLines := strings.SplitSeq(cleanScript, "\n")
+	for line := range scriptLines {
 		// Skip empty lines when inlining to YAML
 		if strings.TrimSpace(line) != "" {
 			fmt.Fprintf(yaml, "            %s\n", line)
 		}
-	}
-}
-
-// WriteJavaScriptToYAMLPreservingComments writes a JavaScript script with proper indentation to a strings.Builder
-// while preserving JSDoc and inline comments, but removing TypeScript-specific comments.
-// Used for security-sensitive scripts like redact_secrets.
-func WriteJavaScriptToYAMLPreservingComments(yaml *strings.Builder, script string) {
-	// Validate that script is not empty - this helps catch errors where getter functions
-	// return empty strings after embedded scripts were removed
-	if strings.TrimSpace(script) == "" {
-		jsLog.Print("WARNING: Attempted to write empty JavaScript script to YAML (preserving comments)")
-		return
-	}
-
-	scriptLines := strings.Split(script, "\n")
-	previousLineWasEmpty := false
-	hasWrittenContent := false // Track if we've written any content yet
-
-	for i, line := range scriptLines {
-		trimmed := strings.TrimSpace(line)
-
-		// Skip TypeScript-specific comments
-		if strings.HasPrefix(trimmed, "// @ts-") || strings.HasPrefix(trimmed, "/// <reference") {
-			continue
-		}
-
-		// Handle empty lines
-		if trimmed == "" {
-			// Don't add blank lines at the beginning of the script
-			if !hasWrittenContent {
-				continue
-			}
-
-			// Look ahead to see if the next non-empty line is a JSDoc comment or function
-			shouldKeepBlankLine := false
-			for j := i + 1; j < len(scriptLines); j++ {
-				nextTrimmed := strings.TrimSpace(scriptLines[j])
-				if nextTrimmed == "" {
-					continue
-				}
-				// Keep blank line if followed by JSDoc or function/const/async
-				if strings.HasPrefix(nextTrimmed, "/**") ||
-					strings.HasPrefix(nextTrimmed, "function ") ||
-					strings.HasPrefix(nextTrimmed, "async function") ||
-					strings.HasPrefix(nextTrimmed, "await main(") {
-					shouldKeepBlankLine = true
-				}
-				break
-			}
-
-			if shouldKeepBlankLine && !previousLineWasEmpty {
-				fmt.Fprintf(yaml, "\n")
-				previousLineWasEmpty = true
-			}
-			continue
-		}
-
-		fmt.Fprintf(yaml, "            %s\n", line)
-		previousLineWasEmpty = false
-		hasWrittenContent = true
 	}
 }
 

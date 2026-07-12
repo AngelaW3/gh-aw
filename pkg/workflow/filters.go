@@ -1,6 +1,10 @@
 package workflow
 
-import "github.com/github/gh-aw/pkg/logger"
+import (
+	"slices"
+
+	"github.com/github/gh-aw/pkg/logger"
+)
 
 var filtersLog = logger.New("workflow:filters")
 
@@ -93,7 +97,7 @@ func (c *Compiler) applyPullRequestDraftFilter(data *WorkflowData, frontmatter m
 	// Build condition tree and render
 	existingCondition := data.If
 	conditionTree := BuildConditionTree(existingCondition, draftCondition.Render())
-	data.If = conditionTree.Render()
+	data.If = RenderCondition(conditionTree)
 }
 
 // applyPullRequestForkFilter applies fork filter conditions for pull_request triggers
@@ -165,11 +169,9 @@ func (c *Compiler) applyPullRequestForkFilter(data *WorkflowData, frontmatter ma
 	}
 
 	// If "*" wildcard is present, skip fork filtering (allow all forks)
-	for _, pattern := range allowedForks {
-		if pattern == "*" {
-			filtersLog.Print("Wildcard fork pattern detected, allowing all forks")
-			return // No fork filtering needed
-		}
+	if slices.Contains(allowedForks, "*") {
+		filtersLog.Print("Wildcard fork pattern detected, allowing all forks")
+		return // No fork filtering needed
 	}
 
 	// Build condition for allowed forks with glob support
@@ -187,7 +189,7 @@ func (c *Compiler) applyPullRequestForkFilter(data *WorkflowData, frontmatter ma
 	// Build condition tree and render
 	existingCondition := data.If
 	conditionTree := BuildConditionTree(existingCondition, forkCondition.Render())
-	data.If = conditionTree.Render()
+	data.If = RenderCondition(conditionTree)
 }
 
 // applyLabelFilter applies label name filter conditions for labeled/unlabeled triggers
@@ -426,6 +428,6 @@ func (c *Compiler) applyLabelFilter(data *WorkflowData, frontmatter map[string]a
 		// Build condition tree and render
 		existingCondition := data.If
 		conditionTree := BuildConditionTree(existingCondition, finalCondition.Render())
-		data.If = conditionTree.Render()
+		data.If = RenderCondition(conditionTree)
 	}
 }

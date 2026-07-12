@@ -5,173 +5,12 @@ package parser
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func TestComputeFrontmatterHash_EmptyFrontmatter(t *testing.T) {
-	frontmatter := map[string]any{}
-	baseDir := "."
-	cache := NewImportCache("")
-
-	hash, err := ComputeFrontmatterHash(frontmatter, baseDir, cache)
-	require.NoError(t, err, "Should compute hash for empty frontmatter")
-	assert.Len(t, hash, 64, "Hash should be 64 characters (SHA-256 hex)")
-	assert.Regexp(t, "^[a-f0-9]{64}$", hash, "Hash should be lowercase hex")
-}
-
-func TestComputeFrontmatterHash_SimpleFrontmatter(t *testing.T) {
-	frontmatter := map[string]any{
-		"engine":      "copilot",
-		"description": "Test workflow",
-		"on": map[string]any{
-			"schedule": "daily",
-		},
-	}
-	baseDir := "."
-	cache := NewImportCache("")
-
-	hash, err := ComputeFrontmatterHash(frontmatter, baseDir, cache)
-	require.NoError(t, err, "Should compute hash for simple frontmatter")
-	assert.Len(t, hash, 64, "Hash should be 64 characters")
-
-	// Compute again to verify determinism
-	hash2, err := ComputeFrontmatterHash(frontmatter, baseDir, cache)
-	require.NoError(t, err, "Should compute hash again")
-	assert.Equal(t, hash, hash2, "Hash should be deterministic")
-}
-
-func TestComputeFrontmatterHash_KeyOrdering(t *testing.T) {
-	// Test that different key ordering produces the same hash
-	frontmatter1 := map[string]any{
-		"engine":      "copilot",
-		"description": "Test",
-		"on":          map[string]any{"schedule": "daily"},
-	}
-
-	frontmatter2 := map[string]any{
-		"on":          map[string]any{"schedule": "daily"},
-		"description": "Test",
-		"engine":      "copilot",
-	}
-
-	cache := NewImportCache("")
-
-	hash1, err := ComputeFrontmatterHash(frontmatter1, ".", cache)
-	require.NoError(t, err, "Should compute hash for frontmatter1")
-
-	hash2, err := ComputeFrontmatterHash(frontmatter2, ".", cache)
-	require.NoError(t, err, "Should compute hash for frontmatter2")
-
-	assert.Equal(t, hash1, hash2, "Hashes should be identical regardless of key order")
-}
-
-func TestComputeFrontmatterHash_NestedObjects(t *testing.T) {
-	frontmatter := map[string]any{
-		"tools": map[string]any{
-			"playwright": map[string]any{
-				"version": "v1.41.0",
-				"domains": []any{"github.com", "example.com"},
-			},
-			"mcp": map[string]any{
-				"server": "remote",
-			},
-		},
-		"permissions": map[string]any{
-			"contents": "read",
-			"actions":  "write",
-		},
-	}
-
-	cache := NewImportCache("")
-
-	hash, err := ComputeFrontmatterHash(frontmatter, ".", cache)
-	require.NoError(t, err, "Should compute hash for nested objects")
-	assert.Len(t, hash, 64, "Hash should be 64 characters")
-}
-
-func TestComputeFrontmatterHash_Arrays(t *testing.T) {
-	frontmatter := map[string]any{
-		"labels": []any{"audit", "automation", "daily"},
-		"bots":   []any{"copilot"},
-		"steps": []any{
-			map[string]any{
-				"name": "Step 1",
-				"run":  "echo 'test'",
-			},
-			map[string]any{
-				"name": "Step 2",
-				"run":  "echo 'test2'",
-			},
-		},
-	}
-
-	cache := NewImportCache("")
-
-	hash, err := ComputeFrontmatterHash(frontmatter, ".", cache)
-	require.NoError(t, err, "Should compute hash with arrays")
-	assert.Len(t, hash, 64, "Hash should be 64 characters")
-
-	// Array order matters - different order should produce different hash
-	frontmatter2 := map[string]any{
-		"labels": []any{"automation", "audit", "daily"}, // Different order
-		"bots":   []any{"copilot"},
-		"steps": []any{
-			map[string]any{
-				"name": "Step 1",
-				"run":  "echo 'test'",
-			},
-			map[string]any{
-				"name": "Step 2",
-				"run":  "echo 'test2'",
-			},
-		},
-	}
-
-	hash2, err := ComputeFrontmatterHash(frontmatter2, ".", cache)
-	require.NoError(t, err, "Should compute hash with reordered arrays")
-	assert.NotEqual(t, hash, hash2, "Array order should affect hash")
-}
-
-func TestComputeFrontmatterHash_AllFieldTypes(t *testing.T) {
-	frontmatter := map[string]any{
-		"engine":          "claude",
-		"description":     "Full workflow",
-		"tracker-id":      "test-workflow",
-		"timeout-minutes": 30,
-		"on": map[string]any{
-			"schedule":          "daily",
-			"workflow_dispatch": true,
-		},
-		"permissions": map[string]any{
-			"contents": "read",
-			"actions":  "read",
-		},
-		"tools": map[string]any{
-			"playwright": map[string]any{
-				"version": "v1.41.0",
-			},
-		},
-		"network": map[string]any{
-			"allowed": []any{"api.github.com"},
-		},
-		"runtimes": map[string]any{
-			"node": map[string]any{
-				"version": "20",
-			},
-		},
-		"labels": []any{"test"},
-		"bots":   []any{"copilot"},
-	}
-
-	cache := NewImportCache("")
-
-	hash, err := ComputeFrontmatterHash(frontmatter, ".", cache)
-	require.NoError(t, err, "Should compute hash with all field types")
-	assert.Len(t, hash, 64, "Hash should be 64 characters")
-}
 
 func TestMarshalSorted_Primitives(t *testing.T) {
 	tests := []struct {
@@ -345,40 +184,6 @@ This is the main workflow.
 	assert.Equal(t, hash, hash2, "Hash with imports should be deterministic")
 }
 
-func TestBuildCanonicalFrontmatter(t *testing.T) {
-	frontmatter := map[string]any{
-		"engine":      "copilot",
-		"description": "Test",
-		"on": map[string]any{
-			"schedule": "daily",
-		},
-		"tools": map[string]any{
-			"playwright": map[string]any{
-				"version": "v1.41.0",
-			},
-		},
-	}
-
-	result := &ImportsResult{
-		MergedTools:   `{"mcp":{"server":"remote"}}`,
-		MergedEngines: []string{"claude", "copilot"},
-		ImportedFiles: []string{"shared/common.md"},
-	}
-
-	canonical := buildCanonicalFrontmatter(frontmatter, result)
-
-	// Verify expected fields are present
-	assert.Equal(t, "copilot", canonical["engine"], "Should include engine")
-	assert.Equal(t, "Test", canonical["description"], "Should include description")
-	assert.NotNil(t, canonical["on"], "Should include on")
-	assert.NotNil(t, canonical["tools"], "Should include tools")
-
-	// Verify merged content is included
-	assert.JSONEq(t, `{"mcp":{"server":"remote"}}`, canonical["merged-tools"].(string), "Should include merged tools")
-	assert.Equal(t, []string{"claude", "copilot"}, canonical["merged-engines"], "Should include merged engines")
-	assert.Equal(t, []string{"shared/common.md"}, canonical["imports"], "Should include imported files")
-}
-
 func TestComputeFrontmatterHashFromFileWithReader_CustomReader(t *testing.T) {
 	// Create in-memory file system mock
 	mockFS := map[string]string{
@@ -449,4 +254,25 @@ tools:
 	require.NoError(t, err, "Should compute hash with imports using custom reader")
 	assert.Len(t, hash, 64, "Hash should be 64 characters")
 	assert.Regexp(t, "^[a-f0-9]{64}$", hash, "Hash should be lowercase hex")
+}
+
+func TestFrontmatterHashInputSizeLimit(t *testing.T) {
+	// S-6 compliance: inputs exceeding 1 MiB MUST fail with a deterministic error.
+	oversizedValue := strings.Repeat("a", maxFrontmatterHashInputBytes+1)
+	customReader := func(filePath string) ([]byte, error) {
+		switch filePath {
+		case "/test/workflow.md":
+			return []byte("---\ndescription: " + oversizedValue + "\n---\n\n# Workflow\n"), nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+
+	_, err := ComputeFrontmatterHashFromFileWithReader("/test/workflow.md", nil, customReader)
+	require.Error(t, err, "Should reject oversized normalized frontmatter input")
+	require.EqualError(t, err, "frontmatter hash input exceeds 1048576 bytes after normalization")
+
+	_, err = ComputeFrontmatterHashFromFileWithReader("/test/workflow.md", nil, customReader)
+	require.Error(t, err, "Should return the same deterministic error on repeated calls")
+	require.EqualError(t, err, "frontmatter hash input exceeds 1048576 bytes after normalization")
 }

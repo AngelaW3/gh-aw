@@ -2,106 +2,203 @@
 
 Thank you for your interest in contributing to GitHub Agentic Workflows! We welcome contributions from the community and are excited to work with you.
 
-**⚠️ IMPORTANT: This project requires agentic development using GitHub Copilot Agent. No local development environment is needed or expected.**
+**⚠️ IMPORTANT: This project uses agentic development by a core team (inner-circle) primarily using Copilot coding agent or local coding agents.**
 
-## 🤖 Agentic Development Workflow
+**🚫 Traditional Pull Requests Are Not Enabled for non-Core team members**: If you are not part of the core team, please do not create pull requests directly. Instead, you create detailed agentic plans in issues, discuss with the team, and a core team member will create and implement the PR for you using agents.
 
-GitHub Agentic Workflows is developed **exclusively through GitHub Copilot Agent**. This means:
+This document deals with the contribution process for non-Core team members.
 
-- ✅ **All development happens in pull requests** created by GitHub Copilot Agent
-- ✅ **No local setup required** - agents handle building, testing, and validation
-- ✅ **Automated quality assurance** - CI runs all checks on agent-created PRs
-- ❌ **Local development is not supported** - all work is done through the agent
+## Prerequisites
 
-### Why Agentic Development?
+> ⚠️ **Generic dev environments (e.g. manually installed Node.js, Go, or other tools) are not supported.**
+> This project is designed to be developed inside a **Dev Container** or **GitHub Codespace**, which automatically configures all required tools and runtimes.
 
-This project practices what it preaches: agentic workflows are used to build agentic workflows. Benefits include:
+The recommended way to set up a development environment is to use the provided [Dev Container](.devcontainer/devcontainer.json):
+
+- **GitHub Codespaces** (recommended): Open this repository in a Codespace — everything is pre-configured automatically, including Go, Node.js 24, Docker, and the GitHub CLI.
+- **VS Code Dev Container**: Install the [Dev Containers extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers), then open the repository folder and choose **Reopen in Container**.
+
+The Dev Container installs all required dependencies and runs `make deps` automatically on creation. No manual setup is needed.
+
+If you encounter errors about Node.js or Go versions when running `make deps` or other build commands, this is a sign that you are not using the Dev Container. Please switch to a Dev Container or Codespace environment.
+
+## 🤖 How Development Works
+
+GitHub Agentic Workflows is developed by a core team using agentic development — primarily GitHub Copilot coding agent and local coding agents. This means:
+
+- ✅ **Core team uses agents to create and manage pull requests** - via Copilot coding agent or local agents
+- ✅ **Automated quality assurance** - CI runs all checks on all PRs
+- ✅ **Community contributes through agentic plans** - you craft the plan, the core team executes it
+- ❌ **Traditional pull requests from non-core members are not enabled** - contribute through issues instead
+
+### Why This Approach?
+
+This project practices what it preaches: agentic development is used to build agentic workflows. Benefits include:
 
 - **Consistency**: All changes go through the same automated quality gates
-- **Accessibility**: No need to set up local development environments
-- **Best practices**: Agents follow established patterns and guidelines automatically
 - **Dogfooding**: We use our own tools to build our tools
+- **Best practices**: Agents follow established patterns and guidelines automatically
+- **Quality plans**: Encourages contributors to think through the full implementation before work begins
 
-## 🚀 Quick Start for Contributors
+## 🚀 Quick Start for Community Contributors
 
-### Step 1: Fork the Repository
+⚠️ **If you are not part of the core team, do not create pull requests directly.** Instead, craft a detailed agentic plan in an issue and a core team member will pick it up and implement it using agents.
 
-Fork <https://github.com/github/gh-aw/> to your GitHub account
+### Step 1: Analyze with an Agent (for bug reports)
 
-### Step 2: Open an Issue or Discussion
+**Before filing a contribution request**, use an agent to:
+
+- Scan the source code to identify root causes (for bugs)
+- Analyze execution patterns and trace the issue
+- Research similar issues and solutions
+- Propose specific fixes with code examples
+- Create a comprehensive plan for the changes needed
+
+### Step 2: Open an Issue with Your Agentic Plan
+
+**Create an issue** with your detailed agentic plan:
 
 - Describe what you want to contribute
+- Include your agent's analysis and findings (for bugs)
 - Explain the use case and expected behavior
-- Provide examples if applicable
+- Provide a **complete, step-by-step plan** for the agent to follow
+- Include specific implementation details and examples
 - Tag with appropriate labels (see [Label Guidelines](scratchpad/labels.md))
 
-### Step 3: Create a Pull Request with GitHub Copilot Agent
+See [Reporting Issues and Feature Requests](#reporting-issues-and-feature-requests) for complete guidelines.
 
-Use GitHub Copilot Agent to implement your contribution:
-
-1. **Start from the issue**: Reference the issue number in your PR description
-2. **Provide clear instructions**: Tell the agent what changes you want
-3. **Let the agent work**: The agent will read guidelines, make changes, run tests
-4. **Review and iterate**: The agent will respond to feedback and update the PR
-
-**Example PR description:**
+**Example agentic plan in an issue:**
 
 ```markdown
-Fix #123 - Add support for custom MCP server timeout configuration
+## Add support for custom MCP server timeout configuration
 
-@github-copilot agent, please:
-- Add a `timeout` field to MCP server configuration schema
-- Update validation to accept timeout values between 5-300 seconds
-- Add tests for timeout validation
-- Update documentation with timeout examples
-- Follow error message style guide for validation messages
+### Analysis
+The current MCP server configuration lacks a timeout field, which can cause workflows to hang indefinitely when servers don't respond.
+
+### Implementation Plan
+Please implement the following changes:
+
+1. **Update Schema** (`pkg/parser/schemas/frontmatter.json`):
+   - Add a `timeout` field to MCP server configuration schema
+   - Type: integer
+   - Range: 5-300 seconds
+   - Default: 30 seconds
+
+2. **Update Validation** (`pkg/workflow/mcp_validation.go`):
+   - Add validation for timeout values between 5-300 seconds
+   - Use error message format: "[what's wrong]. [what's expected]. [example]"
+   - Example error: "timeout value 400 exceeds maximum. Expected value between 5-300 seconds. Example: timeout: 60"
+
+3. **Add Tests** (`pkg/workflow/mcp_validation_test.go`):
+   - Test valid timeout values (5, 30, 300)
+   - Test invalid timeout values (0, 4, 301, 1000)
+   - Test missing timeout (should use default)
+
+4. **Update Documentation** (`docs/src/content/docs/reference/frontmatter.md`):
+   - Add timeout field to MCP server configuration examples
+   - Explain timeout behavior and defaults
+   - Show example with custom timeout value
+
+5. **Follow Guidelines**:
+   - Use console formatting from `pkg/console` for CLI output
+   - Follow error message style guide
+   - Run `make agent-finish` before completing
 ```
 
-### Step 4: Agent Handles Everything
+### Step 3: Discuss and Refine with the Team
 
-The GitHub Copilot Agent will:
+Once you've opened the issue:
 
+1. **Core team reviews your plan**: A core team member will look at your issue and may ask clarifying questions
+2. **Iterate on the plan**: Discuss and refine the implementation approach based on team feedback
+3. **Plan gets approved**: A core team member signals they'll pick it up
+
+### Step 4: A Core Team Member Implements the PR
+
+A core team member will:
+
+- Take your agentic plan and use a coding agent (Copilot or local) to implement it
 - Read relevant documentation and specifications
 - Make code changes following established patterns
 - Run `make agent-finish` to validate changes
-- Format code, run linters, execute tests
-- Recompile workflows to ensure compatibility
-- Respond to review feedback and make adjustments
+- Create a PR and handle review feedback and adjustments
 
-### No Local Setup Needed
+**You don't create or own the PR** — the core team member does, using agents as their implementation tool.
 
-You don't need to install Go, Node.js, or any dependencies. The agent runs in GitHub's infrastructure with all tools pre-configured.
+## 📝 How to Contribute as a Community Member
 
-## 📝 How to Contribute via GitHub Copilot Agent
+All community contributions flow through **agentic plans in GitHub issues**. A core team member then picks up the issue and uses a coding agent to implement it in a pull request.
 
-All contributions are made through GitHub Copilot Agent in pull requests. The agent has access to comprehensive documentation and follows established patterns automatically.
+### How the Process Works
 
-### What the Agent Handles
+1. **You create an issue** with a detailed agentic plan describing what needs to be done
+2. **Core team reviews** your plan and may ask questions or suggest refinements
+3. **A core team member picks it up** and uses a coding agent to implement your plan
+4. **The agent follows your instructions** and handles the technical details
+5. **Core team reviews the PR** and provides feedback
+6. **Agent iterates** based on review comments until approved
+7. **PR is merged** when all checks pass and reviews are satisfied
 
-The GitHub Copilot Agent automatically:
+**You do not create pull requests yourself.** Instead, you craft comprehensive plans that a core team member executes using agents.
 
-- **Reads specifications** from `scratchpad/`, `skills/`, and `.github/instructions/`
-- **Follows code organization patterns** (see [scratchpad/code-organization.md](scratchpad/code-organization.md))
-- **Implements validation** following the architecture in [scratchpad/validation-architecture.md](scratchpad/validation-architecture.md)
-- **Uses console formatting** from `pkg/console` for CLI output
-- **Writes error messages** following the [Error Message Style Guide](.github/instructions/error-messages.instructions.md)
-- **Runs all quality checks**: `make agent-finish` (build, test, recompile, format, lint)
-- **Updates documentation** for new features
-- **Creates tests** for new functionality
+### What the Implementing Agent Handles
 
-### Reporting Issues
+When a core team member implements your plan, the coding agent they use will:
 
-Use the GitHub issue tracker to report bugs or request features:
+- **Read specifications** from `scratchpad/`, `skills/`, and `.github/instructions/`
+- **Follow code organization patterns** (see [scratchpad/code-organization.md](scratchpad/code-organization.md))
+- **Implement validation** following the architecture in [scratchpad/validation-architecture.md](scratchpad/validation-architecture.md)
+- **Use console formatting** from `pkg/console` for CLI output
+- **Write error messages** following the [Error Message Style Guide](.github/skills/error-messages/SKILL.md) and [docs guide](docs/src/content/docs/contributing/error-messages.md)
+- **Run all quality checks**: `make agent-finish` (build, test, recompile, format, lint)
+- **Update documentation** for new features
+- **Create tests** for new functionality
 
-- Include detailed steps to reproduce issues
-- Explain the use case for feature requests
-- Provide examples if applicable
+### Reporting Issues and Feature Requests
+
+Before filing an issue, **use an agent to perform thorough analysis and research**. This accelerates implementation and helps maintainers focus on high-quality contributions.
+
+#### 🤖 Use Agents for Bug Analysis
+
+**Bug reports submitted with minimal analysis or research are likely to be ignored.**
+
+Use an agent to analyze the source code, identify root causes, propose fixes, and research similar issues before filing a bug report.
+
+#### 🐛 Debugging Workflow Failures
+
+For workflow failures, use this prompt with your agent:
+
+```markdown
+Please debug this workflow failure:
+https://github.com/owner/repo/actions/runs/RUN_ID
+
+Load [https://github.com/github/gh-aw/.github/skills/agentic-workflows/SKILL.md](https://github.com/github/gh-aw/blob/main/.github/skills/agentic-workflows/SKILL.md) and investigate:
+- Why the workflow failed
+- What tools were missing
+- How to fix the configuration
+
+Generate an investigation report and a plan to address the issue for an agent.
+```
+
+The agent will use `gh aw` or the mcp server to analyze the failure. See [`.github/aw/debug-agentic-workflow.md`](.github/aw/debug-agentic-workflow.md) for details.
+
+#### 📝 Issue Guidelines
+
+When filing issues with agentic plans:
+
+- **Bugs**: Include thorough agent analysis, root cause, proposed fix, and detailed implementation plan
+- **Features**: Explain the use case, provide examples, suggest implementation approach with step-by-step instructions
+- **Workflow failures**: Debug with agents first, then report with analysis and remediation plan
+- **Implementation details**: Be specific about file changes, function names, validation rules, test cases
+- **Complete plans**: The more detailed your plan, the easier it is for the core team to execute it with an agent
 - Follow [Label Guidelines](scratchpad/labels.md)
-- The agent will read the issue and implement fixes in a PR
+- A core team member will pick up the issue and implement your plan using a coding agent
+
+**Quality of the agentic plan directly impacts implementation success.** Provide comprehensive, step-by-step instructions with specific details.
 
 ### Code Quality Standards
 
-GitHub Copilot Agent automatically enforces:
+Core team members and the agents they use follow these standards:
 
 #### Error Messages
 
@@ -169,6 +266,36 @@ The agent places validation logic appropriately:
 
 See [Validation Architecture](scratchpad/validation-architecture.md) for the complete decision tree.
 
+#### File Path Security
+
+All file operations must validate paths to prevent path traversal attacks:
+
+**Use `fileutil.ValidateAbsolutePath` before file operations:**
+
+```go
+import "github.com/github/gh-aw/pkg/fileutil"
+
+// Validate path before reading/writing files
+cleanPath, err := fileutil.ValidateAbsolutePath(userInputPath)
+if err != nil {
+    return fmt.Errorf("invalid path: %w", err)
+}
+content, err := os.ReadFile(cleanPath)
+```
+
+**Security checks performed:**
+- Normalizes path using `filepath.Clean` (removes `.` and `..` components)
+- Verifies path is absolute (blocks relative path traversal)
+- Returns descriptive errors for invalid paths
+
+**When to use:**
+- Before `os.ReadFile`, `os.WriteFile`, `os.Stat`, `os.Open`
+- Before `os.MkdirAll` or other directory operations
+- After constructing paths with `filepath.Join`
+- When processing user-provided file paths
+
+This provides defense-in-depth against path traversal vulnerabilities (e.g., `../../../etc/passwd`).
+
 #### CLI Breaking Changes
 
 The agent evaluates whether changes are breaking:
@@ -184,31 +311,49 @@ For breaking changes, the agent:
 
 See [Breaking CLI Rules](scratchpad/breaking-cli-rules.md) for details.
 
-## 🔄 Pull Request Process via GitHub Copilot Agent
+## 🔄 Pull Request Process for Community Contributions
 
-All pull requests are created and managed by GitHub Copilot Agent:
+All community-sourced pull requests are created and managed by core team members using coding agents:
 
-1. **Issue or discussion first:**
-   - Open an issue describing what needs to be done
-   - Provide clear context and examples
+1. **Create an issue with your agentic plan:**
+   - Open an issue describing what needs to be done in detail
+   - Provide a complete, step-by-step implementation plan
+   - Include clear context, examples, and specific technical details
    - Tag appropriately using [Label Guidelines](scratchpad/labels.md)
 
-2. **Agent creates the PR:**
-   - Mention `@github-copilot agent` with instructions
-   - Agent reads specifications and guidelines
-   - Agent makes changes following established patterns
-   - Agent runs `make agent-finish` automatically
+2. **Core team reviews and engages:**
+   - A core team member reviews your agentic plan
+   - They may ask questions, suggest changes, or refine the approach
+   - If the plan looks good, a core team member picks it up
 
-3. **Automated quality checks:**
-   - CI runs on agent-created PRs
+3. **Core team member creates and implements the PR using an agent:**
+   - They run the plan through a coding agent (Copilot or local)
+   - The agent reads specifications and guidelines
+   - The agent makes changes following established patterns
+   - The agent runs `make agent-finish` automatically
+
+4. **Automated quality checks:**
+   - CI runs on all PRs
    - All checks must pass (build, test, lint, recompile)
-   - Agent responds to CI failures and fixes them
+   - The core team member addresses any CI failures
 
-4. **Review and iterate:**
-   - Maintainers review the PR
+5. **Review and iterate:**
+   - Core team reviews the PR
    - Provide feedback as comments
-   - Agent responds to feedback and makes adjustments
+   - Agent-assisted revisions are made as needed
    - Once approved, PR is merged
+
+### PR Lifecycle Tip (Core Team)
+
+When implementing community contributions using an agent:
+
+- Create the pull request as **draft**.
+- Move it to **Ready for review** and approve required CI workflows.
+- Run the `pr-finisher` skill (automates final review/check/mergeability hardening) to get to green.
+- For features that deeply impact the engine, add the `smoke` label and approve workflows.
+- If no smoke run is queued after setting `smoke`, or additional changes require another smoke run, toggle the `smoke` label (remove and re-add) and approve workflows again.
+
+**Remember: As a community contributor, you don't create the PR yourself.** You create an issue with a detailed plan, discuss it with the team, and a core team member creates the PR using agents.
 
 ### What Gets Validated
 
@@ -221,9 +366,9 @@ Every agent-created PR automatically runs:
 - `make fmt` - Formats Go code
 - `make lint-errors` - Validates error message quality
 
-## 🏗️ Project Structure (For Agent Reference)
+## 🏗️ Project Structure
 
-The agent understands this structure:
+This structure is useful context when writing your agentic plan, so the core team's agent can navigate the codebase effectively:
 
 ```text
 /
@@ -354,11 +499,44 @@ Quick reference:
 - `make test` - Full test suite (~30s)
 - `make agent-finish` - Complete validation before committing
 
+### Compiling against a different actions repository
+
+When working on changes that span both `github/gh-aw` and `github/gh-aw-actions`, you can compile workflows against a fork or branch of the actions repository:
+
+```bash
+# Compile against a fork with a specific branch
+./gh-aw compile --action-mode action \
+  --actions-repo myorg/my-aw-actions \
+  --action-tag my-feature-branch \
+  .github/workflows/my-workflow.md
+
+# Compile with a specific tag or SHA
+./gh-aw compile --action-mode action \
+  --action-tag abc123def456 \
+  .github/workflows/my-workflow.md
+```
+
+- `--action-mode action` — Required with `--actions-repo`. References actions as GitHub Actions from an external repository instead of inlining scripts locally.
+- `--actions-repo <owner/repo>` — Override the default `github/gh-aw-actions` repository.
+- `--action-tag <tag-or-sha>` — Pin action references to a specific tag, branch, or commit SHA.
+
+Use these flags when testing workflow behavior against a branch in `github/gh-aw-actions` before a release is cut.
+
+## 🚫 Spam Prevention
+
+**Be nice, don't spam.** The project maintainers reserve the right to clean up spam, unsolicited promotions, or off-topic content as needed to keep discussions focused and valuable for all contributors.
+
+This includes but is not limited to:
+- Repeated identical or similar comments across multiple issues or pull requests
+- Unsolicited promotional content or advertisements
+- Off-topic comments that don't contribute to the discussion
+- Automated bot comments without prior approval
+
 ## 🤝 Community
 
 - Join the `#continuous-ai` channel in the [GitHub Next Discord](https://gh.io/next-discord)
 - Participate in discussions on GitHub issues
-- Collaborate through GitHub Copilot Agent PRs
+- Collaborate by crafting high-quality agentic plans for the core team to implement
 
 ## 📜 Code of Conduct
 
@@ -366,20 +544,100 @@ This project follows the GitHub Community Guidelines. Please be respectful and i
 
 ## ❓ Getting Help
 
-- **For bugs or features**: Open a GitHub issue and work with the agent
+- **For bugs or features**: Open a GitHub issue with a detailed agentic plan
 - **For questions**: Ask in issues, discussions, or Discord
-- **For examples**: Look at existing agent-created PRs
+- **For examples**: Look at existing issues and PRs created by core team members
+- **Remember**: You don't create PRs - you create issues with plans that a core team member implements using agents
 
-## 🎯 Why No Local Development?
+## 🚀 Release Process
 
-This project is built using agentic workflows to demonstrate their capabilities:
+> **For core team maintainers only.** Community members do not participate in releasing.
+
+Releases are defined in `.github/workflows/release.md` and triggered from the compiled GitHub Actions workflow.
+
+The team follows a **weekly or bi-weekly minor release cadence**, similar to VS Code's release practices. Version numbers increment the minor component on each release cycle — not on the basis of change scope. Patch releases are reserved for urgent fixes between cycles; major releases are used for significant breaking changes only.
+
+> **Note:** The release workflow publishes the new version as a **prerelease** on GitHub with `latest=false`. Prereleases are floated for a few days. On Monday, maintainers promote the last known good prerelease to stable so `latest` resolves to that release. Immediately after promotion, a new minor pre-release is kicked off to start the next cycle.
+
+### Steps
+
+1. **Launch the release action**
+
+   Go to [Actions → Release](https://github.com/github/gh-aw/actions/workflows/release.lock.yml) and click **Run workflow**. Select the release type (`patch`, `minor`, or `major`) and start the run.
+
+   The workflow will build the release binaries, push a new git tag, and then pause — waiting for a required manual step before publishing.
+
+2. **Complete the sync in `github/gh-aw-actions`**
+
+   While the workflow is paused at the `gh-aw-actions-release` environment gate, complete the required handoff in [`github/gh-aw-actions`](https://github.com/github/gh-aw-actions/actions/workflows/sync-actions.yml):
+
+   a. **Run the sync-actions workflow** — go to [Actions → sync-actions](https://github.com/github/gh-aw-actions/actions/workflows/sync-actions.yml) and trigger it with the new release tag (e.g. `v1.2.3`).
+
+   b. **Merge the PR** — the sync-actions workflow will open a pull request in `github/gh-aw-actions`. Review and merge it to bring the tag into that repository.
+
+3. **Approve the environment gate**
+
+   Return to the paused release run in [`github/gh-aw`](https://github.com/github/gh-aw/actions). Approve the **`gh-aw-actions-release`** environment gate. The workflow will verify that the new tag exists in `github/gh-aw-actions` and then publish the GitHub release as a **prerelease**.
+
+4. **Promote to latest on Monday** _(manual step)_
+
+   After floating prereleases for a few days and confirming stability, on Monday:
+
+   a. **Edit the GitHub release** — go to the [Releases page](https://github.com/github/gh-aw/releases), open the new prerelease, uncheck **This is a pre-release**, and save. This promotes the release to a stable full release.
+
+   b. **Move `latest` to the promoted release** — GitHub resolves `latest` to the most recent non-prerelease release. Promoting the selected prerelease in step (a) updates `latest` automatically.
+
+   Users who install with `version: latest` (the default) will now receive the new release.
+
+5. **Start the next release cycle** _(immediately after promotion)_
+
+   Following the weekly/bi-weekly cadence, kick off a new `minor` release right after promoting the previous one to stable. Repeat steps 1–3 to publish it as a prerelease. This prerelease then floats until the next Monday, when it becomes the new stable release.
+
+   > [!TIP]
+   > Always select `minor` when starting a new cycle. Use `patch` only for urgent fixes within a cycle, and `major` only for significant breaking changes.
+
+### Summary
+
+```
+Launch release action (minor)
+        │
+        ▼
+Workflow pushes tag & pauses
+        │
+        ▼
+Run sync-actions in github/gh-aw-actions (with new tag)
+        │
+        ▼
+Merge the sync-actions PR
+        │
+        ▼
+Approve the gh-aw-actions-release environment gate
+        │
+        ▼
+Release published as prerelease 🎉
+        │
+        ▼  (Monday — manual)
+Promote prerelease → full release on GitHub Releases page
+        │
+        ▼
+'latest' now resolves to the new version ✅
+        │
+        ▼  (same day — start next cycle)
+Launch next minor release action → new prerelease published
+```
+
+## 🎯 Why This Contribution Model?
+
+This project is built by a core team using agentic development to demonstrate and dogfood the capabilities of GitHub Agentic Workflows:
 
 - **Dogfooding**: We use our own tools to build our tools
-- **Accessibility**: No need for complex local setup
-- **Consistency**: All changes go through the same automated process
-- **Best practices**: Agents follow guidelines automatically
+- **Consistency**: All changes go through the same automated quality gates
+- **Best practices**: Agents follow established guidelines automatically
 - **Focus on outcomes**: Describe what you want, not how to build it
+- **Quality plans**: Encourages contributors to think through the full implementation before work begins
 
-The [Development Guide](DEVGUIDE.md) exists as reference for the agent, not for local setup.
+Community members contribute by crafting detailed agentic plans that the core team picks up and implements. **This keeps the bar high** — well-thought-out plans lead to well-executed PRs.
+
+The [Development Guide](DEVGUIDE.md) is the reference guide used by core team members and their agents.
 
 Thank you for contributing to GitHub Agentic Workflows! 🤖🎉

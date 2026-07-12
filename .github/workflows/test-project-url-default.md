@@ -1,9 +1,16 @@
 ---
+private: true
+emoji: "🧪"
 name: Test Project URL Explicit Requirement
 engine: copilot
 on:
   workflow_dispatch:
+timeout-minutes: 10
 
+imports:
+  - shared/otlp.md
+tools:
+  cli-proxy: true
 safe-outputs:
   update-project:
     max: 5
@@ -11,8 +18,8 @@ safe-outputs:
   create-project-status-update:
     max: 1
     project: "https://github.com/orgs/<ORG>/projects/<NUMBER>"
-imports:
-  - shared/mood.md
+features:
+  gh-aw-detection: true
 ---
 
 # Test Explicit Project URL Requirement
@@ -61,3 +68,5 @@ running the workflow.
 ```
 
 The agent must always provide the project URL explicitly in the output message.
+
+{{#runtime-import shared/noop-reminder.md}}

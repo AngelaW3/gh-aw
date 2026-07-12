@@ -6,7 +6,9 @@ const path = require("path");
 
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { globPatternToRegex } = require("./glob_pattern_helpers.cjs");
-const { execGitSync } = require("./git_helpers.cjs");
+const { execGitSync, getGitAuthEnv } = require("./git_helpers.cjs");
+const { parseAllowedRepos, validateRepo } = require("./repo_helpers.cjs");
+const { pushSignedCommits } = require("./push_signed_commits.cjs");
 
 /**
  * Push repo-memory changes to git branch
@@ -17,6 +19,8 @@ const { execGitSync } = require("./git_helpers.cjs");
  *   BRANCH_NAME: Branch name to push to
  *   MAX_FILE_SIZE: Maximum file size in bytes
  *   MAX_FILE_COUNT: Maximum number of files per commit
+ *   MAX_PATCH_SIZE: Maximum total patch size in bytes (default: 10240 = 10KB)
+ *   ALLOWED_EXTENSIONS: JSON array of allowed file extensions (e.g., '[".json",".txt"]')
  *   FILE_GLOB_FILTER: Optional space-separated list of file patterns (e.g., "*.md metrics/** data/**")
  *                     Supports * (matches any chars except /) and ** (matches any chars including /)
  *
@@ -42,17 +46,36 @@ async function main() {
   const branchName = process.env.BRANCH_NAME;
   const maxFileSize = parseInt(process.env.MAX_FILE_SIZE || "10240", 10);
   const maxFileCount = parseInt(process.env.MAX_FILE_COUNT || "100", 10);
+  const maxPatchSize = parseInt(process.env.MAX_PATCH_SIZE || "10240", 10);
   const fileGlobFilter = process.env.FILE_GLOB_FILTER || "";
+  const formatJSON = process.env.FORMAT_JSON === "true";
+
+  // Parse allowed extensions with error handling
+  let allowedExtensions = [".json", ".jsonl", ".txt", ".md", ".csv"];
+  if (process.env.ALLOWED_EXTENSIONS) {
+    try {
+      allowedExtensions = JSON.parse(process.env.ALLOWED_EXTENSIONS);
+    } catch (/** @type {any} */ error) {
+      core.setFailed(`Failed to parse ALLOWED_EXTENSIONS environment variable: ${error.message}. Expected JSON array format.`);
+      return;
+    }
+  }
+
   const ghToken = process.env.GH_TOKEN;
   const githubRunId = process.env.GITHUB_RUN_ID || "unknown";
+  const githubServerUrl = process.env.GITHUB_SERVER_URL || "https://github.com";
+  const serverHost = githubServerUrl.replace(/^https?:\/\//, "");
 
   // Log environment variable configuration for debugging
   core.info("Environment configuration:");
   core.info(`  MEMORY_ID: ${memoryId}`);
   core.info(`  MAX_FILE_SIZE: ${maxFileSize}`);
   core.info(`  MAX_FILE_COUNT: ${maxFileCount}`);
+  core.info(`  MAX_PATCH_SIZE: ${maxPatchSize}`);
+  core.info(`  ALLOWED_EXTENSIONS: ${JSON.stringify(allowedExtensions)}`);
   core.info(`  FILE_GLOB_FILTER: ${fileGlobFilter ? `"${fileGlobFilter}"` : "(empty - all files accepted)"}`);
   core.info(`  FILE_GLOB_FILTER length: ${fileGlobFilter.length}`);
+  core.info(`  FORMAT_JSON: ${formatJSON}`);
 
   /** @param {unknown} value */
   function isPlainObject(value) {
@@ -78,6 +101,42 @@ async function main() {
     return;
   }
 
+  // Validate branch name against the naming constraints enforced by the compiler:
+  //
+  //  Non-wiki memory (default): "memory/{id}" or "{custom-prefix}/{id}"
+  //    - The branch prefix is validated at compile time: 4-32 alphanumeric/hyphen/underscore chars
+  //    - generateDefaultBranchName() always produces "{prefix}/{id}" with a "/" separator
+  //  Wiki memory: bare branch name, typically "master" or "main"
+  //    - Wikis use the repository's default branch and never create an orphan
+  //    - The target repo is already appended with ".wiki" by the compiler
+  //
+  // At runtime we enforce:
+  //   1. Namespaced branches (contain "/") to prevent pushing to top-level branches like "main"
+  //   2. Known wiki branch names ("master", "main", "gh-pages") are only valid when
+  //      TARGET_REPO ends with ".wiki" – the compiler always appends ".wiki" for wiki memory.
+  const isNamespaced = /^[a-zA-Z0-9_-]+\/.+/.test(branchName);
+  const isKnownWikiBranch = branchName === "master" || branchName === "main" || branchName === "gh-pages";
+  const isWikiRepo = targetRepo.endsWith(".wiki");
+  if (!isNamespaced && !isKnownWikiBranch) {
+    core.setFailed(`ERR_VALIDATION: Invalid branch name "${branchName}": branch name must be namespaced (e.g. "memory/default") or a known wiki branch ("master", "main", "gh-pages")`);
+    return;
+  }
+  if (isKnownWikiBranch && !isWikiRepo) {
+    core.setFailed(`ERR_VALIDATION: Branch name "${branchName}" is only valid for wiki repositories (TARGET_REPO must end with ".wiki", got "${targetRepo}")`);
+    return;
+  }
+
+  // Validate target repository against allowlist
+  const allowedReposEnv = process.env.REPO_MEMORY_ALLOWED_REPOS?.trim();
+  const allowedRepos = parseAllowedRepos(allowedReposEnv);
+  const defaultRepo = `${context.repo.owner}/${context.repo.repo}`;
+
+  const repoValidation = validateRepo(targetRepo, defaultRepo, allowedRepos);
+  if (!repoValidation.valid) {
+    core.setFailed(`E004: ${repoValidation.error}`);
+    return;
+  }
+
   // Source directory with memory files (artifact location)
   // The artifactDir IS the memory directory (no nested structure needed)
   const sourceMemoryPath = artifactDir;
@@ -92,33 +151,114 @@ async function main() {
   const workspaceDir = process.env.GITHUB_WORKSPACE || process.cwd();
   core.info(`Working in repository: ${workspaceDir}`);
 
-  // Disable sparse checkout to work with full branch content
-  // This is necessary because checkout was configured with sparse-checkout
-  core.info(`Disabling sparse checkout...`);
-  try {
-    execGitSync(["sparse-checkout", "disable"], { stdio: "pipe" });
-  } catch (error) {
-    // Ignore if sparse checkout wasn't enabled
-    core.info("Sparse checkout was not enabled or already disabled");
-  }
+  // Split targetRepo into owner and repo name here so they are available for
+  // the GitHub REST API seeding calls below (before the checkout block).
+  const [targetOwner, targetRepoName] = targetRepo.split("/");
 
   // Checkout or create the memory branch
+  // Note: we do NOT disable sparse checkout here. Disabling sparse checkout on a
+  // large repository forces git to materialize all tracked files into the working
+  // tree, which can exhaust pipe buffers (ENOBUFS) when thousands of files are
+  // involved. The memory branch only holds a handful of small files, so sparse
+  // checkout does not need to be altered for either case below.
   core.info(`Checking out branch: ${branchName}...`);
+
+  // baseRef: the remote branch HEAD SHA before we make our local commit.
+  // Used by pushSignedCommits to compute git rev-list baseRef..HEAD (i.e. only
+  // our new commit) and as the OCC token for the GraphQL createCommitOnBranch
+  // mutation.  Empty string when the branch is brand new (orphan).
+  let baseRef = "";
+
   try {
-    const repoUrl = `https://x-access-token:${ghToken}@github.com/${targetRepo}.git`;
+    const repoUrl = `https://x-access-token:${ghToken}@${serverHost}/${targetRepo}.git`;
 
     // Try to fetch the branch
     try {
-      execGitSync(["fetch", repoUrl, `${branchName}:${branchName}`], { stdio: "pipe" });
+      execGitSync(["fetch", repoUrl, `${branchName}:${branchName}`], { stdio: "pipe", suppressLogs: true });
       execGitSync(["checkout", branchName], { stdio: "inherit" });
       core.info(`Checked out existing branch: ${branchName}`);
+      // Capture the remote HEAD SHA so pushSignedCommits can compute which
+      // local commits are new (rev-list range: baseRef..HEAD).
+      baseRef = execGitSync(["rev-parse", "HEAD"]).trim();
+      core.info(`Captured baseRef for signed commit push: ${baseRef}`);
     } catch (fetchError) {
-      // Branch doesn't exist, create orphan branch
-      core.info(`Branch ${branchName} does not exist, creating orphan branch...`);
-      execGitSync(["checkout", "--orphan", branchName], { stdio: "inherit" });
-      // Use --ignore-unmatch to avoid failure when directory is empty
-      execGitSync(["rm", "-r", "-f", "--ignore-unmatch", "."], { stdio: "pipe" });
-      core.info(`Created orphan branch: ${branchName}`);
+      // Determine whether the fetch failed because the branch does not exist
+      // (expected for new memory branches) or because of a network / auth
+      // problem (unexpected – must surface as a real error and must NOT fall
+      // through to orphan-branch creation).
+      const fetchErrMsg = fetchError instanceof Error ? fetchError.message : String(fetchError);
+      const isMissingBranch = /couldn't find remote ref/i.test(fetchErrMsg) || /remote branch .* not found/i.test(fetchErrMsg);
+      if (!isMissingBranch) {
+        // Re-throw so the outer catch calls core.setFailed with the real cause.
+        throw fetchError;
+      }
+
+      // Branch doesn't exist – attempt to seed it via the GitHub REST API so
+      // the seed commit is server-signed, satisfying "Require signed commits"
+      // branch protection rules.  Commits created via the REST API with
+      // GITHUB_TOKEN are automatically signed by GitHub.
+      const EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+      try {
+        core.info(`Branch ${branchName} does not exist, seeding via GitHub REST API...`);
+        const { data: seedCommit } = await github.rest.git.createCommit({
+          owner: targetOwner,
+          repo: targetRepoName,
+          message: `Initialize ${branchName}`,
+          tree: EMPTY_TREE_SHA,
+          parents: [],
+        });
+        let useApiSeedSha = true;
+        try {
+          await github.rest.git.createRef({
+            owner: targetOwner,
+            repo: targetRepoName,
+            ref: `refs/heads/${branchName}`,
+            sha: seedCommit.sha,
+          });
+        } catch (createRefError) {
+          // GitHub returns HTTP 422 with "Reference already exists" when the
+          // branch was created concurrently between our fetch-check and this
+          // createRef call.  Check for either the status code or the message
+          // text since different Octokit versions surface errors differently.
+          // Treat as success and use the existing branch instead.
+          const createRefErrMsg = createRefError instanceof Error ? createRefError.message : String(createRefError);
+          if (!/422|Reference already exists/i.test(createRefErrMsg)) {
+            throw createRefError;
+          }
+          core.info(`Branch ${branchName} was created concurrently (422 Reference already exists); using existing branch.`);
+          useApiSeedSha = false;
+        }
+        // Fetch the newly seeded (or concurrently created) branch and check it out.
+        execGitSync(["fetch", repoUrl, `${branchName}:${branchName}`], { stdio: "pipe", suppressLogs: true });
+        execGitSync(["checkout", branchName], { stdio: "inherit" });
+        // Set baseRef to the seed commit SHA (or the existing branch HEAD for
+        // the 422 concurrent-creation case) so pushSignedCommits can use the
+        // GraphQL signed-commit path instead of the unsigned git push fallback.
+        baseRef = useApiSeedSha ? seedCommit.sha : execGitSync(["rev-parse", "HEAD"]).trim();
+        core.info(`Seeded and checked out new branch ${branchName} via GitHub API (baseRef: ${baseRef})`);
+      } catch (seedError) {
+        // Fallback: API seeding failed (e.g. insufficient token permissions).
+        // Fall back to the original orphan-branch + git push path and emit a
+        // warning so the operator knows signed commits may not be produced.
+        core.warning(`Failed to seed branch ${branchName} via GitHub API, falling back to orphan branch: ${getErrorMessage(seedError)}`);
+        // baseRef stays "" — pushSignedCommits will use git push for this
+        // orphan-branch first push (unsigned, may be rejected by strict rulesets).
+        core.info(`Branch ${branchName} does not exist, creating orphan branch...`);
+        execGitSync(["checkout", "--orphan", branchName], { stdio: "inherit" });
+        // Reset the index to an empty tree. This is O(1) regardless of how many
+        // files the source branch contained, avoiding the ENOBUFS error that
+        // "git rm -rf ." (with stdio:pipe) causes on large repos (10K+ files).
+        execGitSync(["read-tree", "--empty"], { stdio: "pipe" });
+        // Clean the working directory using Node.js so we never pipe large git
+        // output back through spawnSync buffers.
+        core.info("Cleaning working directory for orphan branch...");
+        for (const entry of fs.readdirSync(workspaceDir)) {
+          if (entry !== ".git") {
+            fs.rmSync(path.join(workspaceDir, entry), { recursive: true, force: true });
+          }
+        }
+        core.info(`Created orphan branch: ${branchName}`);
+      }
     }
   } catch (error) {
     core.setFailed(`Failed to checkout branch: ${getErrorMessage(error)}`);
@@ -164,7 +304,8 @@ async function main() {
 
         // Validate file name patterns if filter is set
         if (fileGlobFilter) {
-          const patterns = fileGlobFilter.trim().split(/\s+/).filter(Boolean).map(globPatternToRegex);
+          const patternStrs = fileGlobFilter.trim().split(/\s+/).filter(Boolean);
+          const patterns = patternStrs.map(pattern => globPatternToRegex(pattern));
 
           // Test patterns against the relative file path within the memory directory
           // Patterns are specified relative to the memory artifact directory, not the branch path
@@ -177,8 +318,7 @@ async function main() {
 
           const matchResults = patterns.map((pattern, idx) => {
             const matches = pattern.test(normalizedRelPath);
-            const patternStr = fileGlobFilter.trim().split(/\s+/).filter(Boolean)[idx];
-            core.debug(`  Pattern ${idx + 1}: "${patternStr}" -> ${pattern.source} -> ${matches ? "✓ MATCH" : "✗ NO MATCH"}`);
+            core.debug(`  Pattern ${idx + 1}: "${patternStrs[idx]}" -> ${pattern.source} -> ${matches ? "✓ MATCH" : "✗ NO MATCH"}`);
             return matches;
           });
 
@@ -187,7 +327,6 @@ async function main() {
             core.warning(`Skipping file that does not match allowed patterns: ${normalizedRelPath}`);
             core.info(`  File path being tested (relative to artifact): ${normalizedRelPath}`);
             core.info(`  Configured patterns: ${fileGlobFilter}`);
-            const patternStrs = fileGlobFilter.trim().split(/\s+/).filter(Boolean);
             patterns.forEach((pattern, idx) => {
               core.info(`    Pattern: "${patternStrs[idx]}" -> Regex: ${pattern.source} -> ${matchResults[idx] ? "✅ MATCH" : "❌ NO MATCH"}`);
             });
@@ -230,14 +369,19 @@ async function main() {
     return;
   }
 
-  // Validate file count
-  if (filesToCopy.length > maxFileCount) {
-    core.setFailed(`Too many files (${filesToCopy.length} > ${maxFileCount})`);
+  if (filesToCopy.length === 0) {
+    core.info("No files to copy from artifact");
     return;
   }
 
-  if (filesToCopy.length === 0) {
-    core.info("No files to copy from artifact");
+  // Validate file types before copying
+  const { validateMemoryFiles } = require("./validate_memory_files.cjs");
+  const validation = validateMemoryFiles(sourceMemoryPath, "repo", allowedExtensions);
+  if (!validation.valid) {
+    const errorMessage = `File type validation failed: Found ${validation.invalidFiles.length} file(s) with invalid extensions. Only ${allowedExtensions.join(", ")} are allowed. Invalid files: ${validation.invalidFiles.join(", ")}`;
+    core.setOutput("validation_failed", "true");
+    core.setOutput("validation_error", errorMessage);
+    core.setFailed(errorMessage);
     return;
   }
 
@@ -269,28 +413,142 @@ async function main() {
     }
   }
 
+  // Format JSON files if requested
+  if (formatJSON) {
+    core.info("FORMAT_JSON is enabled: formatting .json files as human-readable...");
+
+    /**
+     * Recursively find and format all .json files under a directory
+     * @param {string} dirPath - Directory to scan
+     */
+    function formatJSONFilesInDir(dirPath) {
+      const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+      for (const entry of entries) {
+        const fullPath = path.join(dirPath, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name !== ".git") {
+            formatJSONFilesInDir(fullPath);
+          }
+        } else if (entry.isFile() && entry.name.endsWith(".json")) {
+          try {
+            const raw = fs.readFileSync(fullPath, "utf8");
+            if (!raw.trim()) {
+              continue;
+            }
+            const parsed = JSON.parse(raw);
+            const formatted = JSON.stringify(parsed, null, 2) + "\n";
+            if (raw !== formatted) {
+              const formattedSize = Buffer.byteLength(formatted, "utf8");
+              if (formattedSize > maxFileSize) {
+                const sizeError = new Error(`Formatted JSON exceeds MAX_FILE_SIZE: ${path.relative(destMemoryPath, fullPath)} (${formattedSize} bytes > ${maxFileSize} bytes)`);
+                sizeError.name = "FormatJSONSizeLimitError";
+                throw sizeError;
+              }
+              fs.writeFileSync(fullPath, formatted, "utf8");
+              core.info(`Formatted JSON: ${path.relative(destMemoryPath, fullPath)}`);
+            }
+          } catch (/** @type {any} */ error) {
+            if (error?.name === "FormatJSONSizeLimitError") {
+              throw error;
+            }
+            core.warning(`Skipping JSON formatting for ${path.relative(destMemoryPath, fullPath)}: ${error.message}`);
+          }
+        }
+      }
+    }
+
+    try {
+      formatJSONFilesInDir(destMemoryPath);
+    } catch (error) {
+      core.setFailed(`Failed to format JSON files: ${getErrorMessage(error)}`);
+      return;
+    }
+  }
+
   // Check if we have any changes to commit
-  let hasChanges = false;
+  let changedFileCount = 0;
   try {
     const status = execGitSync(["status", "--porcelain"]);
-    hasChanges = status.trim().length > 0;
+    const changedEntries = status
+      .split("\n")
+      .map(line => line.trim())
+      .filter(Boolean);
+    changedFileCount = changedEntries.length;
   } catch (error) {
     core.setFailed(`Failed to check git status: ${getErrorMessage(error)}`);
     return;
   }
 
-  if (!hasChanges) {
+  if (changedFileCount === 0) {
     core.info("No changes detected after copying files");
     return;
   }
 
+  if (changedFileCount > maxFileCount) {
+    core.setFailed(`Too many changed files in working directory (${changedFileCount} > ${maxFileCount})`);
+    return;
+  }
+
+  core.info(`Changed files detected after copying: ${changedFileCount}`);
   core.info("Changes detected, committing and pushing...");
 
-  // Stage all changes
+  // Stage all changes.
+  // --sparse: "Allow updating index entries outside of the sparse-checkout cone.
+  // Normally, git add refuses to update index entries whose paths do not fit
+  // within the sparse-checkout cone, since those files might be removed from the
+  // working tree without warning." (git-add(1))
+  // This is required because "git checkout --orphan" can re-activate
+  // sparse-checkout, causing a plain "git add ." to silently skip or reject
+  // files on the first run for a new memory branch.
   try {
-    execGitSync(["add", "."], { stdio: "inherit" });
+    execGitSync(["add", "--sparse", "."], { stdio: "inherit" });
   } catch (error) {
     core.setFailed(`Failed to stage changes: ${getErrorMessage(error)}`);
+    return;
+  }
+
+  // Validate total patch size before committing
+  // Only additions (new content) are counted toward the patch size limit.
+  // Deletions are ignored since removing content is acceptable and does not
+  // contribute to the size of the content being pushed.
+  try {
+    const patchContent = execGitSync(["diff", "--cached"], { stdio: "pipe" });
+    // Count only added lines (starting with '+', excluding '+++' file-header lines)
+    const addedSizeBytes = patchContent
+      .split("\n")
+      .filter(line => line.startsWith("+") && !line.startsWith("+++"))
+      .reduce((sum, line) => sum + Buffer.byteLength(line + "\n", "utf8"), 0);
+    const patchSizeBytes = addedSizeBytes;
+    const patchSizeKb = Math.ceil(patchSizeBytes / 1024);
+    const maxPatchSizeKb = Math.floor(maxPatchSize / 1024);
+    // Allow 20% overhead to account for git diff format (headers, context lines, etc.)
+    const effectiveMaxPatchSize = Math.floor(maxPatchSize * 1.2);
+    const effectiveMaxPatchSizeKb = Math.floor(effectiveMaxPatchSize / 1024);
+    const patchSizeMessage = `Patch additions size: ${patchSizeKb} KB (${patchSizeBytes} bytes) (configured limit: ${maxPatchSizeKb} KB (${maxPatchSize} bytes), effective with 20% overhead: ${effectiveMaxPatchSizeKb} KB (${effectiveMaxPatchSize} bytes))`;
+    if (patchSizeBytes > effectiveMaxPatchSize) {
+      // Warn at warning level so the size is visible even without verbose mode
+      core.warning(patchSizeMessage);
+      // Add per-file diff stats to diagnose what's causing the large patch
+      // (e.g. a full rewrite of an accumulated history file shows old + new content in the diff)
+      try {
+        const diffStat = execGitSync(["diff", "--cached", "--stat"], { stdio: "pipe" });
+        core.warning(`Patch content breakdown (git diff --stat):\n${diffStat}`);
+      } catch (statError) {
+        core.warning(`Could not retrieve diff stat: ${getErrorMessage(statError)}`);
+      }
+      core.setOutput("patch_size_exceeded", "true");
+      core.setFailed(
+        `Patch additions size (${patchSizeKb} KB, ${patchSizeBytes} bytes) exceeds maximum allowed size (${effectiveMaxPatchSizeKb} KB, ${effectiveMaxPatchSize} bytes, configured limit: ${maxPatchSizeKb} KB with 20% overhead allowance). Reduce the number or size of changes, or increase max-patch-size.`
+      );
+      return;
+    } else if (patchSizeBytes > maxPatchSize) {
+      // Within the 20% overhead window — still log as a warning so it's visible
+      core.warning(patchSizeMessage);
+    } else {
+      core.info(patchSizeMessage);
+    }
+  } catch (error) {
+    core.setFailed(`Failed to compute patch additions size: ${getErrorMessage(error)}`);
     return;
   }
 
@@ -302,25 +560,87 @@ async function main() {
     return;
   }
 
-  // Pull with merge strategy (ours wins on conflicts)
-  core.info(`Pulling latest changes from ${branchName}...`);
-  try {
-    const repoUrl = `https://x-access-token:${ghToken}@github.com/${targetRepo}.git`;
-    execGitSync(["pull", "--no-rebase", "-X", "ours", repoUrl, branchName], { stdio: "inherit" });
-  } catch (error) {
-    // Pull might fail if branch doesn't exist yet or on conflicts - this is acceptable
-    core.warning(`Pull failed (this may be expected): ${getErrorMessage(error)}`);
-  }
+  // Push using the GraphQL createCommitOnBranch mutation so commits are
+  // server-signed (verified) by GitHub.  This satisfies "Require signed
+  // commits" branch-protection rules that reject plain git push.
+  //
+  // pushSignedCommits falls back to a plain `git push` when the mutation
+  // cannot be used (merge commits, symlinks, submodule entries).  Under a
+  // strict signed-commits ruleset that fallback will also be rejected —
+  // that is expected behaviour: remove the unsupported file types and
+  // re-run.
+  // URL with embedded token used for the pull-on-retry merge step only;
+  // pushSignedCommits authenticates via the git extraheader set by
+  // actions/checkout (and the gitAuthEnv fallback for the git-push path).
+  const repoUrlWithToken = `https://x-access-token:${ghToken}@${serverHost}/${targetRepo}.git`;
 
-  // Push changes
-  core.info(`Pushing changes to ${branchName}...`);
-  try {
-    const repoUrl = `https://x-access-token:${ghToken}@github.com/${targetRepo}.git`;
-    execGitSync(["push", repoUrl, `HEAD:${branchName}`], { stdio: "inherit" });
-    core.info(`Successfully pushed changes to ${branchName} branch`);
-  } catch (error) {
-    core.setFailed(`Failed to push changes: ${getErrorMessage(error)}`);
-    return;
+  // Point origin at the memory target repo so pushSignedCommits can resolve
+  // the remote branch HEAD (ls-remote origin) and the git-push fallback
+  // pushes to the correct repository.
+  execGitSync(["remote", "set-url", "origin", `https://${serverHost}/${targetRepo}.git`], { stdio: "pipe" });
+
+  const MAX_RETRIES = 3;
+  const BASE_DELAY_MS = 1000;
+  let currentBaseRef = baseRef;
+
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    core.info(`Pushing changes to ${branchName} (attempt ${attempt + 1}/${MAX_RETRIES + 1})...`);
+    try {
+      await pushSignedCommits({
+        githubClient: github,
+        owner: targetOwner,
+        repo: targetRepoName,
+        branch: branchName,
+        baseRef: currentBaseRef,
+        cwd: workspaceDir,
+        gitAuthEnv: getGitAuthEnv(ghToken),
+      });
+      core.info(`Successfully pushed changes to ${branchName} branch`);
+      return;
+    } catch (error) {
+      const errMsg = getErrorMessage(error);
+      if (attempt < MAX_RETRIES) {
+        const delay = BASE_DELAY_MS * Math.pow(2, attempt);
+        core.warning(`Push failed (attempt ${attempt + 1}/${MAX_RETRIES + 1}), retrying in ${delay}ms: ${errMsg}`);
+        await new Promise(resolve => setTimeout(resolve, delay));
+
+        // Refresh currentBaseRef and merge concurrent remote changes before
+        // retrying, in case another run pushed to the branch in the interim.
+        try {
+          const { stdout: lsOut } = await exec.getExecOutput("git", ["ls-remote", "origin", `refs/heads/${branchName}`], { cwd: workspaceDir });
+          const remoteHead = lsOut.trim().split(/\s+/)[0] || "";
+          if (remoteHead && remoteHead !== currentBaseRef) {
+            currentBaseRef = remoteHead;
+            core.info(`Refreshed baseRef for retry: ${currentBaseRef}`);
+            // Merge the concurrent remote changes (ours wins on conflicts).
+            // Note: this may produce a merge commit; if so, pushSignedCommits
+            // will fall back to git push for this retry attempt.
+            try {
+              execGitSync(["pull", "--no-rebase", "-X", "ours", repoUrlWithToken, branchName], { stdio: "inherit", suppressLogs: true });
+            } catch (pullError) {
+              core.info(`Pull on retry failed (may be expected for new branches): ${getErrorMessage(pullError)}`);
+            }
+          }
+        } catch (lsRemoteError) {
+          // ls-remote failed; proceed with existing currentBaseRef
+          core.info(`ls-remote on retry failed, keeping existing baseRef: ${getErrorMessage(lsRemoteError)}`);
+        }
+      } else {
+        // Surface a helpful message when the repository's signed-commits
+        // ruleset rejects the git-push fallback path.
+        if (/GH013|must have verified signatures|Commits must have verified signatures/i.test(errMsg)) {
+          core.setFailed(
+            `repo-memory: push to branch ${branchName} was rejected because the repository requires verified (signed) commits. ` +
+              `Commits pushed via the GitHub GraphQL API are signed automatically, but the signed-commit path could not be used for this push. ` +
+              `If your memory files contain symlinks, executable files, or submodule references, remove them and use regular plain-text files (.json, .jsonl, .txt, .md, .csv). ` +
+              `Original error: ${errMsg}`
+          );
+        } else {
+          core.setFailed(`Failed to push changes after ${MAX_RETRIES + 1} attempts: ${errMsg}`);
+        }
+        return;
+      }
+    }
   }
 }
 

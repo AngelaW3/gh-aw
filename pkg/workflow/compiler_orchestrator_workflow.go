@@ -3,382 +3,390 @@ package workflow
 import (
 	"encoding/json"
 	"fmt"
-	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
-	"github.com/goccy/go-yaml"
+	"github.com/github/gh-aw/pkg/setutil"
 )
 
 var orchestratorWorkflowLog = logger.New("workflow:compiler_orchestrator_workflow")
+
+// workflowBuildContext captures the shared state across parse setup, validation,
+// and workflow population phases.
+//
+// setupWorkflowBuildContext must run before validateWorkflowBuildContext or
+// populateWorkflowBuildContext. engineSetup, toolsResult, and workflowData stay
+// nil until setup completes successfully.
+type workflowBuildContext struct {
+	cleanPath   string
+	content     []byte
+	frontmatter *parser.FrontmatterResult
+	markdownDir string
+
+	engineSetup  *engineSetupResult
+	toolsResult  *toolsProcessingResult
+	workflowData *WorkflowData
+}
 
 // ParseWorkflowFile parses a workflow markdown file and returns a WorkflowData structure.
 // This is the main orchestration function that coordinates all compilation phases.
 func (c *Compiler) ParseWorkflowFile(markdownPath string) (*WorkflowData, error) {
 	orchestratorWorkflowLog.Printf("Starting workflow file parsing: %s", markdownPath)
 
-	// Parse frontmatter section
 	parseResult, err := c.parseFrontmatterSection(markdownPath)
 	if err != nil {
 		return nil, err
 	}
 
-	// Handle shared workflows
+	if err := validateParseResultWorkflowType(parseResult); err != nil {
+		return nil, err
+	}
+	ctx := newWorkflowBuildContext(parseResult)
+	if err := c.setupWorkflowBuildContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := c.validateWorkflowBuildContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := c.populateWorkflowBuildContext(ctx); err != nil {
+		return nil, err
+	}
+	orchestratorWorkflowLog.Printf("Workflow file parsing completed successfully: %s", markdownPath)
+	return ctx.workflowData, nil
+}
+
+func validateParseResultWorkflowType(parseResult *frontmatterParseResult) error {
 	if parseResult.isSharedWorkflow {
-		return nil, &SharedWorkflowError{Path: parseResult.cleanPath}
+		return &SharedWorkflowError{Path: parseResult.cleanPath}
 	}
+	if parseResult.isRedirectOnly {
+		return &RedirectOnlyWorkflowError{Path: parseResult.cleanPath, Target: parseResult.redirectTarget}
+	}
+	return nil
+}
 
-	// Unpack parse result for convenience
-	cleanPath := parseResult.cleanPath
-	content := parseResult.content
-	result := parseResult.frontmatterResult
-	markdownDir := parseResult.markdownDir
+// newWorkflowBuildContext initializes build context from frontmatter parse results.
+func newWorkflowBuildContext(parseResult *frontmatterParseResult) *workflowBuildContext {
+	return &workflowBuildContext{
+		cleanPath:   parseResult.cleanPath,
+		content:     parseResult.content,
+		frontmatter: parseResult.frontmatterResult,
+		markdownDir: parseResult.markdownDir,
+	}
+}
 
-	// Setup engine and process imports
-	engineSetup, err := c.setupEngineAndImports(result, cleanPath, content, markdownDir)
+// setupWorkflowBuildContext initializes engine/tools processing and builds base workflow data.
+func (c *Compiler) setupWorkflowBuildContext(ctx *workflowBuildContext) error {
+	engineSetup, err := c.setupEngineAndImports(ctx.frontmatter, ctx.cleanPath, ctx.content, ctx.markdownDir)
 	if err != nil {
-		return nil, err
+		return c.formatEngineSetupError(ctx, err)
 	}
-
-	// Process tools and markdown
-	toolsResult, err := c.processToolsAndMarkdown(result, cleanPath, markdownDir, engineSetup.agenticEngine, engineSetup.engineSetting, engineSetup.importsResult)
+	toolsResult, err := c.processToolsAndMarkdown(
+		ctx.frontmatter,
+		ctx.cleanPath,
+		ctx.markdownDir,
+		engineSetup.agenticEngine,
+		engineSetup.engineSetting,
+		engineSetup.importsResult,
+	)
 	if err != nil {
-		return nil, err
+		return c.formatToolsProcessingError(ctx.cleanPath, err)
 	}
+	ctx.engineSetup = engineSetup
+	ctx.toolsResult = toolsResult
+	ctx.workflowData = c.buildInitialWorkflowData(ctx.frontmatter, toolsResult, engineSetup, engineSetup.importsResult)
+	ctx.workflowData.WorkflowID = GetWorkflowIDFromPath(ctx.cleanPath)
+	return nil
+}
 
-	// Build initial workflow data structure
-	workflowData := c.buildInitialWorkflowData(result, toolsResult, engineSetup, engineSetup.importsResult)
-	// Store a stable workflow identifier derived from the file name.
-	workflowData.WorkflowID = GetWorkflowIDFromPath(cleanPath)
-
-	// Validate bash tool configuration BEFORE applying defaults
-	// This must happen before applyDefaults() which converts nil bash to default commands
-	if err := validateBashToolConfig(workflowData.ParsedTools, workflowData.Name); err != nil {
-		return nil, fmt.Errorf("%s: %w", cleanPath, err)
+func (c *Compiler) formatEngineSetupError(ctx *workflowBuildContext, err error) error {
+	if isFormattedCompilerError(err) {
+		return err
 	}
+	engineLine := findFrontmatterFieldLine(ctx.frontmatter.FrontmatterLines, ctx.frontmatter.FrontmatterStart, "engine")
+	if engineLine > 0 {
+		contextLines := readSourceContextLines(ctx.content, engineLine)
+		return formatCompilerErrorWithContext(ctx.cleanPath, engineLine, 1, "error", err.Error(), err, contextLines)
+	}
+	return formatCompilerError(ctx.cleanPath, "error", err.Error(), err)
+}
 
-	// Use shared action cache and resolver from the compiler
+func (c *Compiler) formatToolsProcessingError(cleanPath string, err error) error {
+	if isFormattedCompilerError(err) {
+		return err
+	}
+	return formatCompilerError(cleanPath, "error", err.Error(), err)
+}
+
+// validateWorkflowBuildContext runs model, engine, and tool validations for the workflow.
+func (c *Compiler) validateWorkflowBuildContext(ctx *workflowBuildContext) error {
+	if err := c.validateWorkflowModelAliasMap(ctx); err != nil {
+		return err
+	}
+	if err := c.validateWorkflowEngineSettings(ctx.cleanPath, ctx.workflowData); err != nil {
+		return err
+	}
+	return c.validateWorkflowToolConfigurations(ctx)
+}
+
+func (c *Compiler) validateWorkflowModelAliasMap(ctx *workflowBuildContext) error {
+	var engineModel string
+	if ctx.workflowData.EngineConfig != nil {
+		engineModel = ctx.workflowData.EngineConfig.Model
+	}
+	return c.validateModelAliasMap(ctx.workflowData.ModelMappings, nil, engineModel, ctx.cleanPath)
+}
+
+func (c *Compiler) validateWorkflowEngineSettings(cleanPath string, workflowData *WorkflowData) error {
+	// Preserve legacy ParseWorkflowFile error precedence: return the first
+	// engine-setting validation failure in the same order the monolithic
+	// implementation executed these checks.
+	checks := []func(*WorkflowData) error{
+		c.validateRunInstallScripts,
+		c.validateEngineVersion,
+		c.validatePlaywrightMode,
+		c.validateEngineHarnessScript,
+		c.validateEngineDriver,
+		c.validateEngineMCPSessionTimeout,
+		c.validateEngineMCPToolTimeout,
+	}
+	for _, check := range checks {
+		if err := check(workflowData); err != nil {
+			return fmt.Errorf("%s: %w", cleanPath, err)
+		}
+	}
+	return nil
+}
+
+func (c *Compiler) validateWorkflowToolConfigurations(ctx *workflowBuildContext) error {
+	if ctx.workflowData.InlinedImports && ctx.engineSetup.importsResult.AgentFile != "" {
+		return formatCompilerError(ctx.cleanPath, "error",
+			fmt.Sprintf("inlined-imports cannot be used with agent file imports: '%s'. "+
+				"Agent files require runtime access and will not be resolved without sources. "+
+				"Remove 'inlined-imports: true' or do not import agent files.",
+				ctx.engineSetup.importsResult.AgentFile), nil)
+	}
+	if err := validateBashToolConfig(ctx.workflowData.ParsedTools, ctx.workflowData.Name); err != nil {
+		return fmt.Errorf("%s: %w", ctx.cleanPath, err)
+	}
+	if err := validateGitHubToolConfig(ctx.workflowData.ParsedTools, ctx.workflowData.Name); err != nil {
+		return fmt.Errorf("%s: %w", ctx.cleanPath, err)
+	}
+	if err := validateGitHubReadOnly(ctx.workflowData.ParsedTools, ctx.workflowData.Name); err != nil {
+		return fmt.Errorf("%s: %w", ctx.cleanPath, err)
+	}
+	if err := validateGitHubGuardPolicy(ctx.workflowData.ParsedTools, ctx.workflowData.Name); err != nil {
+		return fmt.Errorf("%s: %w", ctx.cleanPath, err)
+	}
+	var gatewayConfig *MCPGatewayRuntimeConfig
+	if ctx.workflowData.SandboxConfig != nil {
+		gatewayConfig = ctx.workflowData.SandboxConfig.MCP
+	}
+	if err := validateIntegrityReactions(ctx.workflowData.ParsedTools, ctx.workflowData.Name, ctx.workflowData, gatewayConfig); err != nil {
+		return fmt.Errorf("%s: %w", ctx.cleanPath, err)
+	}
+	return nil
+}
+
+// populateWorkflowBuildContext merges imported configuration and finalizes workflow data.
+func (c *Compiler) populateWorkflowBuildContext(ctx *workflowBuildContext) error {
+	c.attachSharedActionResolver(ctx.workflowData)
+	if err := c.extractYAMLSections(ctx.frontmatter.Frontmatter, ctx.workflowData); err != nil {
+		return formatCompilerError(ctx.cleanPath, "error", err.Error(), err)
+	}
+	if err := c.mergeImportedWorkflowConfiguration(ctx); err != nil {
+		return err
+	}
+	if err := c.processAndMergeSteps(ctx.frontmatter.Frontmatter, ctx.workflowData, ctx.engineSetup.importsResult); err != nil {
+		return formatCompilerError(ctx.cleanPath, "error", err.Error(), err)
+	}
+	if err := c.processAndMergePreSteps(ctx.frontmatter.Frontmatter, ctx.workflowData, ctx.engineSetup.importsResult); err != nil {
+		return formatCompilerError(ctx.cleanPath, "error", err.Error(), err)
+	}
+	if err := c.processAndMergePreAgentSteps(ctx.frontmatter.Frontmatter, ctx.workflowData, ctx.engineSetup.importsResult); err != nil {
+		return formatCompilerError(ctx.cleanPath, "error", err.Error(), err)
+	}
+	if err := c.processAndMergePostSteps(ctx.frontmatter.Frontmatter, ctx.workflowData, ctx.engineSetup.importsResult); err != nil {
+		return formatCompilerError(ctx.cleanPath, "error", err.Error(), err)
+	}
+	c.processAndMergeServices(ctx.frontmatter.Frontmatter, ctx.workflowData, ctx.engineSetup.importsResult)
+	ctx.workflowData.KnownActionCredentialEnvVars = DetectKnownCredentialLeakingActionsFromWorkflowData(ctx.workflowData)
+	if err := c.extractAdditionalConfigurations(ctx.frontmatter.Frontmatter, ctx.toolsResult.tools, ctx.markdownDir, ctx.workflowData, ctx.engineSetup.importsResult, ctx.toolsResult.rawMainMarkdown, ctx.toolsResult.safeOutputs); err != nil {
+		return err
+	}
+	if err := c.mergeImportedOnFields(ctx.frontmatter.Frontmatter, ctx.workflowData, ctx.engineSetup.importsResult); err != nil {
+		return err
+	}
+	return c.processOnSectionAndFilters(ctx.frontmatter.Frontmatter, ctx.workflowData, ctx.cleanPath)
+}
+
+func (c *Compiler) attachSharedActionResolver(workflowData *WorkflowData) {
 	actionCache, actionResolver := c.getSharedActionResolver()
+	workflowData.Ctx = c.ctx
 	workflowData.ActionCache = actionCache
 	workflowData.ActionResolver = actionResolver
 	workflowData.ActionPinWarnings = c.actionPinWarnings
-
-	// Extract YAML configuration sections from frontmatter
-	c.extractYAMLSections(result.Frontmatter, workflowData)
-
-	// Process and merge custom steps with imported steps
-	c.processAndMergeSteps(result.Frontmatter, workflowData, engineSetup.importsResult)
-
-	// Process and merge post-steps
-	c.processAndMergePostSteps(result.Frontmatter, workflowData)
-
-	// Process and merge services
-	c.processAndMergeServices(result.Frontmatter, workflowData, engineSetup.importsResult)
-
-	// Extract additional configurations (cache, safe-inputs, safe-outputs, etc.)
-	if err := c.extractAdditionalConfigurations(
-		result.Frontmatter,
-		toolsResult.tools,
-		markdownDir,
-		workflowData,
-		engineSetup.importsResult,
-		result.Markdown,
-		toolsResult.safeOutputs,
-	); err != nil {
-		return nil, err
-	}
-
-	// Process on section configuration and apply filters
-	if err := c.processOnSectionAndFilters(result.Frontmatter, workflowData, cleanPath); err != nil {
-		return nil, err
-	}
-
-	orchestratorWorkflowLog.Printf("Workflow file parsing completed successfully: %s", markdownPath)
-	return workflowData, nil
 }
 
-// buildInitialWorkflowData creates the initial WorkflowData struct with basic fields populated
-func (c *Compiler) buildInitialWorkflowData(
-	result *parser.FrontmatterResult,
-	toolsResult *toolsProcessingResult,
-	engineSetup *engineSetupResult,
-	importsResult *parser.ImportsResult,
-) *WorkflowData {
-	orchestratorWorkflowLog.Print("Building initial workflow data")
-
-	return &WorkflowData{
-		Name:                 toolsResult.workflowName,
-		FrontmatterName:      toolsResult.frontmatterName,
-		FrontmatterYAML:      strings.Join(result.FrontmatterLines, "\n"),
-		Description:          c.extractDescription(result.Frontmatter),
-		Source:               c.extractSource(result.Frontmatter),
-		TrackerID:            toolsResult.trackerID,
-		ImportedFiles:        importsResult.ImportedFiles,
-		ImportedMarkdown:     toolsResult.importedMarkdown, // Only imports WITH inputs
-		ImportPaths:          toolsResult.importPaths,      // Import paths for runtime-import macros (imports without inputs)
-		MainWorkflowMarkdown: toolsResult.mainWorkflowMarkdown,
-		IncludedFiles:        toolsResult.allIncludedFiles,
-		ImportInputs:         importsResult.ImportInputs,
-		Tools:                toolsResult.tools,
-		ParsedTools:          NewTools(toolsResult.tools),
-		Runtimes:             toolsResult.runtimes,
-		PluginInfo:           toolsResult.pluginInfo,
-		MarkdownContent:      toolsResult.markdownContent,
-		AI:                   engineSetup.engineSetting,
-		EngineConfig:         engineSetup.engineConfig,
-		AgentFile:            importsResult.AgentFile,
-		AgentImportSpec:      importsResult.AgentImportSpec,
-		RepositoryImports:    importsResult.RepositoryImports,
-		NetworkPermissions:   engineSetup.networkPermissions,
-		SandboxConfig:        applySandboxDefaults(engineSetup.sandboxConfig, engineSetup.engineConfig),
-		NeedsTextOutput:      toolsResult.needsTextOutput,
-		ToolsTimeout:         toolsResult.toolsTimeout,
-		ToolsStartupTimeout:  toolsResult.toolsStartupTimeout,
-		TrialMode:            c.trialMode,
-		TrialLogicalRepo:     c.trialLogicalRepoSlug,
-		GitHubToken:          extractStringFromMap(result.Frontmatter, "github-token", nil),
-		StrictMode:           c.strictMode,
-		SecretMasking:        toolsResult.secretMasking,
-		ParsedFrontmatter:    toolsResult.parsedFrontmatter,
-		ActionMode:           c.actionMode,
+func (c *Compiler) mergeImportedWorkflowConfiguration(ctx *workflowBuildContext) error {
+	c.mergeImportedObservability(ctx.workflowData, ctx.engineSetup.importsResult.MergedObservability)
+	if err := c.mergeWorkflowEnv(ctx.frontmatter.Frontmatter, ctx.workflowData, ctx.engineSetup.importsResult); err != nil {
+		return err
 	}
+	c.injectOTLPConfig(ctx.workflowData)
+	if len(ctx.engineSetup.importsResult.MergedFeatures) == 0 {
+		return nil
+	}
+	mergedFeatures, err := c.MergeFeatures(ctx.workflowData.Features, ctx.engineSetup.importsResult.MergedFeatures)
+	if err != nil {
+		return fmt.Errorf("failed to merge features from imports: %w", err)
+	}
+	ctx.workflowData.Features = mergedFeatures
+	return nil
 }
 
-// extractYAMLSections extracts YAML configuration sections from frontmatter
-func (c *Compiler) extractYAMLSections(frontmatter map[string]any, workflowData *WorkflowData) {
-	orchestratorWorkflowLog.Print("Extracting YAML sections from frontmatter")
-
-	workflowData.On = c.extractTopLevelYAMLSection(frontmatter, "on")
-	workflowData.Permissions = c.extractPermissions(frontmatter)
-	workflowData.Network = c.extractTopLevelYAMLSection(frontmatter, "network")
-	workflowData.Concurrency = c.extractTopLevelYAMLSection(frontmatter, "concurrency")
-	workflowData.RunName = c.extractTopLevelYAMLSection(frontmatter, "run-name")
-	workflowData.Env = c.extractTopLevelYAMLSection(frontmatter, "env")
-	workflowData.Features = c.extractFeatures(frontmatter)
-	workflowData.If = c.extractIfCondition(frontmatter)
-
-	// Extract timeout-minutes (canonical form)
-	workflowData.TimeoutMinutes = c.extractTopLevelYAMLSection(frontmatter, "timeout-minutes")
-
-	workflowData.RunsOn = c.extractTopLevelYAMLSection(frontmatter, "runs-on")
-	workflowData.Environment = c.extractTopLevelYAMLSection(frontmatter, "environment")
-	workflowData.Container = c.extractTopLevelYAMLSection(frontmatter, "container")
-	workflowData.Cache = c.extractTopLevelYAMLSection(frontmatter, "cache")
+// mergeImportedObservability merges imported OTLP config into raw frontmatter with main precedence.
+func (c *Compiler) mergeImportedObservability(workflowData *WorkflowData, mergedObservability string) {
+	if mergedObservability == "" {
+		return
+	}
+	var importedObs map[string]any
+	if err := json.Unmarshal([]byte(mergedObservability), &importedObs); err != nil {
+		orchestratorWorkflowLog.Printf("Skipping imported observability merge: invalid JSON: %v", err)
+		return
+	}
+	mainObs := extractRawObservabilityMap(workflowData.RawFrontmatter)
+	mergedEndpoints, mainCount, importAdded := mergeRawOTLPEndpoints(mainObs, importedObs)
+	mergedAttrs := mergeOTLPStringMaps(
+		extractOTLPCustomAttributesFromObsMap(mainObs),
+		extractOTLPCustomAttributesFromObsMap(importedObs),
+	)
+	mergedResourceAttrs := mergeOTLPStringMaps(
+		extractOTLPResourceAttributesFromObsMap(mainObs),
+		extractOTLPResourceAttributesFromObsMap(importedObs),
+	)
+	githubApp := extractRawOTLPGitHubAppMap(mainObs)
+	if githubApp == nil {
+		githubApp = extractRawOTLPGitHubAppMap(importedObs)
+	}
+	applyMergedRawObservability(
+		workflowData.RawFrontmatter,
+		mergedEndpoints,
+		mergedAttrs,
+		mergedResourceAttrs,
+		githubApp,
+		mainCount,
+		importAdded,
+	)
 }
 
-// processAndMergeSteps handles the merging of imported steps with main workflow steps
-func (c *Compiler) processAndMergeSteps(frontmatter map[string]any, workflowData *WorkflowData, importsResult *parser.ImportsResult) {
-	orchestratorWorkflowLog.Print("Processing and merging custom steps")
+func extractRawObservabilityMap(rawFrontmatter map[string]any) map[string]any {
+	if rawFrontmatter == nil {
+		return nil
+	}
+	obs, _ := rawFrontmatter["observability"].(map[string]any)
+	return obs
+}
 
-	workflowData.CustomSteps = c.extractTopLevelYAMLSection(frontmatter, "steps")
-
-	// Parse copilot-setup-steps if present (these go at the start)
-	var copilotSetupSteps []any
-	if importsResult.CopilotSetupSteps != "" {
-		if err := yaml.Unmarshal([]byte(importsResult.CopilotSetupSteps), &copilotSetupSteps); err != nil {
-			orchestratorWorkflowLog.Printf("Failed to unmarshal copilot-setup steps: %v", err)
-		} else {
-			// Convert to typed steps for action pinning
-			typedCopilotSteps, err := SliceToSteps(copilotSetupSteps)
-			if err != nil {
-				orchestratorWorkflowLog.Printf("Failed to convert copilot-setup steps to typed steps: %v", err)
-			} else {
-				// Apply action pinning to copilot-setup steps
-				typedCopilotSteps = ApplyActionPinsToTypedSteps(typedCopilotSteps, workflowData)
-				// Convert back to []any for YAML marshaling
-				copilotSetupSteps = StepsToSlice(typedCopilotSteps)
-			}
+func mergeRawOTLPEndpoints(mainObs map[string]any, importedObs map[string]any) (mergedEndpoints []any, mainCount int, importAdded int) {
+	seen := make(map[string]struct {
+	})
+	for _, ep := range extractRawOTLPEndpointMaps(mainObs) {
+		if url, _ := ep["url"].(string); url != "" && !setutil.Contains(seen, url) {
+			seen[url] = struct {
+			}{}
+			mergedEndpoints = append(mergedEndpoints, ep)
 		}
 	}
-
-	// Parse other imported steps if present (these go after copilot-setup but before main steps)
-	var otherImportedSteps []any
-	if importsResult.MergedSteps != "" {
-		if err := yaml.Unmarshal([]byte(importsResult.MergedSteps), &otherImportedSteps); err == nil {
-			// Convert to typed steps for action pinning
-			typedOtherSteps, err := SliceToSteps(otherImportedSteps)
-			if err != nil {
-				orchestratorWorkflowLog.Printf("Failed to convert other imported steps to typed steps: %v", err)
-			} else {
-				// Apply action pinning to other imported steps
-				typedOtherSteps = ApplyActionPinsToTypedSteps(typedOtherSteps, workflowData)
-				// Convert back to []any for YAML marshaling
-				otherImportedSteps = StepsToSlice(typedOtherSteps)
-			}
+	mainCount = len(mergedEndpoints)
+	for _, ep := range extractRawOTLPEndpointMaps(importedObs) {
+		if url, _ := ep["url"].(string); url != "" && !setutil.Contains(seen, url) {
+			seen[url] = struct {
+			}{}
+			mergedEndpoints = append(mergedEndpoints, ep)
+			importAdded++
 		}
 	}
+	return mergedEndpoints, mainCount, importAdded
+}
 
-	// If there are main workflow steps, parse them
-	var mainSteps []any
-	if workflowData.CustomSteps != "" {
-		var mainStepsWrapper map[string]any
-		if err := yaml.Unmarshal([]byte(workflowData.CustomSteps), &mainStepsWrapper); err == nil {
-			if mainStepsVal, hasSteps := mainStepsWrapper["steps"]; hasSteps {
-				if steps, ok := mainStepsVal.([]any); ok {
-					mainSteps = steps
-					// Convert to typed steps for action pinning
-					typedMainSteps, err := SliceToSteps(mainSteps)
-					if err != nil {
-						orchestratorWorkflowLog.Printf("Failed to convert main steps to typed steps: %v", err)
-					} else {
-						// Apply action pinning to main steps
-						typedMainSteps = ApplyActionPinsToTypedSteps(typedMainSteps, workflowData)
-						// Convert back to []any for YAML marshaling
-						mainSteps = StepsToSlice(typedMainSteps)
-					}
-				}
-			}
-		}
+func applyMergedRawObservability(
+	rawFrontmatter map[string]any,
+	mergedEndpoints []any,
+	mergedAttrs map[string]string,
+	mergedResourceAttrs map[string]string,
+	githubApp map[string]any,
+	mainCount int,
+	importAdded int,
+) {
+	if len(mergedEndpoints) == 0 && len(mergedAttrs) == 0 && len(mergedResourceAttrs) == 0 && githubApp == nil {
+		return
 	}
-
-	// Merge steps in the correct order:
-	// 1. copilot-setup-steps (at start)
-	// 2. other imported steps (after copilot-setup)
-	// 3. main frontmatter steps (last)
-	var allSteps []any
-	if len(copilotSetupSteps) > 0 || len(mainSteps) > 0 || len(otherImportedSteps) > 0 {
-		allSteps = append(allSteps, copilotSetupSteps...)
-		allSteps = append(allSteps, otherImportedSteps...)
-		allSteps = append(allSteps, mainSteps...)
-
-		// Convert back to YAML with "steps:" wrapper
-		stepsWrapper := map[string]any{"steps": allSteps}
-		stepsYAML, err := yaml.Marshal(stepsWrapper)
-		if err == nil {
-			// Remove quotes from uses values with version comments
-			workflowData.CustomSteps = unquoteUsesWithComments(string(stepsYAML))
-		}
+	newOTLP := map[string]any{}
+	if len(mergedEndpoints) > 0 {
+		newOTLP["endpoint"] = mergedEndpoints
+	}
+	if len(mergedAttrs) > 0 {
+		newOTLP["attributes"] = mergedAttrs
+	}
+	if len(mergedResourceAttrs) > 0 {
+		newOTLP["resource-attributes"] = mergedResourceAttrs
+	}
+	if githubApp != nil {
+		newOTLP["github-app"] = githubApp
+	}
+	rawFrontmatter["observability"] = map[string]any{"otlp": newOTLP}
+	orchestratorWorkflowLog.Printf("Merged OTLP endpoints into RawFrontmatter: %d from main workflow, %d from imports (%d total)", mainCount, importAdded, len(mergedEndpoints))
+	if len(mergedAttrs) > 0 {
+		orchestratorWorkflowLog.Printf("Merged %d custom OTLP attributes into RawFrontmatter", len(mergedAttrs))
+	}
+	if len(mergedResourceAttrs) > 0 {
+		orchestratorWorkflowLog.Printf("Merged %d OTLP resource attributes into RawFrontmatter", len(mergedResourceAttrs))
 	}
 }
 
-// processAndMergePostSteps handles the processing of post-steps with action pinning
-func (c *Compiler) processAndMergePostSteps(frontmatter map[string]any, workflowData *WorkflowData) {
-	orchestratorWorkflowLog.Print("Processing post-steps")
-
-	workflowData.PostSteps = c.extractTopLevelYAMLSection(frontmatter, "post-steps")
-
-	// Apply action pinning to post-steps if any
-	if workflowData.PostSteps != "" {
-		var postStepsWrapper map[string]any
-		if err := yaml.Unmarshal([]byte(workflowData.PostSteps), &postStepsWrapper); err == nil {
-			if postStepsVal, hasPostSteps := postStepsWrapper["post-steps"]; hasPostSteps {
-				if postSteps, ok := postStepsVal.([]any); ok {
-					// Convert to typed steps for action pinning
-					typedPostSteps, err := SliceToSteps(postSteps)
-					if err != nil {
-						orchestratorWorkflowLog.Printf("Failed to convert post-steps to typed steps: %v", err)
-					} else {
-						// Apply action pinning to post steps using type-safe version
-						typedPostSteps = ApplyActionPinsToTypedSteps(typedPostSteps, workflowData)
-						// Convert back to []any for YAML marshaling
-						postSteps = StepsToSlice(typedPostSteps)
-					}
-
-					// Convert back to YAML with "post-steps:" wrapper
-					stepsWrapper := map[string]any{"post-steps": postSteps}
-					stepsYAML, err := yaml.Marshal(stepsWrapper)
-					if err == nil {
-						// Remove quotes from uses values with version comments
-						workflowData.PostSteps = unquoteUsesWithComments(string(stepsYAML))
-					}
-				}
-			}
-		}
+func (c *Compiler) mergeWorkflowEnv(frontmatter map[string]any, workflowData *WorkflowData, importsResult *parser.ImportsResult) error {
+	topEnv := ExtractMapField(frontmatter, "env")
+	if importsResult.MergedEnv == "" {
+		setMainWorkflowEnvSources(workflowData, topEnv)
+		return nil
 	}
+	mergedEnvMap, err := mergeEnv(topEnv, importsResult.MergedEnv)
+	if err != nil {
+		return fmt.Errorf("failed to merge env from imports: %w", err)
+	}
+	if len(mergedEnvMap) == 0 {
+		return nil
+	}
+	workflowData.Env = c.extractTopLevelYAMLSection(map[string]any{"env": mergedEnvMap}, "env")
+	workflowData.EnvSources = buildMergedEnvSources(mergedEnvMap, topEnv, importsResult.MergedEnvSources)
+	return nil
 }
 
-// processAndMergeServices handles the merging of imported services with main workflow services
-func (c *Compiler) processAndMergeServices(frontmatter map[string]any, workflowData *WorkflowData, importsResult *parser.ImportsResult) {
-	orchestratorWorkflowLog.Print("Processing and merging services")
-
-	workflowData.Services = c.extractTopLevelYAMLSection(frontmatter, "services")
-
-	// Merge imported services if any
-	if importsResult.MergedServices != "" {
-		// Parse imported services from YAML
-		var importedServices map[string]any
-		if err := yaml.Unmarshal([]byte(importsResult.MergedServices), &importedServices); err == nil {
-			// If there are main workflow services, parse and merge them
-			if workflowData.Services != "" {
-				// Parse main workflow services
-				var mainServicesWrapper map[string]any
-				if err := yaml.Unmarshal([]byte(workflowData.Services), &mainServicesWrapper); err == nil {
-					if mainServices, ok := mainServicesWrapper["services"].(map[string]any); ok {
-						// Merge: main workflow services take precedence over imported
-						for key, value := range importedServices {
-							if _, exists := mainServices[key]; !exists {
-								mainServices[key] = value
-							}
-						}
-						// Convert back to YAML with "services:" wrapper
-						servicesWrapper := map[string]any{"services": mainServices}
-						servicesYAML, err := yaml.Marshal(servicesWrapper)
-						if err == nil {
-							workflowData.Services = string(servicesYAML)
-						}
-					}
-				}
-			} else {
-				// Only imported services exist, wrap in "services:" format
-				servicesWrapper := map[string]any{"services": importedServices}
-				servicesYAML, err := yaml.Marshal(servicesWrapper)
-				if err == nil {
-					workflowData.Services = string(servicesYAML)
-				}
-			}
-		}
+func setMainWorkflowEnvSources(workflowData *WorkflowData, topEnv map[string]any) {
+	if len(topEnv) == 0 {
+		return
 	}
+	envSources := make(map[string]string, len(topEnv))
+	for key := range topEnv {
+		envSources[key] = "(main workflow)"
+	}
+	workflowData.EnvSources = envSources
 }
 
-// mergeJobsFromYAMLImports merges jobs from imported YAML workflows with main workflow jobs
-// Main workflow jobs take precedence over imported jobs (override behavior)
-func (c *Compiler) mergeJobsFromYAMLImports(mainJobs map[string]any, mergedJobsJSON string) map[string]any {
-	orchestratorWorkflowLog.Print("Merging jobs from imported YAML workflows")
-
-	if mergedJobsJSON == "" || mergedJobsJSON == "{}" {
-		orchestratorWorkflowLog.Print("No imported jobs to merge")
-		return mainJobs
-	}
-
-	// Initialize result with main jobs or create empty map
-	result := make(map[string]any)
-	for k, v := range mainJobs {
-		result[k] = v
-	}
-
-	// Split by newlines to handle multiple JSON objects from different imports
-	lines := strings.Split(mergedJobsJSON, "\n")
-	orchestratorWorkflowLog.Printf("Processing %d job definition lines", len(lines))
-
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || line == "{}" {
-			continue
-		}
-
-		// Parse JSON line to map
-		var importedJobs map[string]any
-		if err := json.Unmarshal([]byte(line), &importedJobs); err != nil {
-			orchestratorWorkflowLog.Printf("Skipping malformed job entry: %v", err)
-			continue
-		}
-
-		// Merge jobs - main workflow jobs take precedence (don't override)
-		for jobName, jobConfig := range importedJobs {
-			if _, exists := result[jobName]; !exists {
-				orchestratorWorkflowLog.Printf("Adding imported job: %s", jobName)
-				result[jobName] = jobConfig
-			} else {
-				orchestratorWorkflowLog.Printf("Skipping imported job %s (already defined in main workflow)", jobName)
-			}
+func buildMergedEnvSources(mergedEnv map[string]any, topEnv map[string]any, importedSources map[string]string) map[string]string {
+	envSources := make(map[string]string, len(mergedEnv))
+	for key := range mergedEnv {
+		if _, inTop := topEnv[key]; inTop {
+			envSources[key] = "(main workflow)"
+		} else if src, ok := importedSources[key]; ok {
+			envSources[key] = src
 		}
 	}
-
-	orchestratorWorkflowLog.Printf("Successfully merged jobs: total=%d, imported=%d", len(result), len(result)-len(mainJobs))
-	return result
+	return envSources
 }
 
-// extractAdditionalConfigurations extracts cache-memory, repo-memory, safe-inputs, and safe-outputs configurations
+// extractAdditionalConfigurations extracts cache-memory, repo-memory, mcp-scripts, and safe-outputs configurations
 func (c *Compiler) extractAdditionalConfigurations(
 	frontmatter map[string]any,
 	tools map[string]any,
@@ -402,14 +410,15 @@ func (c *Compiler) extractAdditionalConfigurations(
 	if err != nil {
 		return err
 	}
-	repoMemoryConfig, err := c.extractRepoMemoryConfig(toolsConfig)
+	repoMemoryConfig, err := c.extractRepoMemoryConfig(toolsConfig, workflowData.WorkflowID)
 	if err != nil {
 		return err
 	}
 	workflowData.RepoMemoryConfig = repoMemoryConfig
 
-	// Extract and process safe-inputs and safe-outputs
-	workflowData.Command, workflowData.CommandEvents = c.extractCommandConfig(frontmatter)
+	// Extract and process mcp-scripts and safe-outputs
+	workflowData.Command, workflowData.CommandEvents, workflowData.CommandCentralized, workflowData.CommandPlaceholder = c.extractCommandConfig(frontmatter)
+	workflowData.LabelCommand, workflowData.LabelCommandEvents, workflowData.LabelCommandDecentralized, workflowData.LabelCommandRemoveLabel = c.extractLabelCommandConfig(frontmatter)
 	workflowData.Jobs = c.extractJobsFromFrontmatter(frontmatter)
 
 	// Merge jobs from imported YAML workflows
@@ -418,17 +427,36 @@ func (c *Compiler) extractAdditionalConfigurations(
 	}
 
 	workflowData.Roles = c.extractRoles(frontmatter)
-	workflowData.Bots = c.extractBots(frontmatter)
+	workflowData.Bots = expandBotNames(c.mergeBots(c.extractBots(frontmatter), importsResult.MergedBots))
+	workflowData.LabelNames = c.extractLabelNames(frontmatter)
+	workflowData.RateLimit = c.extractRateLimitConfig(frontmatter)
+	workflowData.SkipRoles = c.mergeSkipRoles(c.extractSkipRoles(frontmatter), importsResult.MergedSkipRoles)
+	workflowData.SkipBots = expandBotNames(c.mergeSkipBots(c.extractSkipBots(frontmatter), importsResult.MergedSkipBots))
+	workflowData.SkipAuthorAssociations = c.extractSkipAuthorAssociations(frontmatter)
+	workflowData.AllowBotAuthoredTriggerComment = c.extractAllowBotAuthoredTriggerComment(frontmatter)
+	workflowData.ActivationGitHubToken = c.resolveActivationGitHubToken(frontmatter, importsResult)
+	workflowData.ActivationGitHubApp = c.resolveActivationGitHubApp(frontmatter, importsResult)
+	workflowData.TopLevelGitHubApp = resolveTopLevelGitHubApp(frontmatter, importsResult)
 
 	// Use the already extracted output configuration
 	workflowData.SafeOutputs = safeOutputs
 
-	// Extract safe-inputs configuration
-	workflowData.SafeInputs = c.extractSafeInputsConfig(frontmatter)
+	// Extract comment-memory from tools and attach to safe-outputs configuration.
+	// comment-memory now belongs under tools: next to cache-memory and repo-memory.
+	commentMemoryConfig := c.extractCommentMemoryConfig(toolsConfig)
+	if commentMemoryConfig != nil {
+		if workflowData.SafeOutputs == nil {
+			workflowData.SafeOutputs = &SafeOutputsConfig{}
+		}
+		workflowData.SafeOutputs.CommentMemory = commentMemoryConfig
+	}
 
-	// Merge safe-inputs from imports
-	if len(importsResult.MergedSafeInputs) > 0 {
-		workflowData.SafeInputs = c.mergeSafeInputs(workflowData.SafeInputs, importsResult.MergedSafeInputs)
+	// Extract mcp-scripts configuration
+	workflowData.MCPScripts = c.extractMCPScriptsConfig(frontmatter)
+
+	// Merge mcp-scripts from imports
+	if len(importsResult.MergedMCPScripts) > 0 {
+		workflowData.MCPScripts = c.mergeMCPScripts(workflowData.MCPScripts, importsResult.MergedMCPScripts)
 	}
 
 	// Extract safe-jobs from safe-outputs.jobs location
@@ -471,17 +499,108 @@ func (c *Compiler) extractAdditionalConfigurations(
 	}
 
 	// Populate the App field if it's not set in the top-level workflow but is in an included config
-	if workflowData.SafeOutputs != nil && workflowData.SafeOutputs.App == nil && includedApp != nil {
-		workflowData.SafeOutputs.App = includedApp
+	if workflowData.SafeOutputs != nil && workflowData.SafeOutputs.GitHubApp == nil && includedApp != nil {
+		workflowData.SafeOutputs.GitHubApp = includedApp
 	}
 
-	// Merge safe-outputs types from imports
-	mergedSafeOutputs, err := c.MergeSafeOutputs(workflowData.SafeOutputs, allSafeOutputsConfigs)
+	// Merge safe-outputs types from imports.
+	// Pass the raw safe-outputs map from frontmatter so MergeSafeOutputs can distinguish
+	// between types the user explicitly configured and types that were auto-defaulted by
+	// extractSafeOutputsConfig. Without this, auto-defaults (e.g. threat-detection) would
+	// prevent imported configurations for those types from being merged.
+	rawSafeOutputsMap, _ := frontmatter["safe-outputs"].(map[string]any)
+	mergedSafeOutputs, err := c.MergeSafeOutputs(workflowData.SafeOutputs, allSafeOutputsConfigs, rawSafeOutputsMap)
 	if err != nil {
 		return fmt.Errorf("failed to merge safe-outputs from imports: %w", err)
 	}
 	workflowData.SafeOutputs = mergedSafeOutputs
 
+	// Apply default threat detection when safe-outputs came entirely from imports/includes
+	// (i.e. the main frontmatter has no safe-outputs: section). In this case the merge
+	// produces a non-nil SafeOutputs but leaves ThreatDetection nil, which would suppress
+	// the detection gate on the safe_outputs job. Mirroring the behaviour of
+	// extractSafeOutputsConfig for direct frontmatter declarations, we enable detection by
+	// default unless any imported config explicitly sets threat-detection: false.
+	if safeOutputs == nil && workflowData.SafeOutputs != nil && workflowData.SafeOutputs.ThreatDetection == nil {
+		if !isThreatDetectionExplicitlyDisabledInConfigs(allSafeOutputsConfigs) {
+			orchestratorWorkflowLog.Print("Applying default threat-detection for safe-outputs assembled from imports/includes")
+			workflowData.SafeOutputs.ThreatDetection = &ThreatDetectionConfig{}
+		}
+	}
+
+	// Auto-inject create-issues if safe-outputs is configured but has no non-builtin outputs.
+	// This ensures every workflow with safe-outputs has at least one meaningful action handler.
+	applyDefaultCreateIssue(workflowData)
+
+	// Apply the top-level github-app as a fallback for all nested github-app token minting operations.
+	// This runs last so that all section-specific configurations have been resolved first.
+	applyTopLevelGitHubAppFallbacks(workflowData)
+
+	// Extract experiments configuration once; derive the simple variants map from the configs.
+	workflowData.ExperimentConfigs = extractExperimentConfigsFromFrontmatter(frontmatter)
+	workflowData.Experiments = experimentVariantsFromConfigs(workflowData.ExperimentConfigs)
+	workflowData.ExperimentsStorage = extractExperimentsStorageFromFrontmatter(frontmatter)
+
+	return nil
+}
+
+// mergeImportedOnFields copies import-safe on.* fields from imports into the main workflow frontmatter.
+// Top-level on.* fields in the main workflow always take precedence.
+func (c *Compiler) mergeImportedOnFields(frontmatter map[string]any, workflowData *WorkflowData, importsResult *parser.ImportsResult) error {
+	if importsResult == nil {
+		return nil
+	}
+
+	onMap := ensureOnMap(frontmatter)
+	if onMap == nil {
+		return nil
+	}
+
+	if _, exists := onMap["skip-if-match"]; !exists && importsResult.MergedSkipIfMatch != "" {
+		var value any
+		if err := json.Unmarshal([]byte(importsResult.MergedSkipIfMatch), &value); err != nil {
+			return fmt.Errorf("failed to parse imported on.skip-if-match value: %w", err)
+		}
+		onMap["skip-if-match"] = value
+		if workflowData != nil && workflowData.ParsedFrontmatter != nil {
+			if workflowData.ParsedFrontmatter.On == nil {
+				workflowData.ParsedFrontmatter.On = make(map[string]any)
+			}
+			workflowData.ParsedFrontmatter.On["skip-if-match"] = value
+		}
+	}
+
+	if _, exists := onMap["skip-if-no-match"]; !exists && importsResult.MergedSkipIfNoMatch != "" {
+		var value any
+		if err := json.Unmarshal([]byte(importsResult.MergedSkipIfNoMatch), &value); err != nil {
+			return fmt.Errorf("failed to parse imported on.skip-if-no-match value: %w", err)
+		}
+		onMap["skip-if-no-match"] = value
+		if workflowData != nil && workflowData.ParsedFrontmatter != nil {
+			if workflowData.ParsedFrontmatter.On == nil {
+				workflowData.ParsedFrontmatter.On = make(map[string]any)
+			}
+			workflowData.ParsedFrontmatter.On["skip-if-no-match"] = value
+		}
+	}
+
+	return nil
+}
+
+func ensureOnMap(frontmatter map[string]any) map[string]any {
+	if frontmatter == nil {
+		return nil
+	}
+	onValue, exists := frontmatter["on"]
+	if !exists {
+		on := make(map[string]any)
+		frontmatter["on"] = on
+		return on
+	}
+	onMap, ok := onValue.(map[string]any)
+	if ok {
+		return onMap
+	}
 	return nil
 }
 
@@ -508,6 +627,11 @@ func (c *Compiler) processOnSectionAndFilters(
 		return err
 	}
 
+	// Process skip-if-check-failing configuration from the on: section
+	if err := c.processSkipIfCheckFailingConfiguration(frontmatter, workflowData); err != nil {
+		return err
+	}
+
 	// Process manual-approval configuration from the on: section
 	if err := c.processManualApprovalConfiguration(frontmatter, workflowData); err != nil {
 		return err
@@ -531,6 +655,44 @@ func (c *Compiler) processOnSectionAndFilters(
 
 	// Apply label filter if specified
 	c.applyLabelFilter(workflowData, frontmatter)
+
+	// Extract on.steps for pre-activation step injection
+	onSteps, err := extractOnSteps(frontmatter)
+	if err != nil {
+		return err
+	}
+
+	// Apply action pinning to on.steps
+	if len(onSteps) > 0 {
+		anySteps := make([]any, len(onSteps))
+		for i, s := range onSteps {
+			anySteps[i] = s
+		}
+		typedSteps, convErr := SliceToSteps(anySteps)
+		if convErr == nil {
+			typedSteps, convErr = applyActionPinsToTypedSteps(typedSteps, workflowData)
+			if convErr != nil {
+				return fmt.Errorf("on.steps: %w", convErr)
+			}
+			for i, s := range typedSteps {
+				onSteps[i] = s.ToMap()
+			}
+		} else {
+			orchestratorWorkflowLog.Printf("Failed to convert on.steps to typed steps for action pinning: %v", convErr)
+		}
+	}
+
+	workflowData.OnSteps = onSteps
+
+	// Extract on.permissions for pre-activation job permissions
+	workflowData.OnPermissions = extractOnPermissions(frontmatter)
+
+	// Extract on.needs for pre-activation/activation job dependencies
+	onNeeds, err := extractOnNeeds(frontmatter)
+	if err != nil {
+		return err
+	}
+	workflowData.OnNeeds = onNeeds
 
 	return nil
 }

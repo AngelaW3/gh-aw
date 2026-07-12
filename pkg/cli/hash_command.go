@@ -16,7 +16,7 @@ var hashLog = logger.New("cli:hash")
 func NewHashCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "hash-frontmatter <workflow>",
-		Short: "Compute frontmatter hash for a workflow",
+		Short: "Compute the frontmatter hash for a workflow",
 		Long: `Compute a deterministic SHA-256 hash of workflow frontmatter.
 
 The hash includes:
@@ -25,10 +25,8 @@ The hash includes:
 - Template expressions containing env. or vars. from the markdown body
 - Version information (gh-aw, awf, agents)
 
-The hash can be used to detect configuration changes between compilation and execution.
-
-Examples:
-  gh aw hash-frontmatter my-workflow.md
+The hash can be used to detect configuration changes between compilation and execution.`,
+		Example: `  gh aw hash-frontmatter my-workflow.md
   gh aw hash-frontmatter .github/workflows/audit-workflows.md`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -46,7 +44,7 @@ func RunHashFrontmatter(workflowPath string) error {
 
 	// Check if file exists
 	if _, err := os.Stat(workflowPath); os.IsNotExist(err) {
-		fmt.Fprintln(os.Stderr, console.FormatErrorMessage(fmt.Sprintf("workflow file not found: %s", workflowPath)))
+		fmt.Fprintln(os.Stderr, console.FormatErrorMessage("workflow file not found: "+workflowPath))
 		return fmt.Errorf("workflow file not found: %s", workflowPath)
 	}
 
@@ -59,7 +57,7 @@ func RunHashFrontmatter(workflowPath string) error {
 	}
 
 	// Print hash to stdout (for easy parsing by scripts)
-	fmt.Println(hash)
+	fmt.Fprintln(os.Stdout, hash)
 
 	return nil
 }

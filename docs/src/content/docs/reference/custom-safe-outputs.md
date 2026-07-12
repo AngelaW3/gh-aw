@@ -5,17 +5,7 @@ sidebar:
   order: 5
 ---
 
-Custom safe outputs extend GitHub Agentic Workflows beyond built-in GitHub operations. While built-in safe outputs handle GitHub issues, PRs, and discussions, custom safe outputs let you integrate with third-party services like Notion, Slack, databases, or any external API.
-
-## When to Use Custom Safe Outputs
-
-Use custom safe outputs when you need to:
-
-- Send data to external services (Slack, Discord, Notion, Jira)
-- Trigger deployments or CI/CD pipelines
-- Update databases or external storage
-- Call custom APIs that require authentication
-- Perform any write operation that built-in safe outputs don't cover
+Custom safe outputs extend built-in GitHub operations to integrate with third-party services — Slack, Discord, Notion, Jira, databases, or any external API requiring authentication. Use them for any write operation that built-in safe outputs don't cover.
 
 ## Quick Start
 
@@ -68,7 +58,7 @@ imports:
 
 # Issue Notifier
 
-A new issue was opened: "${{ needs.activation.outputs.text }}"
+A new issue was opened: "${{ steps.sanitized.outputs.text }}"
 
 Summarize the issue and use the slack-notify tool to send a notification.
 ```
@@ -95,30 +85,9 @@ Custom safe outputs separate read and write operations: agents use read-only Mod
 
 ## Creating a Custom Safe Output
 
-### Step 1: Define the MCP Server (Read-Only)
+### Step 1: Define the Shared Configuration
 
-Create a shared configuration with read-only MCP tools:
-
-```yaml wrap
----
-mcp-servers:
-  notion:
-    container: "mcp/notion"
-    env:
-      NOTION_TOKEN: "${{ secrets.NOTION_TOKEN }}"
-    allowed:
-      - "search_pages"
-      - "get_page"
-      - "get_database"
-      - "query_database"
----
-```
-
-Use `container:` for Docker servers or `command:`/`args:` for npx. List only read-only tools in `allowed`.
-
-### Step 2: Define the Custom Job (Write Operations)
-
-Add a custom job under `safe-outputs.jobs` for write operations:
+In a shared file, define the read-only MCP server and the custom job together:
 
 ```yaml wrap
 ---
@@ -218,9 +187,9 @@ safe-outputs:
 ---
 ```
 
-All jobs require `description` and `inputs`. Use `output` for success messages and `actions/github-script@v8` for API calls with `core.setFailed()` error handling.
+Use `container:` for Docker servers or `command:`/`args:` for npx. List only read-only tools in `allowed`. All jobs require `description` and `inputs`. Use `output` for success messages and `actions/github-script@v8` for API calls with `core.setFailed()` error handling.
 
-### Step 3: Use in Workflow
+### Step 2: Use in Workflow
 
 Import the configuration:
 
@@ -229,6 +198,7 @@ Import the configuration:
 on:
   issues:
     types: [opened]
+
 permissions:
   contents: read
   actions: read
@@ -239,7 +209,7 @@ imports:
 
 # Issue Summary to Notion
 
-Analyze the issue: "${{ needs.activation.outputs.text }}"
+Analyze the issue: "${{ steps.sanitized.outputs.text }}"
 
 Search for the GitHub Issues page in Notion using the read-only Notion tools, then add a summary comment using the notion-add-comment safe-job.
 ```
@@ -257,10 +227,40 @@ The agent uses read-only tools to query, then calls the safe-job which executes 
 | `inputs` | object | Yes | Tool parameters (see [Input Types](#input-types)) |
 | `steps` | array | Yes | GitHub Actions steps to execute |
 | `output` | string | No | Success message returned to the agent |
+| `needs` | string or array | No | Jobs that must complete before this job runs (see [Job Ordering](#job-ordering-needs)) |
 | `permissions` | object | No | GitHub token permissions for the job |
 | `env` | object | No | Environment variables for all steps |
 | `if` | string | No | Conditional execution expression |
-| `timeout-minutes` | number | No | Maximum job duration (default: 360) |
+| `timeout-minutes` | number | No | Maximum job duration (GitHub Actions default: 360) |
+
+### Job Ordering (`needs:`)
+
+Use `needs:` to sequence a custom safe-output job relative to other jobs in the compiled workflow. Unlike manually patching `needs:` in the lock file (which gets overwritten on every recompile), `needs:` declared in the frontmatter persists across recompiles.
+
+```yaml wrap
+safe-outputs:
+  create-issue: {}
+  jobs:
+    post-process:
+      needs: safe_outputs        # runs after the consolidated safe-outputs job
+      steps:
+        - run: echo "post-processing"
+```
+
+The compiler validates each `needs:` entry at compile time and fails with a clear error if the target does not exist. Target names with dashes are automatically normalized to underscores (e.g., `safe-outputs` → `safe_outputs`).
+
+Valid `needs:` targets for custom safe-jobs:
+
+| Target | Available when |
+|--------|---------------|
+| `agent` | Always |
+| `safe_outputs` | At least one builtin handler, script, action, or user step is configured |
+| `detection` | Threat detection is enabled |
+| `upload_assets` | `upload-asset` is configured |
+| `unlock` | `lock-for-agent` is enabled |
+| `<job-name>` | That job exists in `safe-outputs.jobs` |
+
+Self-dependencies and cycles between custom jobs are also caught at compile time.
 
 ### Input Types
 
@@ -317,14 +317,13 @@ Custom safe-output jobs receive the agent's data through the `GH_AW_AGENT_OUTPUT
 
 The `type` field matches your job name with dashes converted to underscores (e.g., job `webhook-notify` → type `webhook_notify`).
 
-#### Bash Example
+#### Example
 
 ```yaml
 steps:
   - name: Process output
     run: |
       if [ -f "$GH_AW_AGENT_OUTPUT" ]; then
-        # Extract specific field from matching items
         MESSAGE=$(cat "$GH_AW_AGENT_OUTPUT" | jq -r '.items[] | select(.type == "my_job") | .message')
         echo "Message: $MESSAGE"
       else
@@ -333,45 +332,127 @@ steps:
       fi
 ```
 
-#### JavaScript Example
+The `inputs:` schema serves as both the MCP tool definition visible to the agent and validation for the output fields written to `GH_AW_AGENT_OUTPUT`.
 
-```yaml
-steps:
-  - name: Process output
-    uses: actions/github-script@v8
-    with:
+## Inline Script Handlers (`safe-outputs.scripts`)
+
+Use `safe-outputs.scripts` to define lightweight inline JavaScript handlers that execute inside the consolidated safe-outputs job handler loop. Unlike `jobs` (which create a separate GitHub Actions job for each tool call), scripts run in-process alongside the built-in safe-output handlers — there is no extra job allocation or startup overhead.
+
+**When to use scripts vs jobs:**
+
+| | Scripts | Jobs |
+|---|---|---|
+| Execution | In-process, in the consolidated safe-outputs job | Separate GitHub Actions job |
+| Startup | Fast (no job scheduling) | Slower (new job per call) |
+| Secrets | Not directly available — use for lightweight logic | Full access to repository secrets |
+| Use case | Lightweight processing, logging, notifications without secrets | External API calls requiring secrets |
+
+### Defining a Script
+
+Under `safe-outputs.scripts`, define each handler with a `description`, `inputs`, and `script` body:
+
+```yaml wrap title=".github/workflows/my-workflow.md"
+---
+safe-outputs:
+  scripts:
+    post-slack-message:
+      description: Post a message to a Slack channel
+      inputs:
+        channel:
+          description: Slack channel name
+          required: true
+          type: string
+        message:
+          description: Message text
+          required: true
+          type: string
       script: |
-        const fs = require('fs');
-        const outputFile = process.env.GH_AW_AGENT_OUTPUT;
-        
-        if (!outputFile) {
-          core.info('No GH_AW_AGENT_OUTPUT environment variable found');
-          return;
-        }
-        
-        // Read and parse the JSON file
-        const fileContent = fs.readFileSync(outputFile, 'utf8');
-        const agentOutput = JSON.parse(fileContent);
-        
-        // Filter for items matching this job (job-name → job_name)
-        const items = agentOutput.items.filter(item => item.type === 'my_job');
-        
-        // Process each item
-        for (const item of items) {
-          const message = item.message;
-          core.info(`Processing: ${message}`);
-          // Your logic here
-        }
+        const targetChannel = item.channel || "#general";
+        const text = item.message || "(no message)";
+        core.info(`Posting to ${targetChannel}: ${text}`);
+        return { success: true, channel: targetChannel };
+---
 ```
 
-### Understanding `inputs:`
+The agent calls `post_slack_message` (dashes normalized to underscores) and the script runs synchronously in the handler loop.
 
-The `inputs:` field in your job definition serves **two purposes**:
+### Script Body Context
 
-1. **Tool Discovery**: Defines the MCP tool schema that the AI agent sees
-2. **Validation**: Describes what fields the agent should provide in its output
+Write only the handler body — the compiler wraps it automatically. Inside the body you have access to:
 
-The agent uses the `inputs:` schema to understand what parameters to include when calling your custom job. The actual values are written to the `GH_AW_AGENT_OUTPUT` JSON file, which your job must read and parse.
+| Variable | Description |
+|----------|-------------|
+| `item` | Runtime message object with field values matching your `inputs` schema |
+| `core` | `@actions/core` for logging (`core.info()`, `core.warning()`, `core.error()`) |
+| `resolvedTemporaryIds` | Map of temporary object IDs resolved at runtime |
+
+Each input declared in `inputs` is also destructured into a local variable. For example, an `inputs.channel` entry is available as `item.channel`.
+
+```javascript
+// Example: access inputs via item
+const channel = item.channel;
+const message = item.message;
+core.info(`Sending to ${channel}: ${message}`);
+return { sent: true };
+```
+
+> [!NOTE]
+> Script names with dashes are normalized to underscores when registered as MCP tools (e.g., `post-slack-message` becomes `post_slack_message`). The normalized name is what the agent uses to call the tool.
+
+### Script Reference
+
+| Property | Type | Required | Description |
+|----------|------|----------|-------------|
+| `description` | string | Yes | Tool description shown to the agent |
+| `inputs` | object | Yes | Tool parameters (same schema as custom jobs) |
+| `script` | string | Yes | JavaScript handler body |
+
+Scripts support the same `inputs` types as custom jobs: `string`, `boolean`, and `number`.
+
+## GitHub Action Wrappers (`safe-outputs.actions`)
+
+Use `safe-outputs.actions` to mount any public GitHub Action as a once-callable MCP tool. At compile time, `gh aw compile` fetches the action's `action.yml` to resolve its inputs and pins the action reference to a specific SHA. The agent can call the tool once per workflow run; the action executes inside the consolidated safe-outputs job.
+
+**When to use actions vs scripts vs jobs:**
+
+| | Actions | Scripts | Jobs |
+|---|---|---|---|
+| Execution | In the consolidated safe-outputs job, as a step | In-process, in the consolidated safe-outputs job | Separate GitHub Actions job |
+| Reuse | Any public GitHub Action | Custom inline JavaScript | Custom inline YAML job |
+| Secrets | Full access via `env:` | Not directly available | Full access to repository secrets |
+| Use case | Reuse existing marketplace actions | Lightweight logic | Complex multi-step workflows |
+
+### Defining an Action
+
+Under `safe-outputs.actions`, define each action with a `uses` field (matching GitHub Actions `uses` syntax) and an optional `description` override:
+
+```yaml wrap title=".github/workflows/my-workflow.md"
+---
+safe-outputs:
+  actions:
+    add-smoked-label:
+      uses: actions-ecosystem/action-add-labels@v1
+      description: Add the 'smoked' label to the current pull request
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+---
+```
+
+The agent calls `add_smoked_label` (dashes normalized to underscores). The action's declared inputs become the tool's parameters — values are passed as step inputs at runtime.
+
+### Action Reference
+
+| Property | Type | Required | Description |
+|----------|------|----------|-------------|
+| `uses` | string | Yes | Action reference (`owner/repo@ref` or `./path/to/local-action`) |
+| `description` | string | No | Tool description shown to the agent (overrides the action's own description) |
+| `env` | object | No | Additional environment variables injected into the action step |
+
+> [!NOTE]
+> Action names with dashes are normalized to underscores when registered as MCP tools (e.g., `add-smoked-label` becomes `add_smoked_label`). The normalized name is what the agent uses to call the tool.
+
+> [!TIP]
+> Action references are pinned to a SHA at compile time for reproducibility. Run `gh aw compile` again to update pinned SHAs after an upstream action release.
 
 ## Importing Custom Jobs
 
@@ -380,8 +461,10 @@ Define jobs in shared files under `.github/workflows/shared/` and import them:
 ```aw wrap
 ---
 on: issues
+
 permissions:
   contents: read
+
 imports:
   - shared/slack-notify.md
   - shared/jira-integration.md
@@ -394,9 +477,7 @@ Handle the issue and notify via Slack and Jira.
 
 Jobs with duplicate names cause compilation errors - rename to resolve conflicts.
 
-## Best Practices
-
-### Error Handling
+## Error Handling
 
 Use `core.setFailed()` for errors and validate required inputs:
 
@@ -418,123 +499,26 @@ try {
 }
 ```
 
-### Security
+## Security
 
 Store secrets in GitHub Secrets and pass via environment variables. Limit job permissions to minimum required and validate all inputs.
 
-### Staged Mode Support
+## Staged Mode Support
 
-Check `GH_AW_SAFE_OUTPUTS_STAGED` to preview operations without executing:
-
-```javascript
-if (process.env.GH_AW_SAFE_OUTPUTS_STAGED === 'true') {
-  core.info('🎭 Staged mode: would send notification');
-  await core.summary.addRaw('## Preview\nWould send: ' + process.env.MESSAGE).write();
-  return;
-}
-// Actually send the notification
-```
-
-## Common Mistakes
-
-### ❌ Using `${{ inputs.* }}` Syntax
-
-**This does NOT work:**
-
-```yaml
-steps:
-  - name: Wrong approach
-    env:
-      MESSAGE: "${{ inputs.message }}"  # ❌ This will be empty!
-    run: |
-      echo "$MESSAGE"  # Empty - inputs.* is not available
-```
-
-**✅ Correct approach:**
-
-```yaml
-steps:
-  - name: Correct approach
-    run: |
-      if [ -f "$GH_AW_AGENT_OUTPUT" ]; then
-        MESSAGE=$(cat "$GH_AW_AGENT_OUTPUT" | jq -r '.items[] | select(.type == "my_job") | .message')
-        echo "$MESSAGE"
-      fi
-```
-
-### ❌ Wrong Job Type Name
-
-**This does NOT work:**
-
-```yaml
-safe-outputs:
-  jobs:
-    notify-user:  # Job name with dashes
-      # ...
-      steps:
-        - run: |
-            # Wrong: using dashes in type filter
-            jq '.items[] | select(.type == "notify-user")'  # ❌ Won't match!
-```
-
-**Why it fails**: Job names with dashes are converted to underscores in the `type` field.
-
-**✅ Correct approach:**
-
-```yaml
-safe-outputs:
-  jobs:
-    notify-user:  # Job name with dashes
-      # ...
-      steps:
-        - run: |
-            # Correct: use underscores in type filter
-            jq '.items[] | select(.type == "notify_user")'  # ✅ Matches!
-```
-
-### ❌ Not Checking for Agent Output
-
-**This does NOT work:**
-
-```yaml
-steps:
-  - run: |
-      # ❌ Assumes file exists without checking
-      MESSAGE=$(cat "$GH_AW_AGENT_OUTPUT" | jq -r '.items[0].message')
-```
-
-**Why it fails**: If the agent doesn't call your tool, the file might not exist or be empty, causing errors.
-
-**✅ Correct approach:**
-
-```yaml
-steps:
-  - run: |
-      if [ -f "$GH_AW_AGENT_OUTPUT" ]; then
-        ITEMS=$(cat "$GH_AW_AGENT_OUTPUT" | jq '.items[] | select(.type == "my_job")')
-        if [ -z "$ITEMS" ]; then
-          echo "No items found for this job"
-          exit 0
-        fi
-        # Process items...
-      else
-        echo "No agent output file found"
-        exit 1
-      fi
-```
+When `GH_AW_SAFE_OUTPUTS_STAGED === 'true'`, skip the real operation and display a preview using `core.summary`. See [Staged Mode](/gh-aw/reference/staged-mode/#staged-mode-for-custom-safe-output-jobs) for a complete example.
 
 ## Troubleshooting
 
 | Issue | Solution |
 |-------|----------|
-| Job not appearing as tool | Ensure `inputs` and `description` are defined; verify import path; run `gh aw compile` |
+| Job or script not appearing as tool | Ensure `inputs` and `description` are defined; verify import path; run `gh aw compile` |
 | Secrets not available | Check secret exists in repository settings and name matches exactly (case-sensitive) |
 | Job fails silently | Add `core.info()` logging and ensure `core.setFailed()` is called on errors |
 | Agent calls wrong tool | Make `description` specific and unique; explicitly mention job name in prompt |
 
 ## Related Documentation
 
-- [Deterministic & Agentic Patterns](/gh-aw/guides/deterministic-agentic-patterns/) - Mixing computation and AI reasoning
+- [DeterministicOps](/gh-aw/patterns/deterministic-ops/) - Mixing computation and AI reasoning
 - [Safe Outputs](/gh-aw/reference/safe-outputs/) - Built-in safe output types
 - [MCPs](/gh-aw/guides/mcps/) - Model Context Protocol setup
 - [Frontmatter](/gh-aw/reference/frontmatter/) - All configuration options

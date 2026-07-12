@@ -3,1554 +3,11 @@
 package parser
 
 import (
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
 )
-
-func TestValidateMainWorkflowFrontmatterWithSchema(t *testing.T) {
-	tests := []struct {
-		name        string
-		frontmatter map[string]any
-		wantErr     bool
-		errContains string
-	}{
-		{
-			name: "valid frontmatter with all allowed keys",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"push": map[string]any{
-						"branches": []string{"main"},
-					},
-					"stop-after": "2024-12-31",
-				},
-				"permissions":     "read-all",
-				"run-name":        "Test Run",
-				"runs-on":         "ubuntu-latest",
-				"timeout-minutes": 30,
-				"concurrency":     "test",
-				"env":             map[string]string{"TEST": "value"},
-				"if":              "true",
-				"steps":           []string{"step1"},
-				"engine":          "claude",
-				"tools":           map[string]any{"github": "test"},
-				"command":         "test-workflow",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with subset of keys",
-			frontmatter: map[string]any{
-				"on":     "push",
-				"engine": "claude",
-			},
-			wantErr: false,
-		},
-		{
-			name:        "empty frontmatter - missing required 'on' field",
-			frontmatter: map[string]any{},
-			wantErr:     true,
-			errContains: "missing property 'on'",
-		},
-		{
-			name: "valid engine string format - claude",
-			frontmatter: map[string]any{
-				"on":     "push",
-				"engine": "claude",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid engine string format - codex",
-			frontmatter: map[string]any{
-				"on":     "push",
-				"engine": "codex",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid engine object format - minimal",
-			frontmatter: map[string]any{
-				"on": "push",
-				"engine": map[string]any{
-					"id": "claude",
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid engine object format - with version",
-			frontmatter: map[string]any{
-				"on": "push",
-				"engine": map[string]any{
-					"id":      "claude",
-					"version": "beta",
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid engine object format - with model",
-			frontmatter: map[string]any{
-				"on": "push",
-				"engine": map[string]any{
-					"id":    "codex",
-					"model": "gpt-4o",
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid engine object format - complete",
-			frontmatter: map[string]any{
-				"on": "push",
-				"engine": map[string]any{
-					"id":      "claude",
-					"version": "beta",
-					"model":   "claude-3-5-sonnet-20241022",
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "invalid engine string format",
-			frontmatter: map[string]any{
-				"on":     "push",
-				"engine": "invalid-engine",
-			},
-			wantErr:     true,
-			errContains: "value must be one of 'claude', 'codex'",
-		},
-		{
-			name: "invalid engine object format - invalid id",
-			frontmatter: map[string]any{
-				"on": "push",
-				"engine": map[string]any{
-					"id": "invalid-engine",
-				},
-			},
-			wantErr:     true,
-			errContains: "value must be one of 'claude', 'codex'",
-		},
-		{
-			name: "invalid engine object format - missing id",
-			frontmatter: map[string]any{
-				"on": "push",
-				"engine": map[string]any{
-					"version": "beta",
-					"model":   "gpt-4o",
-				},
-			},
-			wantErr:     true,
-			errContains: "missing property 'id'",
-		},
-		{
-			name: "invalid engine object format - additional properties",
-			frontmatter: map[string]any{
-				"on": "push",
-				"engine": map[string]any{
-					"id":      "claude",
-					"invalid": "property",
-				},
-			},
-			wantErr:     true,
-			errContains: "additional properties",
-		},
-		{
-			name: "invalid frontmatter with unexpected key",
-			frontmatter: map[string]any{
-				"on":          "push",
-				"invalid_key": "value",
-			},
-			wantErr:     true,
-			errContains: "additional properties 'invalid_key' not allowed",
-		},
-		{
-			name: "invalid frontmatter with multiple unexpected keys",
-			frontmatter: map[string]any{
-				"on":              "push",
-				"invalid_key":     "value",
-				"another_invalid": "value2",
-			},
-			wantErr:     true,
-			errContains: "additional properties",
-		},
-		{
-			name: "valid frontmatter with complex on object",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"schedule": []map[string]any{
-						{"cron": "0 9 * * *"},
-					},
-					"workflow_dispatch": map[string]any{},
-				},
-				"engine": "claude",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with command trigger",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"command": map[string]any{
-						"name": "test-command",
-					},
-				},
-				"permissions": map[string]any{
-					"issues":   "write",
-					"contents": "read",
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with discussion trigger",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"discussion": map[string]any{
-						"types": []string{"created", "edited", "answered"},
-					},
-				},
-				"permissions": "read-all",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with discussion_comment trigger",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"discussion_comment": map[string]any{
-						"types": []string{"created", "edited"},
-					},
-				},
-				"permissions": "read-all",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with simple discussion trigger",
-			frontmatter: map[string]any{
-				"on":     "discussion",
-				"engine": "claude",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with branch_protection_rule trigger",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"branch_protection_rule": map[string]any{
-						"types": []string{"created", "deleted"},
-					},
-				},
-				"permissions": "read-all",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with check_run trigger",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"check_run": map[string]any{
-						"types": []string{"completed", "rerequested"},
-					},
-				},
-				"permissions": "read-all",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with check_suite trigger",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"check_suite": map[string]any{
-						"types": []string{"completed"},
-					},
-				},
-				"permissions": "read-all",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with simple create trigger",
-			frontmatter: map[string]any{
-				"on":     "create",
-				"engine": "claude",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with simple delete trigger",
-			frontmatter: map[string]any{
-				"on":     "delete",
-				"engine": "claude",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with simple fork trigger",
-			frontmatter: map[string]any{
-				"on":     "fork",
-				"engine": "claude",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with simple gollum trigger",
-			frontmatter: map[string]any{
-				"on":     "gollum",
-				"engine": "claude",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with label trigger",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"label": map[string]any{
-						"types": []string{"created", "deleted"},
-					},
-				},
-				"permissions": "read-all",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with merge_group trigger",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"merge_group": map[string]any{
-						"types": []string{"checks_requested"},
-					},
-				},
-				"permissions": "read-all",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with milestone trigger",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"milestone": map[string]any{
-						"types": []string{"opened", "closed"},
-					},
-				},
-				"permissions": "read-all",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with simple page_build trigger",
-			frontmatter: map[string]any{
-				"on":     "page_build",
-				"engine": "claude",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with simple public trigger",
-			frontmatter: map[string]any{
-				"on":     "public",
-				"engine": "claude",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with pull_request_target trigger",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"pull_request_target": map[string]any{
-						"types":    []string{"opened", "synchronize"},
-						"branches": []string{"main"},
-					},
-				},
-				"permissions": "read-all",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with pull_request_review trigger",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"pull_request_review": map[string]any{
-						"types": []string{"submitted", "edited"},
-					},
-				},
-				"permissions": "read-all",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with registry_package trigger",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"registry_package": map[string]any{
-						"types": []string{"published", "updated"},
-					},
-				},
-				"permissions": "read-all",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with repository_dispatch trigger",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"repository_dispatch": map[string]any{
-						"types": []string{"custom-event", "deploy"},
-					},
-				},
-				"permissions": "read-all",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with simple status trigger",
-			frontmatter: map[string]any{
-				"on":     "status",
-				"engine": "claude",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with watch trigger",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"watch": map[string]any{
-						"types": []string{"started"},
-					},
-				},
-				"permissions": "read-all",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with simple workflow_call trigger",
-			frontmatter: map[string]any{
-				"on":     "workflow_call",
-				"engine": "claude",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with updated issues trigger types",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"issues": map[string]any{
-						"types": []string{"opened", "typed", "untyped"},
-					},
-				},
-				"permissions": "read-all",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with issues trigger lock-for-agent field",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"issues": map[string]any{
-						"types":          []string{"opened"},
-						"lock-for-agent": true,
-					},
-				},
-				"permissions": "read-all",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with issues trigger lock-for-agent false",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"issues": map[string]any{
-						"types":          []string{"opened"},
-						"lock-for-agent": false,
-					},
-				},
-				"permissions": "read-all",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with issue_comment trigger lock-for-agent field",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"issue_comment": map[string]any{
-						"types":          []string{"created"},
-						"lock-for-agent": true,
-					},
-				},
-				"permissions": "read-all",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with issue_comment trigger lock-for-agent false",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"issue_comment": map[string]any{
-						"types":          []string{"created"},
-						"lock-for-agent": false,
-					},
-				},
-				"permissions": "read-all",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with updated pull_request trigger types",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"pull_request": map[string]any{
-						"types": []string{"opened", "milestoned", "demilestoned", "ready_for_review", "auto_merge_enabled"},
-					},
-				},
-				"permissions": "read-all",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with detailed permissions",
-			frontmatter: map[string]any{
-				"on": "push",
-				"permissions": map[string]any{
-					"contents":      "read",
-					"issues":        "write",
-					"pull-requests": "read",
-					"models":        "read",
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with single cache configuration",
-			frontmatter: map[string]any{
-				"on": "push",
-				"cache": map[string]any{
-					"key":          "node-modules-${{ hashFiles('package-lock.json') }}",
-					"path":         "node_modules",
-					"restore-keys": []string{"node-modules-"},
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with multiple cache configurations",
-			frontmatter: map[string]any{
-				"on": "push",
-				"cache": []any{
-					map[string]any{
-						"key":  "cache1",
-						"path": "path1",
-					},
-					map[string]any{
-						"key":                "cache2",
-						"path":               []string{"path2", "path3"},
-						"restore-keys":       "restore-key",
-						"fail-on-cache-miss": true,
-					},
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "invalid cache configuration missing required key",
-			frontmatter: map[string]any{
-				"cache": map[string]any{
-					"path": "node_modules",
-				},
-			},
-			wantErr:     true,
-			errContains: "missing property 'key'",
-		},
-		// Test cases for additional properties validation
-		{
-			name: "invalid permissions with additional property",
-			frontmatter: map[string]any{
-				"on": "push",
-				"permissions": map[string]any{
-					"contents":     "read",
-					"invalid_perm": "write",
-				},
-			},
-			wantErr:     true,
-			errContains: "additional properties 'invalid_perm' not allowed",
-		},
-		{
-			name: "invalid on trigger with additional properties",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"push": map[string]any{
-						"branches":     []string{"main"},
-						"invalid_prop": "value",
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "additional properties 'invalid_prop' not allowed",
-		},
-		{
-			name: "invalid schedule with additional properties",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"schedule": []map[string]any{
-						{
-							"cron":         "0 9 * * *",
-							"invalid_prop": "value",
-						},
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "additional properties 'invalid_prop' not allowed",
-		},
-		{
-			name: "invalid empty schedule array",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"schedule": []map[string]any{},
-				},
-			},
-			wantErr:     true,
-			errContains: "minItems: got 0, want 1",
-		},
-		{
-			name: "invalid empty toolsets array",
-			frontmatter: map[string]any{
-				"on": "push",
-				"tools": map[string]any{
-					"github": map[string]any{
-						"toolsets": []string{},
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "minItems",
-		},
-		{
-			name: "invalid empty issue names array",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"issues": map[string]any{
-						"types": []string{"labeled"},
-						"names": []string{},
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "minItems",
-		},
-		{
-			name: "invalid empty pull_request names array",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"pull_request": map[string]any{
-						"types": []string{"labeled"},
-						"names": []string{},
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "minItems",
-		},
-		{
-			name: "valid schedule with multiple cron entries",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"schedule": []map[string]any{
-						{"cron": "0 9 * * *"},
-						{"cron": "0 17 * * *"},
-					},
-				},
-				"engine": "claude",
-			},
-			wantErr: false,
-		},
-		{
-			name: "invalid workflow_dispatch with additional properties",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"workflow_dispatch": map[string]any{
-						"inputs": map[string]any{
-							"test_input": map[string]any{
-								"description": "Test input",
-								"type":        "string",
-							},
-						},
-						"invalid_prop": "value",
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "additional properties 'invalid_prop' not allowed",
-		},
-		{
-			name: "invalid concurrency with additional properties",
-			frontmatter: map[string]any{
-				"concurrency": map[string]any{
-					"group":              "test-group",
-					"cancel-in-progress": true,
-					"invalid_prop":       "value",
-				},
-			},
-			wantErr:     true,
-			errContains: "additional properties 'invalid_prop' not allowed",
-		},
-		{
-			name: "invalid runs-on object with additional properties",
-			frontmatter: map[string]any{
-				"runs-on": map[string]any{
-					"group":        "test-group",
-					"labels":       []string{"ubuntu-latest"},
-					"invalid_prop": "value",
-				},
-			},
-			wantErr:     true,
-			errContains: "additional properties 'invalid_prop' not allowed",
-		},
-		{
-			name: "invalid github tools with additional properties",
-			frontmatter: map[string]any{
-				"tools": map[string]any{
-					"github": map[string]any{
-						"allowed":      []string{"create_issue"},
-						"invalid_prop": "value",
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "additional properties 'invalid_prop' not allowed",
-		},
-		{
-			name: "invalid claude top-level field (deprecated)",
-			frontmatter: map[string]any{
-				"claude": map[string]any{
-					"model": "claude-3",
-				},
-			},
-			wantErr:     true,
-			errContains: "additional properties 'claude' not allowed",
-		},
-		{
-			name: "invalid safe-outputs configuration with additional properties",
-			frontmatter: map[string]any{
-				"safe-outputs": map[string]any{
-					"create-issue": map[string]any{
-						"title-prefix": "[ai] ",
-						"invalid_prop": "value",
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "additional properties 'invalid_prop' not allowed",
-		},
-		{
-			name: "invalid permissions with unsupported repository-projects property",
-			frontmatter: map[string]any{
-				"on": "push",
-				"permissions": map[string]any{
-					"contents":            "read",
-					"attestations":        "write",
-					"id-token":            "write",
-					"packages":            "read",
-					"pages":               "write",
-					"repository-projects": "none",
-				},
-			},
-			wantErr: true,
-		},
-		{
-			name: "valid claude engine with network permissions",
-			frontmatter: map[string]any{
-				"on": "push",
-				"engine": map[string]any{
-					"id": "claude",
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid codex engine without permissions",
-			frontmatter: map[string]any{
-				"on": "push",
-				"engine": map[string]any{
-					"id":    "codex",
-					"model": "gpt-4o",
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid codex string engine (no permissions possible)",
-			frontmatter: map[string]any{
-				"on":     "push",
-				"engine": "codex",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid network defaults",
-			frontmatter: map[string]any{
-				"on":      "push",
-				"network": "defaults",
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid network empty object",
-			frontmatter: map[string]any{
-				"on":      "push",
-				"network": map[string]any{},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid network with allowed domains",
-			frontmatter: map[string]any{
-				"on": "push",
-				"network": map[string]any{
-					"allowed": []string{"example.com", "*.trusted.com"},
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "invalid network string (not defaults)",
-			frontmatter: map[string]any{
-				"on":      "push",
-				"network": "invalid",
-			},
-			wantErr:     true,
-			errContains: "oneOf",
-		},
-		{
-			name: "invalid network object with unknown property",
-			frontmatter: map[string]any{
-				"on": "push",
-				"network": map[string]any{
-					"invalid": []string{"example.com"},
-				},
-			},
-			wantErr:     true,
-			errContains: "additional properties 'invalid' not allowed",
-		},
-		{
-			name: "missing required on field",
-			frontmatter: map[string]any{
-				"engine": "claude",
-				"permissions": map[string]any{
-					"contents": "read",
-				},
-			},
-			wantErr:     true,
-			errContains: "missing property 'on'",
-		},
-		{
-			name: "missing required on field with other valid fields",
-			frontmatter: map[string]any{
-				"engine":          "copilot",
-				"timeout-minutes": 30,
-				"permissions": map[string]any{
-					"issues": "write",
-				},
-			},
-			wantErr:     true,
-			errContains: "missing property 'on'",
-		},
-		{
-			name: "invalid: command trigger with issues event",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"command": map[string]any{
-						"name": "test-bot",
-					},
-					"issues": map[string]any{
-						"types": []string{"opened"},
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "command trigger cannot be used with 'issues' event",
-		},
-		{
-			name: "invalid: command trigger with issue_comment event",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"command": "test-bot",
-					"issue_comment": map[string]any{
-						"types": []string{"created"},
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "command trigger cannot be used with 'issue_comment' event",
-		},
-		{
-			name: "invalid: command trigger with pull_request event",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"command": map[string]any{
-						"name": "test-bot",
-					},
-					"pull_request": map[string]any{
-						"types": []string{"opened"},
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "command trigger cannot be used with 'pull_request' event",
-		},
-		{
-			name: "invalid: command trigger with pull_request_review_comment event",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"command": "test-bot",
-					"pull_request_review_comment": map[string]any{
-						"types": []string{"created"},
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "command trigger cannot be used with 'pull_request_review_comment' event",
-		},
-		{
-			name: "invalid: command trigger with multiple conflicting events",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"command": map[string]any{
-						"name": "test-bot",
-					},
-					"issues": map[string]any{
-						"types": []string{"opened"},
-					},
-					"pull_request": map[string]any{
-						"types": []string{"opened"},
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "command trigger cannot be used with these events",
-		},
-		{
-			name: "valid: command trigger with non-conflicting events",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"command": map[string]any{
-						"name": "test-bot",
-					},
-					"workflow_dispatch": nil,
-					"schedule": []map[string]any{
-						{"cron": "0 0 * * *"},
-					},
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid: command trigger alone",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"command": "test-bot",
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid: command trigger as null (default workflow name)",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"command": nil,
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid: issues event without command",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"issues": map[string]any{
-						"types": []string{"opened"},
-					},
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "invalid: empty string for name field",
-			frontmatter: map[string]any{
-				"on":   "push",
-				"name": "",
-			},
-			wantErr:     true,
-			errContains: "minLength",
-		},
-		{
-			name: "invalid: empty string for on field (string format)",
-			frontmatter: map[string]any{
-				"on": "",
-			},
-			wantErr:     true,
-			errContains: "minLength",
-		},
-		{
-			name: "invalid: empty string for command trigger (string format)",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"command": "",
-				},
-			},
-			wantErr:     true,
-			errContains: "minLength",
-		},
-		{
-			name: "invalid: empty string for command.name field",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"command": map[string]any{
-						"name": "",
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "minLength",
-		},
-		{
-			name: "invalid: command name starting with slash (string format)",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"command": "/mybot",
-				},
-			},
-			wantErr:     true,
-			errContains: "pattern",
-		},
-		{
-			name: "invalid: command.name starting with slash (object format)",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"command": map[string]any{
-						"name": "/mybot",
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "pattern",
-		},
-		{
-			name: "valid: command name without slash (string format)",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"command": "mybot",
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid: command.name without slash (object format)",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"command": map[string]any{
-						"name": "mybot",
-					},
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "invalid: empty events array for command trigger",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"command": map[string]any{
-						"name":   "test-bot",
-						"events": []any{},
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "minItems",
-		},
-		{
-			name: "valid: workflow_dispatch with 25 inputs (max allowed)",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"workflow_dispatch": map[string]any{
-						"inputs": map[string]any{
-							"input1":  map[string]any{"description": "Input 1", "type": "string"},
-							"input2":  map[string]any{"description": "Input 2", "type": "string"},
-							"input3":  map[string]any{"description": "Input 3", "type": "string"},
-							"input4":  map[string]any{"description": "Input 4", "type": "string"},
-							"input5":  map[string]any{"description": "Input 5", "type": "string"},
-							"input6":  map[string]any{"description": "Input 6", "type": "string"},
-							"input7":  map[string]any{"description": "Input 7", "type": "string"},
-							"input8":  map[string]any{"description": "Input 8", "type": "string"},
-							"input9":  map[string]any{"description": "Input 9", "type": "string"},
-							"input10": map[string]any{"description": "Input 10", "type": "string"},
-							"input11": map[string]any{"description": "Input 11", "type": "string"},
-							"input12": map[string]any{"description": "Input 12", "type": "string"},
-							"input13": map[string]any{"description": "Input 13", "type": "string"},
-							"input14": map[string]any{"description": "Input 14", "type": "string"},
-							"input15": map[string]any{"description": "Input 15", "type": "string"},
-							"input16": map[string]any{"description": "Input 16", "type": "string"},
-							"input17": map[string]any{"description": "Input 17", "type": "string"},
-							"input18": map[string]any{"description": "Input 18", "type": "string"},
-							"input19": map[string]any{"description": "Input 19", "type": "string"},
-							"input20": map[string]any{"description": "Input 20", "type": "string"},
-							"input21": map[string]any{"description": "Input 21", "type": "string"},
-							"input22": map[string]any{"description": "Input 22", "type": "string"},
-							"input23": map[string]any{"description": "Input 23", "type": "string"},
-							"input24": map[string]any{"description": "Input 24", "type": "string"},
-							"input25": map[string]any{"description": "Input 25", "type": "string"},
-						},
-					},
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "invalid: workflow_dispatch with 26 inputs (exceeds max)",
-			frontmatter: map[string]any{
-				"on": map[string]any{
-					"workflow_dispatch": map[string]any{
-						"inputs": map[string]any{
-							"input1":  map[string]any{"description": "Input 1", "type": "string"},
-							"input2":  map[string]any{"description": "Input 2", "type": "string"},
-							"input3":  map[string]any{"description": "Input 3", "type": "string"},
-							"input4":  map[string]any{"description": "Input 4", "type": "string"},
-							"input5":  map[string]any{"description": "Input 5", "type": "string"},
-							"input6":  map[string]any{"description": "Input 6", "type": "string"},
-							"input7":  map[string]any{"description": "Input 7", "type": "string"},
-							"input8":  map[string]any{"description": "Input 8", "type": "string"},
-							"input9":  map[string]any{"description": "Input 9", "type": "string"},
-							"input10": map[string]any{"description": "Input 10", "type": "string"},
-							"input11": map[string]any{"description": "Input 11", "type": "string"},
-							"input12": map[string]any{"description": "Input 12", "type": "string"},
-							"input13": map[string]any{"description": "Input 13", "type": "string"},
-							"input14": map[string]any{"description": "Input 14", "type": "string"},
-							"input15": map[string]any{"description": "Input 15", "type": "string"},
-							"input16": map[string]any{"description": "Input 16", "type": "string"},
-							"input17": map[string]any{"description": "Input 17", "type": "string"},
-							"input18": map[string]any{"description": "Input 18", "type": "string"},
-							"input19": map[string]any{"description": "Input 19", "type": "string"},
-							"input20": map[string]any{"description": "Input 20", "type": "string"},
-							"input21": map[string]any{"description": "Input 21", "type": "string"},
-							"input22": map[string]any{"description": "Input 22", "type": "string"},
-							"input23": map[string]any{"description": "Input 23", "type": "string"},
-							"input24": map[string]any{"description": "Input 24", "type": "string"},
-							"input25": map[string]any{"description": "Input 25", "type": "string"},
-							"input26": map[string]any{"description": "Input 26", "type": "string"},
-						},
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "maxProperties",
-		},
-		{
-			name: "valid metadata with various key-value pairs",
-			frontmatter: map[string]any{
-				"on": "workflow_dispatch",
-				"metadata": map[string]any{
-					"author":      "John Doe",
-					"version":     "1.0.0",
-					"category":    "automation",
-					"description": "A workflow that automates something",
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid metadata with max length key (64 chars)",
-			frontmatter: map[string]any{
-				"on": "workflow_dispatch",
-				"metadata": map[string]any{
-					"a123456789b123456789c123456789d123456789e123456789f123456789abcd": "value",
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid metadata with max length value (1024 chars)",
-			frontmatter: map[string]any{
-				"on": "workflow_dispatch",
-				"metadata": map[string]any{
-					"long-value": strings.Repeat("a", 1024),
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "invalid metadata with key too long (65 chars)",
-			frontmatter: map[string]any{
-				"on": "workflow_dispatch",
-				"metadata": map[string]any{
-					"a123456789b123456789c123456789d123456789e123456789f123456789abcde": "value",
-				},
-			},
-			wantErr:     true,
-			errContains: "additional properties",
-		},
-		{
-			name: "invalid metadata with value too long (1025 chars)",
-			frontmatter: map[string]any{
-				"on": "workflow_dispatch",
-				"metadata": map[string]any{
-					"test": strings.Repeat("a", 1025),
-				},
-			},
-			wantErr:     true,
-			errContains: "maxLength",
-		},
-		{
-			name: "invalid metadata with non-string value",
-			frontmatter: map[string]any{
-				"on": "workflow_dispatch",
-				"metadata": map[string]any{
-					"count": 123,
-				},
-			},
-			wantErr:     true,
-			errContains: "want string",
-		},
-		{
-			name: "invalid metadata with empty key",
-			frontmatter: map[string]any{
-				"on": "workflow_dispatch",
-				"metadata": map[string]any{
-					"": "value",
-				},
-			},
-			wantErr:     true,
-			errContains: "additional properties",
-		},
-		{
-			name: "invalid name too long (257 chars)",
-			frontmatter: map[string]any{
-				"on":   "workflow_dispatch",
-				"name": strings.Repeat("a", 257),
-			},
-			wantErr:     true,
-			errContains: "maxLength",
-		},
-		{
-			name: "valid name at max length (256 chars)",
-			frontmatter: map[string]any{
-				"on":   "workflow_dispatch",
-				"name": strings.Repeat("a", 256),
-			},
-			wantErr: false,
-		},
-		{
-			name: "invalid description too long (10001 chars)",
-			frontmatter: map[string]any{
-				"on":          "workflow_dispatch",
-				"description": strings.Repeat("a", 10001),
-			},
-			wantErr:     true,
-			errContains: "maxLength",
-		},
-		{
-			name: "valid description at max length (10000 chars)",
-			frontmatter: map[string]any{
-				"on":          "workflow_dispatch",
-				"description": strings.Repeat("a", 10000),
-			},
-			wantErr: false,
-		},
-		{
-			name: "invalid tracker-id too long (129 chars)",
-			frontmatter: map[string]any{
-				"on":         "workflow_dispatch",
-				"tracker-id": strings.Repeat("a", 129),
-			},
-			wantErr:     true,
-			errContains: "maxLength",
-		},
-		{
-			name: "valid tracker-id at max length (128 chars)",
-			frontmatter: map[string]any{
-				"on":         "workflow_dispatch",
-				"tracker-id": strings.Repeat("a", 128),
-			},
-			wantErr: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := ValidateMainWorkflowFrontmatterWithSchema(tt.frontmatter)
-
-			if tt.wantErr && err == nil {
-				t.Errorf("ValidateMainWorkflowFrontmatterWithSchema() expected error, got nil")
-				return
-			}
-
-			if !tt.wantErr && err != nil {
-				t.Errorf("ValidateMainWorkflowFrontmatterWithSchema() error = %v", err)
-				return
-			}
-
-			if tt.wantErr && err != nil && tt.errContains != "" {
-				if !strings.Contains(err.Error(), tt.errContains) {
-					t.Errorf("ValidateMainWorkflowFrontmatterWithSchema() error = %v, expected to contain %v", err, tt.errContains)
-				}
-			}
-		})
-	}
-}
-
-func TestValidateIncludedFileFrontmatterWithSchema(t *testing.T) {
-	tests := []struct {
-		name        string
-		frontmatter map[string]any
-		wantErr     bool
-		errContains string
-	}{
-		{
-			name: "valid frontmatter with tools only",
-			frontmatter: map[string]any{
-				"tools": map[string]any{"github": "test"},
-			},
-			wantErr: false,
-		},
-		{
-			name:        "empty frontmatter",
-			frontmatter: map[string]any{},
-			wantErr:     false,
-		},
-		{
-			name: "invalid frontmatter with on trigger",
-			frontmatter: map[string]any{
-				"on":    "push",
-				"tools": map[string]any{"github": "test"},
-			},
-			wantErr:     true,
-			errContains: "cannot be used in shared workflows",
-		},
-		{
-			name: "invalid frontmatter with multiple unexpected keys",
-			frontmatter: map[string]any{
-				"on":          "push",
-				"permissions": "read-all",
-				"tools":       map[string]any{"github": "test"},
-			},
-			wantErr:     true,
-			errContains: "cannot be used in shared workflows",
-		},
-		{
-			name: "invalid frontmatter with only unexpected keys",
-			frontmatter: map[string]any{
-				"on":          "push",
-				"permissions": "read-all",
-			},
-			wantErr:     true,
-			errContains: "cannot be used in shared workflows",
-		},
-		{
-			name: "valid frontmatter with complex tools object",
-			frontmatter: map[string]any{
-				"tools": map[string]any{
-					"github": map[string]any{
-						"allowed": []string{"list_issues", "issue_read"},
-					},
-					"bash": []string{"echo", "ls"},
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with bash as boolean true",
-			frontmatter: map[string]any{
-				"tools": map[string]any{
-					"bash": true,
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with bash as boolean false",
-			frontmatter: map[string]any{
-				"tools": map[string]any{
-					"bash": false,
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with bash as null",
-			frontmatter: map[string]any{
-				"tools": map[string]any{
-					"bash": nil,
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with custom MCP tool",
-			frontmatter: map[string]any{
-				"tools": map[string]any{
-					"myTool": map[string]any{
-						"mcp": map[string]any{
-							"type":    "http",
-							"url":     "https://api.contoso.com",
-							"headers": map[string]any{"Authorization": "Bearer token"},
-						},
-						"allowed": []string{"api_call1", "api_call2"},
-					},
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with HTTP MCP tool with underscored headers",
-			frontmatter: map[string]any{
-				"tools": map[string]any{
-					"datadog": map[string]any{
-						"type": "http",
-						"url":  "https://mcp.datadoghq.com/api/unstable/mcp-server/mcp",
-						"headers": map[string]any{
-							"DD_API_KEY":         "test-key",
-							"DD_APPLICATION_KEY": "test-app",
-							"DD_SITE":            "datadoghq.com",
-						},
-						"allowed": []string{"get-monitors", "get-monitor"},
-					},
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with cache-memory as boolean true",
-			frontmatter: map[string]any{
-				"tools": map[string]any{
-					"cache-memory": true,
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with cache-memory as boolean false",
-			frontmatter: map[string]any{
-				"tools": map[string]any{
-					"cache-memory": false,
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with cache-memory as nil",
-			frontmatter: map[string]any{
-				"tools": map[string]any{
-					"cache-memory": nil,
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with cache-memory as object with key",
-			frontmatter: map[string]any{
-				"tools": map[string]any{
-					"cache-memory": map[string]any{
-						"key": "custom-memory-${{ github.workflow }}",
-					},
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid frontmatter with cache-memory with all valid options",
-			frontmatter: map[string]any{
-				"tools": map[string]any{
-					"cache-memory": map[string]any{
-						"key":            "custom-key",
-						"retention-days": 30,
-						"description":    "Test cache description",
-					},
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "invalid cache-memory with invalid retention-days (too low)",
-			frontmatter: map[string]any{
-				"tools": map[string]any{
-					"cache-memory": map[string]any{
-						"retention-days": 0,
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "got 0, want 1",
-		},
-		{
-			name: "invalid cache-memory with invalid retention-days (too high)",
-			frontmatter: map[string]any{
-				"tools": map[string]any{
-					"cache-memory": map[string]any{
-						"retention-days": 91,
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "got 91, want 90",
-		},
-		{
-			name: "invalid cache-memory with unsupported docker-image field",
-			frontmatter: map[string]any{
-				"tools": map[string]any{
-					"cache-memory": map[string]any{
-						"docker-image": "custom/memory:latest",
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "additional properties 'docker-image' not allowed",
-		},
-		{
-			name: "invalid cache-memory with additional property",
-			frontmatter: map[string]any{
-				"tools": map[string]any{
-					"cache-memory": map[string]any{
-						"key":            "custom-key",
-						"invalid_option": "value",
-					},
-				},
-			},
-			wantErr:     true,
-			errContains: "additional properties 'invalid_option' not allowed",
-		},
-		{
-			name: "invalid: included file cannot have inputs at root level",
-			frontmatter: map[string]any{
-				"inputs": map[string]any{
-					"input1": map[string]any{"description": "Input 1", "type": "string"},
-				},
-			},
-			wantErr:     true,
-			errContains: "additional properties 'inputs' not allowed",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := ValidateIncludedFileFrontmatterWithSchema(tt.frontmatter)
-
-			if tt.wantErr && err == nil {
-				t.Errorf("ValidateIncludedFileFrontmatterWithSchema() expected error, got nil")
-				return
-			}
-
-			if !tt.wantErr && err != nil {
-				t.Errorf("ValidateIncludedFileFrontmatterWithSchema() error = %v", err)
-				return
-			}
-
-			if tt.wantErr && err != nil && tt.errContains != "" {
-				if !strings.Contains(err.Error(), tt.errContains) {
-					t.Errorf("ValidateIncludedFileFrontmatterWithSchema() error = %v, expected to contain %v", err, tt.errContains)
-				}
-			}
-		})
-	}
-}
 
 func TestValidateWithSchema(t *testing.T) {
 	tests := []struct {
@@ -1680,83 +137,904 @@ timeout_minu tes: 10
 	}
 }
 
+// TestValidateMCPConfigWithSchema tests the ValidateMCPConfigWithSchema function
+// which validates a single MCP server configuration against the MCP config JSON schema.
 func TestValidateMCPConfigWithSchema(t *testing.T) {
 	tests := []struct {
 		name        string
 		mcpConfig   map[string]any
-		toolName    string
 		wantErr     bool
 		errContains string
 	}{
 		{
-			name: "valid stdio MCP config with command",
+			name: "valid stdio config with command",
 			mcpConfig: map[string]any{
 				"type":    "stdio",
 				"command": "npx",
-				"args":    []string{"-y", "@modelcontextprotocol/server-memory"},
+				"args":    []any{"-y", "@modelcontextprotocol/server-filesystem"},
 			},
-			toolName: "memory",
-			wantErr:  false,
+			wantErr: false,
 		},
 		{
-			name: "valid http MCP config with url",
+			name: "valid stdio config with container",
+			mcpConfig: map[string]any{
+				"type":      "stdio",
+				"container": "docker.io/mcp/brave-search",
+				"env": map[string]any{
+					"BRAVE_API_KEY": "secret",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "valid http config",
 			mcpConfig: map[string]any{
 				"type": "http",
 				"url":  "https://api.example.com/mcp",
+				"headers": map[string]any{
+					"Authorization": "Bearer token",
+				},
 			},
-			toolName: "api-server",
-			wantErr:  false,
+			wantErr: false,
 		},
 		{
-			name: "invalid: empty string for command field",
-			mcpConfig: map[string]any{
-				"type":    "stdio",
-				"command": "",
-			},
-			toolName:    "test-tool",
-			wantErr:     true,
-			errContains: "minLength",
-		},
-		{
-			name: "invalid: empty string for url field",
+			name: "valid config inferred from url requires explicit type in schema",
 			mcpConfig: map[string]any{
 				"type": "http",
-				"url":  "",
+				"url":  "http://localhost:8765",
 			},
-			toolName:    "test-tool",
-			wantErr:     true,
-			errContains: "minLength",
+			wantErr: false,
 		},
 		{
-			name: "valid stdio MCP config with container",
+			name:        "empty config fails anyOf - missing type, url, command, and container",
+			mcpConfig:   map[string]any{},
+			wantErr:     true,
+			errContains: "missing property",
+		},
+		{
+			name: "invalid container pattern rejected by schema",
+			mcpConfig: map[string]any{
+				"container": "INVALID CONTAINER NAME WITH SPACES",
+			},
+			wantErr:     true,
+			errContains: "jsonschema validation failed",
+		},
+		{
+			name: "invalid env key pattern rejected by schema",
+			mcpConfig: map[string]any{
+				"type":    "stdio",
+				"command": "node",
+				"env": map[string]any{
+					"lowercase-key": "value",
+				},
+			},
+			wantErr:     true,
+			errContains: "jsonschema validation failed",
+		},
+		{
+			name: "invalid mounts item pattern rejected by schema",
 			mcpConfig: map[string]any{
 				"type":      "stdio",
-				"container": "ghcr.io/modelcontextprotocol/server-memory",
+				"container": "mcp/server",
+				"mounts":    []any{"invalid-mount-format"},
 			},
-			toolName: "memory",
-			wantErr:  false,
+			wantErr:     true,
+			errContains: "jsonschema validation failed",
+		},
+		{
+			name: "additional property rejected by schema",
+			mcpConfig: map[string]any{
+				"type":          "stdio",
+				"command":       "node",
+				"unknown-field": "value",
+			},
+			wantErr:     true,
+			errContains: "jsonschema validation failed",
+		},
+		{
+			name: "valid local type (alias for stdio)",
+			mcpConfig: map[string]any{
+				"type":    "local",
+				"command": "node",
+			},
+			wantErr: false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := ValidateMCPConfigWithSchema(tt.mcpConfig, tt.toolName)
+			err := ValidateMCPConfigWithSchema(tt.mcpConfig)
 
-			if (err != nil) != tt.wantErr {
-				t.Errorf("ValidateMCPConfigWithSchema() error = %v, wantErr %v", err, tt.wantErr)
+			if tt.wantErr && err == nil {
+				t.Errorf("ValidateMCPConfigWithSchema() expected error, got nil")
 				return
 			}
 
-			if err != nil && tt.errContains != "" {
+			if !tt.wantErr && err != nil {
+				t.Errorf("ValidateMCPConfigWithSchema() unexpected error = %v", err)
+				return
+			}
+
+			if tt.wantErr && err != nil && tt.errContains != "" {
 				if !strings.Contains(err.Error(), tt.errContains) {
-					t.Errorf("Error message should contain %q, got: %v", tt.errContains, err)
+					t.Errorf("ValidateMCPConfigWithSchema() error = %v, expected to contain %v", err, tt.errContains)
 				}
 			}
 		})
 	}
 }
 
-// TestGetSafeOutputTypeKeys tests extracting safe output type keys from the embedded schema
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_WorkflowDispatchNumberInputType(t *testing.T) {
+	t.Parallel()
+
+	frontmatter := map[string]any{
+		"on": map[string]any{
+			"workflow_dispatch": map[string]any{
+				"inputs": map[string]any{
+					"max_retries": map[string]any{
+						"description": "Maximum retries",
+						"type":        "number",
+						"default":     3,
+						"required":    false,
+					},
+				},
+			},
+		},
+		"engine": "copilot",
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatter, "/tmp/gh-aw/workflow_dispatch_number_test.md")
+	if err != nil {
+		t.Fatalf("expected workflow_dispatch number input type to validate, got: %v", err)
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_EngineHarnessPattern(t *testing.T) {
+	t.Parallel()
+
+	validFrontmatter := map[string]any{
+		"on": "push",
+		"engine": map[string]any{
+			"id":      "claude",
+			"harness": "custom_harness.cjs",
+		},
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(validFrontmatter, "/tmp/gh-aw/engine-harness-valid-pattern-test.md")
+	if err != nil {
+		t.Fatalf("expected valid engine.harness pattern to pass schema validation, got: %v", err)
+	}
+
+	invalidFrontmatter := map[string]any{
+		"on": "push",
+		"engine": map[string]any{
+			"id":      "claude",
+			"harness": "../driver.cjs",
+		},
+	}
+
+	err = ValidateMainWorkflowFrontmatterWithSchemaAndLocation(invalidFrontmatter, "/tmp/gh-aw/engine-harness-invalid-pattern-test.md")
+	if err == nil {
+		t.Fatal("expected invalid engine.harness pattern to fail schema validation")
+	}
+
+	invalidFlagLikeFrontmatter := map[string]any{
+		"on": "push",
+		"engine": map[string]any{
+			"id":      "claude",
+			"harness": "-driver.cjs",
+		},
+	}
+
+	err = ValidateMainWorkflowFrontmatterWithSchemaAndLocation(invalidFlagLikeFrontmatter, "/tmp/gh-aw/engine-harness-invalid-flaglike-pattern-test.md")
+	if err == nil {
+		t.Fatal("expected flag-like engine.harness pattern to fail schema validation")
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_EngineDriverPattern(t *testing.T) {
+	t.Parallel()
+
+	validFrontmatter := map[string]any{
+		"on": "push",
+		"engine": map[string]any{
+			"id":     "copilot",
+			"driver": ".github/drivers/custom_copilot_sdk_driver.cjs",
+		},
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(validFrontmatter, "/tmp/gh-aw/engine-driver-valid-pattern-test.md")
+	if err != nil {
+		t.Fatalf("expected valid engine.driver pattern to pass schema validation, got: %v", err)
+	}
+
+	// Bare basename (no path) should still be valid.
+	basenameDriverFrontmatter := map[string]any{
+		"on": "push",
+		"engine": map[string]any{
+			"id":     "copilot",
+			"driver": "custom_copilot_sdk_driver.cjs",
+		},
+	}
+
+	err = ValidateMainWorkflowFrontmatterWithSchemaAndLocation(basenameDriverFrontmatter, "/tmp/gh-aw/engine-driver-basename-test.md")
+	if err != nil {
+		t.Fatalf("expected bare-basename engine.driver to pass schema validation, got: %v", err)
+	}
+
+	// Python driver should be valid.
+	pythonDriverFrontmatter := map[string]any{
+		"on": "push",
+		"engine": map[string]any{
+			"id":     "copilot",
+			"driver": ".github/drivers/my_driver.py",
+		},
+	}
+
+	err = ValidateMainWorkflowFrontmatterWithSchemaAndLocation(pythonDriverFrontmatter, "/tmp/gh-aw/engine-driver-python-test.md")
+	if err != nil {
+		t.Fatalf("expected Python engine.driver to pass schema validation, got: %v", err)
+	}
+
+	// TypeScript driver should be valid.
+	tsDriverFrontmatter := map[string]any{
+		"on": "push",
+		"engine": map[string]any{
+			"id":     "copilot",
+			"driver": ".github/drivers/my_driver.ts",
+		},
+	}
+
+	err = ValidateMainWorkflowFrontmatterWithSchemaAndLocation(tsDriverFrontmatter, "/tmp/gh-aw/engine-driver-ts-test.md")
+	if err != nil {
+		t.Fatalf("expected TypeScript engine.driver to pass schema validation, got: %v", err)
+	}
+
+	// Ruby driver should be valid.
+	rubyDriverFrontmatter := map[string]any{
+		"on": "push",
+		"engine": map[string]any{
+			"id":     "copilot",
+			"driver": ".github/drivers/my_driver.rb",
+		},
+	}
+
+	err = ValidateMainWorkflowFrontmatterWithSchemaAndLocation(rubyDriverFrontmatter, "/tmp/gh-aw/engine-driver-ruby-test.md")
+	if err != nil {
+		t.Fatalf("expected Ruby engine.driver to pass schema validation, got: %v", err)
+	}
+
+	// Arbitrary command (no extension) should be valid.
+	arbitraryDriverFrontmatter := map[string]any{
+		"on": "push",
+		"engine": map[string]any{
+			"id":     "copilot",
+			"driver": "my-copilot-driver",
+		},
+	}
+
+	err = ValidateMainWorkflowFrontmatterWithSchemaAndLocation(arbitraryDriverFrontmatter, "/tmp/gh-aw/engine-driver-arbitrary-test.md")
+	if err != nil {
+		t.Fatalf("expected arbitrary command engine.driver to pass schema validation, got: %v", err)
+	}
+
+	invalidFrontmatter := map[string]any{
+		"on": "push",
+		"engine": map[string]any{
+			"id":     "copilot",
+			"driver": "../driver.cjs",
+		},
+	}
+
+	err = ValidateMainWorkflowFrontmatterWithSchemaAndLocation(invalidFrontmatter, "/tmp/gh-aw/engine-driver-invalid-pattern-test.md")
+	if err == nil {
+		t.Fatal("expected invalid engine.driver pattern to fail schema validation")
+	}
+
+	invalidFlagLikeFrontmatter := map[string]any{
+		"on": "push",
+		"engine": map[string]any{
+			"id":     "copilot",
+			"driver": "-driver.cjs",
+		},
+	}
+
+	err = ValidateMainWorkflowFrontmatterWithSchemaAndLocation(invalidFlagLikeFrontmatter, "/tmp/gh-aw/engine-driver-invalid-flaglike-pattern-test.md")
+	if err == nil {
+		t.Fatal("expected flag-like engine.driver pattern to fail schema validation")
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_EnginePermissionMode(t *testing.T) {
+	t.Parallel()
+
+	validFrontmatter := map[string]any{
+		"on": "push",
+		"engine": map[string]any{
+			"id":              "claude",
+			"permission-mode": "auto",
+		},
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(validFrontmatter, "/tmp/gh-aw/engine-permission-mode-valid-test.md")
+	if err != nil {
+		t.Fatalf("expected valid engine.permission-mode to pass schema validation, got: %v", err)
+	}
+
+	invalidFrontmatter := map[string]any{
+		"on": "push",
+		"engine": map[string]any{
+			"id":              "claude",
+			"permission-mode": "invalid-mode",
+		},
+	}
+
+	err = ValidateMainWorkflowFrontmatterWithSchemaAndLocation(invalidFrontmatter, "/tmp/gh-aw/engine-permission-mode-invalid-test.md")
+	if err == nil {
+		t.Fatal("expected invalid engine.permission-mode to fail schema validation")
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_ToolsEditBoolean(t *testing.T) {
+	t.Parallel()
+
+	frontmatter := map[string]any{
+		"on": "push",
+		"tools": map[string]any{
+			"edit": false,
+		},
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatter, "/tmp/gh-aw/tools-edit-boolean-test.md")
+	if err != nil {
+		t.Fatalf("expected tools.edit=false to pass schema validation, got: %v", err)
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_MaxLimitsAllowExpressions(t *testing.T) {
+	t.Parallel()
+
+	validFrontmatter := map[string]any{
+		"on":                   "push",
+		"max-runs":             "${{ inputs.max-runs }}",
+		"max-ai-credits":       "${{ inputs.max-ai-credits }}",
+		"max-daily-ai-credits": "${{ inputs.max-daily-ai-credits }}",
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(validFrontmatter, "/tmp/gh-aw/max-limits-expression-test.md")
+	if err != nil {
+		t.Fatalf("expected max-runs/max-ai-credits/max-daily-ai-credits expressions to pass schema validation, got: %v", err)
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_MaxLimitsAllowSuffixStrings(t *testing.T) {
+	t.Parallel()
+
+	validFrontmatter := map[string]any{
+		"on":                   "push",
+		"max-ai-credits":       "1k",
+		"max-daily-ai-credits": "100k",
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(validFrontmatter, "/tmp/gh-aw/max-limits-suffix-test.md")
+	if err != nil {
+		t.Fatalf("expected max-ai-credits/max-daily-ai-credits suffix strings to pass schema validation, got: %v", err)
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_MaxLimitsAllowSuffixStringsCaseVariants(t *testing.T) {
+	t.Parallel()
+
+	validFrontmatter := map[string]any{
+		"on":                   "push",
+		"max-ai-credits":       "2M",
+		"max-daily-ai-credits": "100M",
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(validFrontmatter, "/tmp/gh-aw/max-limits-suffix-case-variants-test.md")
+	if err != nil {
+		t.Fatalf("expected max-ai-credits/max-daily-ai-credits suffix case variants to pass schema validation, got: %v", err)
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_ThreatDetectionMaxAICreditsExpressionRejected(t *testing.T) {
+	t.Parallel()
+
+	// Expressions are not supported for safe-outputs.threat-detection.max-ai-credits
+	// because the field is stored as int64 and expressions would be silently ignored
+	// by the compiler. The schema enforces numeric-only values to prevent confusion.
+	invalidFrontmatter := map[string]any{
+		"on": "push",
+		"safe-outputs": map[string]any{
+			"threat-detection": map[string]any{
+				"max-ai-credits": "${{ inputs.detection-max-ai-credits }}",
+			},
+		},
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(invalidFrontmatter, "/tmp/gh-aw/threat-detection-max-ai-credits-expression-test.md")
+	if err == nil {
+		t.Fatal("expected safe-outputs.threat-detection.max-ai-credits expression to fail schema validation (expressions not supported)")
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_ThreatDetectionMaxAICreditsNumericAccepted(t *testing.T) {
+	t.Parallel()
+
+	for name, raw := range map[string]any{
+		"integer":   750,
+		"km-string": "2k",
+		"m-string":  "1M",
+		"neg-one":   -1,
+		"neg-str":   "-1",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			validFrontmatter := map[string]any{
+				"on": "push",
+				"safe-outputs": map[string]any{
+					"threat-detection": map[string]any{
+						"max-ai-credits": raw,
+					},
+				},
+			}
+			err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(validFrontmatter, "/tmp/gh-aw/threat-detection-max-ai-credits-"+name+"-test.md")
+			if err != nil {
+				t.Fatalf("expected safe-outputs.threat-detection.max-ai-credits=%v (%s) to pass schema validation, got: %v", raw, name, err)
+			}
+		})
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_MaxAICreditsZeroInvalid(t *testing.T) {
+	t.Parallel()
+
+	invalidFrontmatter := map[string]any{
+		"on":             "push",
+		"max-ai-credits": 0,
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(invalidFrontmatter, "/tmp/gh-aw/max-ai-credits-zero-integer-test.md")
+	if err == nil {
+		t.Fatal("expected max-ai-credits=0 to fail schema validation")
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_MaxAICreditsNegativeAllowed(t *testing.T) {
+	t.Parallel()
+
+	for name, raw := range map[string]any{
+		"integer": -1,
+		"string":  "-1",
+	} {
+		t.Run(name, func(t *testing.T) {
+			validFrontmatter := map[string]any{
+				"on":             "push",
+				"max-ai-credits": raw,
+			}
+
+			err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(validFrontmatter, "/tmp/gh-aw/max-ai-credits-negative-"+name+"-test.md")
+			if err != nil {
+				t.Fatalf("expected max-ai-credits=%v (%s) to pass schema validation, got: %v", raw, name, err)
+			}
+		})
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_MaxAICreditsOtherNegativeRejected(t *testing.T) {
+	t.Parallel()
+
+	invalidFrontmatter := map[string]any{
+		"on":             "push",
+		"max-ai-credits": -5,
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(invalidFrontmatter, "/tmp/gh-aw/max-ai-credits-negative-other-test.md")
+	if err == nil {
+		t.Fatal("expected max-ai-credits=-5 to fail schema validation (only -1 is the disable sentinel)")
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_MaxTurnCacheMissesPositiveAccepted(t *testing.T) {
+	t.Parallel()
+
+	validFrontmatter := map[string]any{
+		"on":                    "push",
+		"max-turn-cache-misses": 5,
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(validFrontmatter, "/tmp/gh-aw/max-turn-cache-misses-positive-test.md")
+	if err != nil {
+		t.Fatalf("expected max-turn-cache-misses=5 to pass schema validation, got: %v", err)
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_MaxTurnCacheMissesZeroRejected(t *testing.T) {
+	t.Parallel()
+
+	invalidFrontmatter := map[string]any{
+		"on":                    "push",
+		"max-turn-cache-misses": 0,
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(invalidFrontmatter, "/tmp/gh-aw/max-turn-cache-misses-zero-test.md")
+	if err == nil {
+		t.Fatal("expected max-turn-cache-misses=0 to fail schema validation")
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_MaxDailyAICreditsZeroInvalid(t *testing.T) {
+	t.Parallel()
+
+	invalidFrontmatter := map[string]any{
+		"on":                   "push",
+		"max-daily-ai-credits": 0,
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(invalidFrontmatter, "/tmp/gh-aw/max-daily-ai-credits-zero-integer-test.md")
+	if err == nil {
+		t.Fatal("expected max-daily-ai-credits=0 to fail schema validation")
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_MaxDailyAICreditsStringZeroInvalid(t *testing.T) {
+	t.Parallel()
+
+	invalidFrontmatter := map[string]any{
+		"on":                   "push",
+		"max-daily-ai-credits": "0",
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(invalidFrontmatter, "/tmp/gh-aw/max-daily-ai-credits-zero-string-test.md")
+	if err == nil {
+		t.Fatal("expected max-daily-ai-credits='0' to fail schema validation")
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_MaxDailyAICreditsNegativeAllowed(t *testing.T) {
+	t.Parallel()
+
+	validFrontmatter := map[string]any{
+		"on":                   "push",
+		"max-daily-ai-credits": -1,
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(validFrontmatter, "/tmp/gh-aw/max-daily-ai-credits-negative-test.md")
+	if err != nil {
+		t.Fatalf("expected negative max-daily-ai-credits to pass schema validation, got: %v", err)
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_SandboxAgentPlatform(t *testing.T) {
+	t.Parallel()
+
+	t.Run("valid platform is accepted", func(t *testing.T) {
+		t.Parallel()
+
+		frontmatter := map[string]any{
+			"on": "push",
+			"sandbox": map[string]any{
+				"agent": map[string]any{
+					"id":       "awf",
+					"platform": "ghes",
+				},
+			},
+		}
+
+		err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatter, "/tmp/gh-aw/awf-platform-ghes-test.md")
+		if err != nil {
+			t.Fatalf("expected sandbox.agent.platform=ghes to pass schema validation, got: %v", err)
+		}
+	})
+
+	t.Run("unknown platform is rejected", func(t *testing.T) {
+		t.Parallel()
+
+		frontmatter := map[string]any{
+			"on": "push",
+			"sandbox": map[string]any{
+				"agent": map[string]any{
+					"id":       "awf",
+					"platform": "github-enterprise",
+				},
+			},
+		}
+
+		err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatter, "/tmp/gh-aw/awf-platform-invalid-test.md")
+		if err == nil {
+			t.Fatal("expected sandbox.agent.platform=github-enterprise to fail schema validation")
+		}
+	})
+}
+
+func TestMainWorkflowSchema_WorkflowDispatchNumberTypeDocumentation(t *testing.T) {
+	t.Parallel()
+
+	schemaPath := "schemas/main_workflow_schema.json"
+	schemaContent, err := os.ReadFile(schemaPath)
+	if err != nil {
+		t.Fatalf("failed to read schema: %v", err)
+	}
+
+	var schema map[string]any
+	if err := json.Unmarshal(schemaContent, &schema); err != nil {
+		t.Fatalf("failed to parse schema json: %v", err)
+	}
+
+	properties, ok := schema["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("schema properties section not found")
+	}
+	onField, ok := properties["on"].(map[string]any)
+	if !ok {
+		t.Fatal("'on' field not found in schema")
+	}
+
+	onOneOf, ok := onField["oneOf"].([]any)
+	if !ok {
+		t.Fatal("'on.oneOf' not found in schema")
+	}
+
+	var workflowDispatchInputType map[string]any
+	for _, onEntry := range onOneOf {
+		onEntryMap, ok := onEntry.(map[string]any)
+		if !ok {
+			continue
+		}
+		onProps, ok := onEntryMap["properties"].(map[string]any)
+		if !ok {
+			continue
+		}
+		eventsConfig, ok := onProps["workflow_dispatch"].(map[string]any)
+		if !ok {
+			continue
+		}
+		eventsOneOf, ok := eventsConfig["oneOf"].([]any)
+		if !ok {
+			continue
+		}
+
+		for _, eventEntry := range eventsOneOf {
+			eventEntryMap, ok := eventEntry.(map[string]any)
+			if !ok {
+				continue
+			}
+			eventProps, ok := eventEntryMap["properties"].(map[string]any)
+			if !ok {
+				continue
+			}
+			inputsField, ok := eventProps["inputs"].(map[string]any)
+			if !ok {
+				continue
+			}
+			inputDefs, ok := inputsField["additionalProperties"].(map[string]any)
+			if !ok {
+				continue
+			}
+			inputDefProps, ok := inputDefs["properties"].(map[string]any)
+			if !ok {
+				continue
+			}
+			typeField, ok := inputDefProps["type"].(map[string]any)
+			if !ok {
+				t.Fatal("'on.workflow_dispatch.inputs.<id>.type' field missing")
+			}
+			workflowDispatchInputType = typeField
+			break
+		}
+	}
+
+	if workflowDispatchInputType == nil {
+		t.Fatal("workflow_dispatch input type schema not found")
+	}
+
+	enumVals, ok := workflowDispatchInputType["enum"].([]any)
+	if !ok {
+		t.Fatal("workflow_dispatch input type enum not found")
+	}
+	hasNumber := false
+	for _, val := range enumVals {
+		if val == "number" {
+			hasNumber = true
+			break
+		}
+	}
+	if !hasNumber {
+		t.Fatalf("workflow_dispatch input type enum should include 'number', got: %v", enumVals)
+	}
+
+	typeDescription, ok := workflowDispatchInputType["description"].(string)
+	if !ok {
+		t.Fatal("workflow_dispatch input type description not found")
+	}
+	if !strings.Contains(typeDescription, "number") {
+		t.Fatalf("workflow_dispatch input type description should mention 'number', got: %q", typeDescription)
+	}
+}
+
+func TestMainWorkflowSchema_WorkflowCallAndDispatchInputDefsDisallowUnknownKeys(t *testing.T) {
+	t.Parallel()
+
+	schemaContent, err := os.ReadFile("schemas/main_workflow_schema.json")
+	if err != nil {
+		t.Fatalf("failed to read schema: %v", err)
+	}
+
+	var schema map[string]any
+	if err := json.Unmarshal(schemaContent, &schema); err != nil {
+		t.Fatalf("failed to parse schema json: %v", err)
+	}
+
+	getMapAtPath := func(t *testing.T, root map[string]any, path ...any) map[string]any {
+		t.Helper()
+		var cur any = root
+		for _, p := range path {
+			switch step := p.(type) {
+			case string:
+				m, ok := cur.(map[string]any)
+				if !ok {
+					t.Fatalf("expected map before key %q", step)
+				}
+				next, ok := m[step]
+				if !ok {
+					t.Fatalf("missing key %q in path", step)
+				}
+				cur = next
+			case int:
+				arr, ok := cur.([]any)
+				if !ok {
+					t.Fatalf("expected array before index %d", step)
+				}
+				if step < 0 || step >= len(arr) {
+					t.Fatalf("index %d out of range in path", step)
+				}
+				cur = arr[step]
+			default:
+				t.Fatalf("unsupported path step type %T", p)
+			}
+		}
+
+		out, ok := cur.(map[string]any)
+		if !ok {
+			t.Fatalf("expected map at target path, got %T", cur)
+		}
+		return out
+	}
+
+	paths := []struct {
+		name string
+		path []any
+	}{
+		{
+			name: "on.workflow_call.inputs.<id>",
+			path: []any{"properties", "on", "oneOf", 1, "properties", "workflow_call", "oneOf", 1, "properties", "inputs", "additionalProperties"},
+		},
+		{
+			name: "on.workflow_call.secrets.<id>",
+			path: []any{"properties", "on", "oneOf", 1, "properties", "workflow_call", "oneOf", 1, "properties", "secrets", "additionalProperties"},
+		},
+		{
+			name: "safe-outputs.dispatch_repository.<tool>.inputs.<id>",
+			path: []any{"properties", "safe-outputs", "properties", "dispatch_repository", "additionalProperties", "properties", "inputs", "additionalProperties"},
+		},
+	}
+
+	for _, tc := range paths {
+		t.Run(tc.name, func(t *testing.T) {
+			subschema := getMapAtPath(t, schema, tc.path...)
+			if subschema["additionalProperties"] != false {
+				t.Fatalf("%s should set additionalProperties to false", tc.name)
+			}
+		})
+	}
+}
+
+func TestMainWorkflowSchema_CreatePullRequestAllowedBaseBranches(t *testing.T) {
+	t.Parallel()
+
+	schemaPath := "schemas/main_workflow_schema.json"
+	schemaContent, err := os.ReadFile(schemaPath)
+	if err != nil {
+		t.Fatalf("failed to read schema: %v", err)
+	}
+
+	var schema map[string]any
+	if err := json.Unmarshal(schemaContent, &schema); err != nil {
+		t.Fatalf("failed to parse schema json: %v", err)
+	}
+
+	properties, ok := schema["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("schema properties section not found")
+	}
+
+	safeOutputs, ok := properties["safe-outputs"].(map[string]any)
+	if !ok {
+		t.Fatal("'safe-outputs' field not found in schema")
+	}
+
+	safeOutputsProperties, ok := safeOutputs["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("'safe-outputs.properties' not found in schema")
+	}
+
+	createPullRequest, ok := safeOutputsProperties["create-pull-request"].(map[string]any)
+	if !ok {
+		t.Fatal("'safe-outputs.create-pull-request' not found in schema")
+	}
+
+	createPullRequestOneOf, ok := createPullRequest["oneOf"].([]any)
+	if !ok {
+		t.Fatal("'safe-outputs.create-pull-request.oneOf' not found in schema")
+	}
+
+	var createPullRequestProperties map[string]any
+	for _, candidate := range createPullRequestOneOf {
+		candidateMap, ok := candidate.(map[string]any)
+		if !ok {
+			continue
+		}
+
+		properties, ok := candidateMap["properties"].(map[string]any)
+		if !ok {
+			continue
+		}
+
+		createPullRequestProperties = properties
+		break
+	}
+	if createPullRequestProperties == nil {
+		t.Fatal("'safe-outputs.create-pull-request' object schema with properties not found")
+	}
+
+	allowedBaseBranches, ok := createPullRequestProperties["allowed-base-branches"].(map[string]any)
+	if !ok {
+		t.Fatal("'allowed-base-branches' not found under safe-outputs.create-pull-request")
+	}
+
+	// The field accepts either a literal array or an expression string (oneOf).
+	// Validate that the array variant is present and has the right structure.
+	var arraySchema map[string]any
+	if oneOf, hasOneOf := allowedBaseBranches["oneOf"].([]any); hasOneOf {
+		// New schema: oneOf[array, string-expression]
+		for _, candidate := range oneOf {
+			candidateMap, ok := candidate.(map[string]any)
+			if !ok {
+				continue
+			}
+			if t2, _ := candidateMap["type"].(string); t2 == "array" {
+				arraySchema = candidateMap
+				break
+			}
+		}
+		if arraySchema == nil {
+			t.Fatal("'allowed-base-branches' oneOf does not include an array variant")
+		}
+	} else {
+		// Legacy schema: direct type:array
+		if gotType, _ := allowedBaseBranches["type"].(string); gotType != "array" {
+			t.Fatalf("'allowed-base-branches' should be type array (or oneOf with array), got: %v", allowedBaseBranches["type"])
+		}
+		arraySchema = allowedBaseBranches
+	}
+
+	items, ok := arraySchema["items"].(map[string]any)
+	if !ok {
+		t.Fatal("'allowed-base-branches.items' not found in schema")
+	}
+
+	if gotItemType, _ := items["type"].(string); gotItemType != "string" {
+		t.Fatalf("'allowed-base-branches.items' should be type string, got: %v", items["type"])
+	}
+
+	if _, ok := createPullRequestProperties["max-patch-size"].(map[string]any); !ok {
+		t.Fatal("'max-patch-size' not found under safe-outputs.create-pull-request")
+	}
+	if _, ok := createPullRequestProperties["max-patch-files"].(map[string]any); !ok {
+		t.Fatal("'max-patch-files' not found under safe-outputs.create-pull-request")
+	}
+}
+
 func TestGetSafeOutputTypeKeys(t *testing.T) {
 	keys, err := GetSafeOutputTypeKeys()
 	if err != nil {
@@ -1794,11 +1072,13 @@ func TestGetSafeOutputTypeKeys(t *testing.T) {
 		"staged",
 		"env",
 		"github-token",
-		"app",
+		"github-app",
 		"max-patch-size",
 		"jobs",
 		"runs-on",
 		"messages",
+		"needs",
+		"timeout-minutes",
 	}
 
 	for _, meta := range metaFields {
@@ -1812,5 +1092,999 @@ func TestGetSafeOutputTypeKeys(t *testing.T) {
 		if keys[i-1] > keys[i] {
 			t.Errorf("GetSafeOutputTypeKeys() keys are not sorted: %s > %s", keys[i-1], keys[i])
 		}
+	}
+}
+
+func TestMainWorkflowSchema_CreateDiscussionRequiredCategoryAllowed(t *testing.T) {
+	t.Parallel()
+
+	frontmatter := map[string]any{
+		"on": "daily",
+		"safe-outputs": map[string]any{
+			"create-discussion": map[string]any{
+				"category":                "Ideas",
+				"close-older-discussions": true,
+				"required-category":       "Ideas",
+			},
+		},
+	}
+
+	if err := validateWithSchema(frontmatter, mainWorkflowSchema, "main workflow file"); err != nil {
+		t.Fatalf("expected create-discussion.required-category to pass schema validation, got: %v", err)
+	}
+}
+
+func TestMainWorkflowSchemaPushToPullRequestBranchHasMaxPatchSize(t *testing.T) {
+	schemaPath := "schemas/main_workflow_schema.json"
+	schemaContent, err := os.ReadFile(schemaPath)
+	if err != nil {
+		t.Fatalf("failed to read schema: %v", err)
+	}
+
+	var schemaMap map[string]any
+	if err := json.Unmarshal(schemaContent, &schemaMap); err != nil {
+		t.Fatalf("failed to parse schema json: %v", err)
+	}
+
+	properties, ok := schemaMap["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("'properties' not found in main workflow schema")
+	}
+
+	safeOutputs, ok := properties["safe-outputs"].(map[string]any)
+	if !ok {
+		t.Fatal("'safe-outputs' not found in main workflow schema")
+	}
+
+	safeOutputsProps, ok := safeOutputs["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("'safe-outputs.properties' not found in main workflow schema")
+	}
+
+	pushCfg, ok := safeOutputsProps["push-to-pull-request-branch"].(map[string]any)
+	if !ok {
+		t.Fatal("'safe-outputs.push-to-pull-request-branch' not found")
+	}
+
+	pushOneOf, ok := pushCfg["oneOf"].([]any)
+	if !ok || len(pushOneOf) == 0 {
+		t.Fatal("'safe-outputs.push-to-pull-request-branch.oneOf' not found")
+	}
+
+	var pushProperties map[string]any
+	for _, candidate := range pushOneOf {
+		candidateMap, ok := candidate.(map[string]any)
+		if !ok {
+			continue
+		}
+		p, ok := candidateMap["properties"].(map[string]any)
+		if ok {
+			pushProperties = p
+			break
+		}
+	}
+	if pushProperties == nil {
+		t.Fatal("'safe-outputs.push-to-pull-request-branch' object schema with properties not found")
+	}
+
+	if _, ok := pushProperties["max-patch-size"].(map[string]any); !ok {
+		t.Fatal("'max-patch-size' not found under safe-outputs.push-to-pull-request-branch")
+	}
+}
+
+// TestNormalizeForJSONSchema verifies that normalizeForJSONSchema correctly converts
+// YAML-native integer types to float64 while leaving other types unchanged.
+func TestNormalizeForJSONSchema(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    any
+		expected any
+	}{
+		// Integer type conversions
+		{name: "int", input: int(42), expected: float64(42)},
+		{name: "int8", input: int8(8), expected: float64(8)},
+		{name: "int16", input: int16(16), expected: float64(16)},
+		{name: "int32", input: int32(32), expected: float64(32)},
+		{name: "int64", input: int64(64), expected: float64(64)},
+		{name: "int64 negative", input: int64(-5), expected: float64(-5)},
+
+		// Unsigned integer type conversions
+		{name: "uint", input: uint(42), expected: float64(42)},
+		{name: "uint8", input: uint8(8), expected: float64(8)},
+		{name: "uint16", input: uint16(16), expected: float64(16)},
+		{name: "uint32", input: uint32(32), expected: float64(32)},
+		{name: "uint64", input: uint64(64), expected: float64(64)},
+		{name: "uint64 large", input: uint64(9999999999999), expected: float64(9999999999999)},
+
+		// Float type conversions
+		{name: "float32", input: float32(3.14), expected: float64(float32(3.14))},
+
+		// Pass-through types
+		{name: "float64 passthrough", input: float64(2.718), expected: float64(2.718)},
+		{name: "string passthrough", input: "hello", expected: "hello"},
+		{name: "bool true passthrough", input: true, expected: true},
+		{name: "bool false passthrough", input: false, expected: false},
+		{name: "nil passthrough", input: nil, expected: nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := normalizeForJSONSchema(tt.input)
+			if result != tt.expected {
+				t.Errorf("normalizeForJSONSchema(%T(%v)) = %T(%v), want %T(%v)",
+					tt.input, tt.input, result, result, tt.expected, tt.expected)
+			}
+		})
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_GitHubAppClientID(t *testing.T) {
+	frontmatter := map[string]any{
+		"name": "Client ID validation",
+		"on": map[string]any{
+			"issues": map[string]any{
+				"types": []any{"opened"},
+			},
+		},
+		"github-app": map[string]any{
+			"client-id":   "${{ vars.APP_ID }}",
+			"private-key": "${{ secrets.APP_PRIVATE_KEY }}",
+		},
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatter, "/tmp/gh-aw/client-id-schema-test.md")
+	if err != nil {
+		t.Fatalf("expected client-id in github-app to pass schema validation, got: %v", err)
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_OTLPGitHubAppImplicitOIDC(t *testing.T) {
+	frontmatter := map[string]any{
+		"name": "OTLP implicit OIDC github-app config",
+		"on": map[string]any{
+			"issues": map[string]any{
+				"types": []any{"opened"},
+			},
+		},
+		"observability": map[string]any{
+			"otlp": map[string]any{
+				"github-app": map[string]any{},
+			},
+		},
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatter, "/tmp/gh-aw/otlp-github-app-implicit-oidc-schema-test.md")
+	if err != nil {
+		t.Fatalf("expected empty observability.otlp.github-app to pass schema validation for implicit OIDC, got: %v", err)
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_OTLPCustomAttributes(t *testing.T) {
+	frontmatter := map[string]any{
+		"name": "OTLP custom attributes config",
+		"on": map[string]any{
+			"issues": map[string]any{
+				"types": []any{"opened"},
+			},
+		},
+		"observability": map[string]any{
+			"otlp": map[string]any{
+				"attributes": map[string]any{
+					"langfuse.session.id": "{{ gh-aw.episode.id }}",
+					"langfuse.user.id":    "{{ github.actor }}",
+					"deployment.stage":    "production",
+				},
+			},
+		},
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatter, "/tmp/gh-aw/otlp-custom-attributes-schema-test.md")
+	if err != nil {
+		t.Fatalf("expected observability.otlp.attributes to pass schema validation, got: %v", err)
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_OTLPResourceAttributes(t *testing.T) {
+	frontmatter := map[string]any{
+		"name": "OTLP resource attributes config",
+		"on": map[string]any{
+			"issues": map[string]any{
+				"types": []any{"opened"},
+			},
+		},
+		"observability": map[string]any{
+			"otlp": map[string]any{
+				"resource-attributes": map[string]any{
+					"my.target-repo": "${{ github.repository }}",
+					"my.event":       "${{ github.event_name }}",
+				},
+			},
+		},
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatter, "/tmp/gh-aw/otlp-resource-attributes-schema-test.md")
+	if err != nil {
+		t.Fatalf("expected observability.otlp.resource-attributes to pass schema validation, got: %v", err)
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_OTLPGitHubAppAudienceRejected(t *testing.T) {
+	frontmatter := map[string]any{
+		"name": "OTLP github-app audience rejection",
+		"on": map[string]any{
+			"issues": map[string]any{
+				"types": []any{"opened"},
+			},
+		},
+		"observability": map[string]any{
+			"otlp": map[string]any{
+				"github-app": map[string]any{
+					"audience": "https://collector.example.com",
+				},
+			},
+		},
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatter, "/tmp/gh-aw/otlp-github-app-audience-reject-schema-test.md")
+	if err == nil {
+		t.Fatal("expected observability.otlp.github-app.audience to fail schema validation")
+	}
+	errText := err.Error()
+	if !strings.Contains(errText, "audience") ||
+		(!strings.Contains(errText, "github-app") && !strings.Contains(errText, "Unknown property")) {
+		t.Fatalf("expected schema validation error to reference unsupported github-app.audience syntax, got: %v", err)
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_OTLPGitHubAppPermissionsRejected(t *testing.T) {
+	frontmatter := map[string]any{
+		"name": "OTLP github-app permissions rejection",
+		"on": map[string]any{
+			"issues": map[string]any{
+				"types": []any{"opened"},
+			},
+		},
+		"observability": map[string]any{
+			"otlp": map[string]any{
+				"github-app": map[string]any{
+					"permissions": map[string]any{
+						"contents": "read",
+					},
+				},
+			},
+		},
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatter, "/tmp/gh-aw/otlp-github-app-permissions-reject-schema-test.md")
+	if err == nil {
+		t.Fatal("expected observability.otlp.github-app.permissions to fail schema validation")
+	}
+	errText := err.Error()
+	if !strings.Contains(errText, "permissions") ||
+		(!strings.Contains(errText, "github-app") && !strings.Contains(errText, "Unknown property")) {
+		t.Fatalf("expected schema validation error to reference unsupported github-app.permissions syntax, got: %v", err)
+	}
+}
+
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_OTLPGitHubAppLegacyTypeRejected(t *testing.T) {
+	frontmatter := map[string]any{
+		"name": "OTLP legacy github-oidc type rejection",
+		"on": map[string]any{
+			"issues": map[string]any{
+				"types": []any{"opened"},
+			},
+		},
+		"observability": map[string]any{
+			"otlp": map[string]any{
+				"github-app": map[string]any{
+					"type":     "github-oidc",
+					"audience": "https://collector.example.com",
+				},
+			},
+		},
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatter, "/tmp/gh-aw/otlp-github-app-legacy-type-schema-test.md")
+	if err == nil {
+		t.Fatal("expected legacy observability.otlp.github-app.type: github-oidc to fail schema validation")
+	}
+	errText := err.Error()
+	if !strings.Contains(errText, "type") ||
+		(!strings.Contains(errText, "github-app") && !strings.Contains(errText, "Unknown properties")) {
+		t.Fatalf("expected schema validation error to reference unsupported legacy github-app.type syntax, got: %v", err)
+	}
+}
+
+// TestNormalizeForJSONSchema_NestedMap verifies recursive normalization of maps.
+func TestNormalizeForJSONSchema_NestedMap(t *testing.T) {
+	input := map[string]any{
+		"name":    "test",
+		"count":   uint64(42),
+		"offset":  int64(-3),
+		"enabled": true,
+		"nested": map[string]any{
+			"port":  uint64(8080),
+			"label": "inner",
+		},
+	}
+
+	result := normalizeForJSONSchema(input)
+	resultMap, ok := result.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map[string]any, got %T", result)
+	}
+
+	if resultMap["name"] != "test" {
+		t.Errorf("name: got %v, want test", resultMap["name"])
+	}
+	if resultMap["count"] != float64(42) {
+		t.Errorf("count: got %T(%v), want float64(42)", resultMap["count"], resultMap["count"])
+	}
+	if resultMap["offset"] != float64(-3) {
+		t.Errorf("offset: got %T(%v), want float64(-3)", resultMap["offset"], resultMap["offset"])
+	}
+	if resultMap["enabled"] != true {
+		t.Errorf("enabled: got %v, want true", resultMap["enabled"])
+	}
+
+	nestedMap, ok := resultMap["nested"].(map[string]any)
+	if !ok {
+		t.Fatalf("nested: expected map[string]any, got %T", resultMap["nested"])
+	}
+	if nestedMap["port"] != float64(8080) {
+		t.Errorf("nested.port: got %T(%v), want float64(8080)", nestedMap["port"], nestedMap["port"])
+	}
+	if nestedMap["label"] != "inner" {
+		t.Errorf("nested.label: got %v, want inner", nestedMap["label"])
+	}
+
+	// Verify the original input is NOT mutated
+	if input["count"] != uint64(42) {
+		t.Errorf("original input mutated: count is %T(%v), expected uint64(42)", input["count"], input["count"])
+	}
+}
+
+// TestNormalizeForJSONSchema_Slice verifies recursive normalization of slices.
+func TestNormalizeForJSONSchema_Slice(t *testing.T) {
+	input := []any{uint64(1), "two", int64(-3), true, nil, float64(4.5)}
+
+	result := normalizeForJSONSchema(input)
+	resultSlice, ok := result.([]any)
+	if !ok {
+		t.Fatalf("expected []any, got %T", result)
+	}
+
+	expected := []any{float64(1), "two", float64(-3), true, nil, float64(4.5)}
+	if len(resultSlice) != len(expected) {
+		t.Fatalf("length mismatch: got %d, want %d", len(resultSlice), len(expected))
+	}
+	for i, want := range expected {
+		if resultSlice[i] != want {
+			t.Errorf("[%d]: got %T(%v), want %T(%v)", i, resultSlice[i], resultSlice[i], want, want)
+		}
+	}
+}
+
+// TestNormalizeForJSONSchema_TypedSlice verifies that typed slices (e.g. []string)
+// are converted to []any, since goccy/go-yaml may produce typed slices that the
+// JSON schema validator does not recognize.
+func TestNormalizeForJSONSchema_TypedSlice(t *testing.T) {
+	input := []string{"a", "b", "c"}
+
+	result := normalizeForJSONSchema(input)
+	resultSlice, ok := result.([]any)
+	if !ok {
+		t.Fatalf("expected []any, got %T", result)
+	}
+
+	if len(resultSlice) != 3 {
+		t.Fatalf("length mismatch: got %d, want 3", len(resultSlice))
+	}
+	for i, want := range []string{"a", "b", "c"} {
+		if resultSlice[i] != want {
+			t.Errorf("[%d]: got %T(%v), want %T(%v)", i, resultSlice[i], resultSlice[i], want, want)
+		}
+	}
+}
+
+// TestValidateWithSchema_YAMLTypedSlice verifies that validateWithSchema accepts
+// typed slices (e.g. []string) that goccy/go-yaml produces for array fields.
+func TestValidateWithSchema_YAMLTypedSlice(t *testing.T) {
+	schema := `{
+		"type": "object",
+		"properties": {
+			"tags": {"type": "array", "items": {"type": "string"}},
+			"name": {"type": "string"}
+		},
+		"additionalProperties": false
+	}`
+
+	frontmatter := map[string]any{
+		"tags": []string{"v1", "v2"},
+		"name": "test",
+	}
+
+	err := validateWithSchema(frontmatter, schema, "yaml typed slice")
+	if err != nil {
+		t.Errorf("validateWithSchema should accept typed slices, got: %v", err)
+	}
+}
+
+// TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_ProtectedFilesObjectForm
+// verifies that the protected-files field on create-pull-request and
+// push-to-pull-request-branch accepts the documented object form
+// {policy, exclude} in addition to the plain string enum.
+//
+// This is a regression test for the bug where the schema only accepted
+// "string or null" for protected-files, rejecting object-form configurations
+// with "expected string or null, got object".
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_ProtectedFilesObjectForm(t *testing.T) {
+	t.Parallel()
+
+	baseFrontmatter := func(safeOutputs map[string]any) map[string]any {
+		return map[string]any{
+			"on":           map[string]any{"issues": map[string]any{"types": []any{"opened"}}},
+			"engine":       "copilot",
+			"safe-outputs": safeOutputs,
+		}
+	}
+
+	tests := []struct {
+		name        string
+		safeOutputs map[string]any
+		wantErr     bool
+		errContains string
+	}{
+		{
+			name: "create-pull-request: string form passes",
+			safeOutputs: map[string]any{
+				"create-pull-request": map[string]any{
+					"protected-files": "fallback-to-issue",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "create-pull-request: object form with policy and exclude passes",
+			safeOutputs: map[string]any{
+				"create-pull-request": map[string]any{
+					"protected-files": map[string]any{
+						"policy":  "fallback-to-issue",
+						"exclude": []any{".claude/", ".github/instructions/"},
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "create-pull-request: object form with only exclude passes",
+			safeOutputs: map[string]any{
+				"create-pull-request": map[string]any{
+					"protected-files": map[string]any{
+						"exclude": []any{"AGENTS.md"},
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "create-pull-request: object form with only policy passes",
+			safeOutputs: map[string]any{
+				"create-pull-request": map[string]any{
+					"protected-files": map[string]any{
+						"policy": "allowed",
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "create-pull-request: object form with invalid extra field is rejected",
+			safeOutputs: map[string]any{
+				"create-pull-request": map[string]any{
+					"protected-files": map[string]any{
+						"policy":       "blocked",
+						"unknown-prop": "value",
+					},
+				},
+			},
+			wantErr:     true,
+			errContains: "unknown-prop",
+		},
+		{
+			name: "push-to-pull-request-branch: object form with policy and exclude passes",
+			safeOutputs: map[string]any{
+				"push-to-pull-request-branch": map[string]any{
+					"protected-files": map[string]any{
+						"policy":  "fallback-to-issue",
+						"exclude": []any{"AGENTS.md", ".agents/"},
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "push-to-pull-request-branch: string form passes",
+			safeOutputs: map[string]any{
+				"push-to-pull-request-branch": map[string]any{
+					"protected-files": "blocked",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "create-pull-request: expression string for protected-files passes",
+			safeOutputs: map[string]any{
+				"create-pull-request": map[string]any{
+					"protected-files": "${{ inputs.protected-files-policy }}",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "create-pull-request: expression string for patch-format passes",
+			safeOutputs: map[string]any{
+				"create-pull-request": map[string]any{
+					"patch-format": "${{ inputs.patch-format }}",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "push-to-pull-request-branch: expression string for protected-files passes",
+			safeOutputs: map[string]any{
+				"push-to-pull-request-branch": map[string]any{
+					"protected-files": "${{ inputs.protected-files-policy }}",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "push-to-pull-request-branch: expression string for patch-format passes",
+			safeOutputs: map[string]any{
+				"push-to-pull-request-branch": map[string]any{
+					"patch-format": "${{ inputs.patch-format }}",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "create-pull-request: object form with expression policy passes",
+			safeOutputs: map[string]any{
+				"create-pull-request": map[string]any{
+					"protected-files": map[string]any{
+						"policy":  "${{ inputs.policy }}",
+						"exclude": []any{"AGENTS.md"},
+					},
+				},
+			},
+			wantErr: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			frontmatter := baseFrontmatter(tt.safeOutputs)
+			err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatter, "/tmp/gh-aw/protected-files-schema-test.md")
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected validation error for %q, got nil", tt.name)
+				}
+				if tt.errContains != "" && !strings.Contains(err.Error(), tt.errContains) {
+					t.Errorf("expected error to contain %q, got: %v", tt.errContains, err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("expected %q to pass schema validation, got: %v", tt.name, err)
+				}
+			}
+		})
+	}
+}
+
+// TestMainWorkflowSchema_ProtectedFilesObjectFormStructure verifies that the
+// main workflow JSON schema defines protected-files as a oneOf [string, object],
+// not as a oneOf [string, null] (the old broken form that caused
+// "expected string or null, got object" errors).
+func TestMainWorkflowSchema_ProtectedFilesObjectFormStructure(t *testing.T) {
+	t.Parallel()
+
+	schemaContent, err := os.ReadFile("schemas/main_workflow_schema.json")
+	if err != nil {
+		t.Fatalf("failed to read schema: %v", err)
+	}
+
+	var schema map[string]any
+	if err := json.Unmarshal(schemaContent, &schema); err != nil {
+		t.Fatalf("failed to parse schema JSON: %v", err)
+	}
+
+	properties, ok := schema["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("schema missing 'properties'")
+	}
+	safeOutputsSchema, ok := properties["safe-outputs"].(map[string]any)
+	if !ok {
+		t.Fatal("schema missing 'properties.safe-outputs'")
+	}
+	safeOutputsProps, ok := safeOutputsSchema["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("schema missing 'properties.safe-outputs.properties'")
+	}
+
+	for _, handlerName := range []string{"create-pull-request", "push-to-pull-request-branch"} {
+		t.Run(handlerName, func(t *testing.T) {
+			handlerSchema, ok := safeOutputsProps[handlerName].(map[string]any)
+			if !ok {
+				t.Fatalf("schema missing 'safe-outputs.%s'", handlerName)
+			}
+			handlerOneOf, ok := handlerSchema["oneOf"].([]any)
+			if !ok {
+				t.Fatalf("'safe-outputs.%s' missing oneOf", handlerName)
+			}
+
+			// Find the object branch (the one with properties)
+			var objectBranchProps map[string]any
+			for _, candidate := range handlerOneOf {
+				c, ok := candidate.(map[string]any)
+				if !ok {
+					continue
+				}
+				if c["type"] == "object" {
+					if props, ok := c["properties"].(map[string]any); ok {
+						objectBranchProps = props
+						break
+					}
+				}
+			}
+			if objectBranchProps == nil {
+				t.Fatalf("'safe-outputs.%s' has no object branch in oneOf", handlerName)
+			}
+
+			pfSchema, ok := objectBranchProps["protected-files"].(map[string]any)
+			if !ok {
+				t.Fatalf("'safe-outputs.%s.properties.protected-files' not found", handlerName)
+			}
+
+			pfOneOf, ok := pfSchema["oneOf"].([]any)
+			if !ok {
+				t.Fatalf("'safe-outputs.%s.properties.protected-files' missing oneOf", handlerName)
+			}
+
+			var hasStringBranch, hasObjectBranch bool
+			for _, branch := range pfOneOf {
+				b, ok := branch.(map[string]any)
+				if !ok {
+					continue
+				}
+				switch b["type"] {
+				case "string":
+					hasStringBranch = true
+				case "object":
+					hasObjectBranch = true
+				case "null":
+					t.Errorf("'safe-outputs.%s.protected-files' has a null branch in its oneOf; "+
+						"the object form would produce 'expected string or null, got object' errors", handlerName)
+				}
+			}
+			if !hasStringBranch {
+				t.Errorf("'safe-outputs.%s.protected-files' missing string branch in oneOf", handlerName)
+			}
+			if !hasObjectBranch {
+				t.Errorf("'safe-outputs.%s.protected-files' missing object branch in oneOf; "+
+					"the object form {policy, exclude} would fail compilation", handlerName)
+			}
+
+			// Verify the object branch has the expected sub-fields
+			for _, branch := range pfOneOf {
+				b, ok := branch.(map[string]any)
+				if !ok || b["type"] != "object" {
+					continue
+				}
+				objProps, ok := b["properties"].(map[string]any)
+				if !ok {
+					t.Fatalf("'safe-outputs.%s.protected-files' object branch missing properties", handlerName)
+				}
+				if _, hasPolicyField := objProps["policy"]; !hasPolicyField {
+					t.Errorf("'safe-outputs.%s.protected-files' object branch missing 'policy' field", handlerName)
+				}
+				if _, hasExcludeField := objProps["exclude"]; !hasExcludeField {
+					t.Errorf("'safe-outputs.%s.protected-files' object branch missing 'exclude' field", handlerName)
+				}
+				if b["additionalProperties"] != false {
+					t.Errorf("'safe-outputs.%s.protected-files' object branch should have additionalProperties: false", handlerName)
+				}
+			}
+		})
+	}
+}
+
+func TestMainWorkflowSchema_SandboxAgentModelFallback(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name          string
+		modelFallback any
+	}{
+		{name: "boolean", modelFallback: false},
+		{name: "expression", modelFallback: "${{ inputs.model-fallback }}"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			validFrontmatter := map[string]any{
+				"name": "sandbox-agent-model-fallback",
+				"on": map[string]any{
+					"workflow_dispatch": map[string]any{},
+				},
+				"permissions": map[string]any{
+					"contents": "read",
+				},
+				"engine": "copilot",
+				"sandbox": map[string]any{
+					"agent": map[string]any{
+						"id":             "awf",
+						"model-fallback": tc.modelFallback,
+					},
+				},
+			}
+
+			err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(validFrontmatter, "/tmp/gh-aw/sandbox-agent-model-fallback-test.md")
+			if err != nil {
+				t.Fatalf("expected sandbox.agent.model-fallback to pass schema validation, got: %v", err)
+			}
+		})
+	}
+}
+
+// TestValidateWithSchema_YAMLIntegerTypes verifies that validateWithSchema accepts
+// YAML-native integer types (uint64/int64) when the schema expects number/integer.
+func TestValidateWithSchema_YAMLIntegerTypes(t *testing.T) {
+	schema := `{
+		"type": "object",
+		"properties": {
+			"timeout-minutes": {"type": "integer"},
+			"max-retries": {"type": "number"},
+			"name": {"type": "string"}
+		},
+		"additionalProperties": false
+	}`
+
+	// Simulate what goccy/go-yaml produces: uint64 for positive, int64 for negative
+	frontmatter := map[string]any{
+		"timeout-minutes": uint64(20),
+		"max-retries":     int64(3),
+		"name":            "test",
+	}
+
+	err := validateWithSchema(frontmatter, schema, "yaml integer types")
+	if err != nil {
+		t.Errorf("validateWithSchema should accept YAML integer types, got: %v", err)
+	}
+}
+
+func TestValidateMainWorkflowSchema_TimeoutMinutesTemplatableInteger(t *testing.T) {
+	t.Parallel()
+
+	frontmatter := map[string]any{
+		"name": "templated-timeout-test",
+		"on": map[string]any{
+			"workflow_dispatch": map[string]any{},
+		},
+		"timeout-minutes": "${{ inputs.workflow_timeout }}",
+		"jobs": map[string]any{
+			"build": map[string]any{
+				"runs-on":         "ubuntu-latest",
+				"timeout-minutes": "${{ inputs.job_timeout }}",
+				"steps": []any{
+					map[string]any{"run": "echo hello"},
+				},
+			},
+		},
+	}
+
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatter, "/tmp/timeout-templatable.md")
+	if err != nil {
+		t.Fatalf("expected templated timeout-minutes values to pass schema validation, got: %v", err)
+	}
+}
+
+func TestMainWorkflowSchema_GitHubAllowedSupportsToolCallLimits(t *testing.T) {
+	t.Parallel()
+
+	schemaContent, err := os.ReadFile("schemas/main_workflow_schema.json")
+	if err != nil {
+		t.Fatalf("failed to read schema: %v", err)
+	}
+
+	var schema map[string]any
+	if err := json.Unmarshal(schemaContent, &schema); err != nil {
+		t.Fatalf("failed to parse schema json: %v", err)
+	}
+
+	properties := schema["properties"].(map[string]any)
+	tools := properties["tools"].(map[string]any)
+	toolsProps := tools["properties"].(map[string]any)
+	github := toolsProps["github"].(map[string]any)
+	githubOneOf := github["oneOf"].([]any)
+
+	var githubObjectSchema map[string]any
+	for _, item := range githubOneOf {
+		candidate, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if candidate["type"] == "object" {
+			githubObjectSchema = candidate
+			break
+		}
+	}
+	if githubObjectSchema == nil {
+		t.Fatal("tools.github object schema not found")
+	}
+
+	allowed := githubObjectSchema["properties"].(map[string]any)["allowed"].(map[string]any)
+	items := allowed["items"].(map[string]any)
+	itemOneOf := items["oneOf"].([]any)
+
+	var objectBranch map[string]any
+	for _, branch := range itemOneOf {
+		candidate, ok := branch.(map[string]any)
+		if !ok {
+			continue
+		}
+		if candidate["type"] == "object" {
+			objectBranch = candidate
+			break
+		}
+	}
+	if objectBranch == nil {
+		t.Fatal("tools.github.allowed object entry schema not found")
+	}
+
+	entryProps := objectBranch["properties"].(map[string]any)
+	maxCalls, hasMaxCalls := entryProps["max-calls"].(map[string]any)
+	if !hasMaxCalls {
+		t.Fatal("tools.github.allowed[].max-calls schema not found")
+	}
+	if maxCalls["type"] != "integer" {
+		t.Fatalf("expected max-calls type integer, got: %v", maxCalls["type"])
+	}
+	if maxCalls["minimum"] != float64(1) {
+		t.Fatalf("expected max-calls minimum 1, got: %v", maxCalls["minimum"])
+	}
+	if _, hasMaxAlias := entryProps["max"]; hasMaxAlias {
+		t.Fatal("tools.github.allowed[].max alias should not be present")
+	}
+}
+
+// TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_AwfApiProxyTargets verifies that
+// the sandbox.agent.targets frontmatter section is validated by the schema, accepting
+// valid authHeader strings and rejecting non-string values.
+func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_AwfApiProxyTargets(t *testing.T) {
+	t.Run("valid string authHeader for openai is accepted", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"on":     "push",
+			"engine": "codex",
+			"sandbox": map[string]any{
+				"agent": map[string]any{
+					"targets": map[string]any{
+						"openai": map[string]any{
+							"authHeader": "api-key",
+						},
+					},
+				},
+			},
+		}
+		err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatter, "/tmp/gh-aw/awf-auth-header-openai-test.md")
+		if err != nil {
+			t.Errorf("valid openai authHeader should be accepted, got error: %v", err)
+		}
+	})
+
+	t.Run("valid string authHeader for anthropic is accepted", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"on":     "push",
+			"engine": "claude",
+			"sandbox": map[string]any{
+				"agent": map[string]any{
+					"targets": map[string]any{
+						"anthropic": map[string]any{
+							"authHeader": "api-key",
+						},
+					},
+				},
+			},
+		}
+		err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatter, "/tmp/gh-aw/awf-auth-header-anthropic-test.md")
+		if err != nil {
+			t.Errorf("valid anthropic authHeader should be accepted, got error: %v", err)
+		}
+	})
+
+	t.Run("non-string authHeader is rejected", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"on":     "push",
+			"engine": "codex",
+			"sandbox": map[string]any{
+				"agent": map[string]any{
+					"targets": map[string]any{
+						"openai": map[string]any{
+							"authHeader": 42,
+						},
+					},
+				},
+			},
+		}
+		err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatter, "/tmp/gh-aw/awf-auth-header-invalid-test.md")
+		if err == nil {
+			t.Error("non-string authHeader should be rejected by schema validation")
+		}
+	})
+
+	t.Run("unknown provider in targets is rejected", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"on":     "push",
+			"engine": "codex",
+			"sandbox": map[string]any{
+				"agent": map[string]any{
+					"targets": map[string]any{
+						"unknown-provider": map[string]any{
+							"authHeader": "api-key",
+						},
+					},
+				},
+			},
+		}
+		err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatter, "/tmp/gh-aw/awf-unknown-provider-test.md")
+		if err == nil {
+			t.Error("unknown provider in sandbox.agent.targets should be rejected")
+		}
+	})
+}
+
+// TestValidateMainWorkflowFrontmatter_OnPermissionsVulnerabilityAlerts validates that
+// vulnerability-alerts is accepted as a scope in on.permissions (regression for #40063).
+func TestValidateMainWorkflowFrontmatter_OnPermissionsVulnerabilityAlerts(t *testing.T) {
+	frontmatter := map[string]any{
+		"on": map[string]any{
+			"schedule":          []any{map[string]any{"cron": "0 0 * * *"}},
+			"workflow_dispatch": nil,
+			"permissions": map[string]any{
+				"vulnerability-alerts": "read",
+			},
+			"steps": []any{
+				map[string]any{
+					"id":  "check",
+					"run": "echo checking",
+				},
+			},
+		},
+		"engine": "copilot",
+	}
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatter, "/tmp/gh-aw/on-permissions-vulnerability-alerts-test.md")
+	if err != nil {
+		t.Errorf("vulnerability-alerts: read should be accepted in on.permissions, got error: %v", err)
+	}
+}
+
+// TestValidateMainWorkflowFrontmatter_OnPermissionsUnknownScopeRejected validates that
+// unknown scopes in on.permissions are still rejected.
+func TestValidateMainWorkflowFrontmatter_OnPermissionsUnknownScopeRejected(t *testing.T) {
+	frontmatter := map[string]any{
+		"on": map[string]any{
+			"workflow_dispatch": nil,
+			"permissions": map[string]any{
+				"unknown-scope": "read",
+			},
+		},
+		"engine": "copilot",
+	}
+	err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatter, "/tmp/gh-aw/on-permissions-unknown-scope-test.md")
+	if err == nil {
+		t.Error("unknown scope in on.permissions should be rejected by schema validation")
 	}
 }

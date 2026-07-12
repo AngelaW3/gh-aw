@@ -1,45 +1,60 @@
 package workflow
 
 import (
-	"fmt"
+	"encoding/json"
 
-	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/stringutil"
 )
 
 // ========================================
 // Safe Output Configuration Helpers
 // ========================================
+//
+// This file contains helper utilities used by the safe-outputs compiler:
+// - JSON serialisation of custom job/script names for the handler manager
 
-// formatSafeOutputsRunsOn formats the runs-on value from SafeOutputsConfig for job output
-func (c *Compiler) formatSafeOutputsRunsOn(safeOutputs *SafeOutputsConfig) string {
-	if safeOutputs == nil || safeOutputs.RunsOn == "" {
-		return fmt.Sprintf("runs-on: %s", constants.DefaultActivationJobRunnerImage)
+var safeOutputsConfigGenLog = logger.New("workflow:safe_outputs_config_generation_helpers")
+
+func buildNormalizedSortedJSON(names []string, valueFn func(string) string) (string, error) {
+	values := make(map[string]string, len(names))
+	for _, name := range names {
+		normalizedName := stringutil.NormalizeSafeOutputIdentifier(name)
+		values[normalizedName] = valueFn(normalizedName)
 	}
 
-	return fmt.Sprintf("runs-on: %s", safeOutputs.RunsOn)
+	keys := sortedMapKeys(values)
+
+	ordered := make(map[string]string, len(keys))
+	for _, k := range keys {
+		ordered[k] = values[k]
+	}
+
+	jsonBytes, err := json.Marshal(ordered)
+	if err != nil {
+		return "", err
+	}
+	return string(jsonBytes), nil
 }
 
-// HasSafeOutputsEnabled checks if any safe-outputs are enabled
-func HasSafeOutputsEnabled(safeOutputs *SafeOutputsConfig) bool {
-	enabled := hasAnySafeOutputEnabled(safeOutputs)
-
-	if safeOutputsConfigLog.Enabled() {
-		safeOutputsConfigLog.Printf("Safe outputs enabled check: %v", enabled)
+// buildCustomSafeOutputJobsJSON builds a JSON mapping of custom safe output job names to empty
+// strings, for use in the GH_AW_SAFE_OUTPUT_JOBS env var of the handler manager step.
+// This allows the handler manager to silently skip messages handled by custom safe-output job
+// steps rather than reporting them as "No handler loaded for message type '...'".
+func buildCustomSafeOutputJobsJSON(data *WorkflowData) string {
+	if data.SafeOutputs == nil || len(data.SafeOutputs.Jobs) == 0 {
+		return ""
 	}
 
-	return enabled
-}
-
-// GetEnabledSafeOutputToolNames returns a list of enabled safe output tool names.
-// NOTE: Tool names should NOT be included in agent prompts. The agent should query
-// the MCP server to discover available tools. This function is used for generating
-// the tools.json file that the MCP server provides, and for diagnostic logging.
-func GetEnabledSafeOutputToolNames(safeOutputs *SafeOutputsConfig) []string {
-	tools := getEnabledSafeOutputToolNamesReflection(safeOutputs)
-
-	if safeOutputsConfigLog.Enabled() {
-		safeOutputsConfigLog.Printf("Enabled safe output tools: %v", tools)
+	jobNames := make([]string, 0, len(data.SafeOutputs.Jobs))
+	for jobName := range data.SafeOutputs.Jobs {
+		jobNames = append(jobNames, jobName)
 	}
 
-	return tools
+	jsonStr, err := buildNormalizedSortedJSON(jobNames, func(string) string { return "" })
+	if err != nil {
+		safeOutputsConfigGenLog.Printf("Warning: failed to marshal custom safe output jobs: %v", err)
+		return ""
+	}
+	return jsonStr
 }

@@ -8,11 +8,19 @@
 /** @type {string} Safe output type handled by this module */
 const HANDLER_TYPE = "update_issue";
 
-const { resolveTarget } = require("./safe_output_helpers.cjs");
-const { createUpdateHandlerFactory } = require("./update_handler_factory.cjs");
+const { resolveTarget, checkRequiredFilter } = require("./safe_output_helpers.cjs");
+const { createUpdateHandlerFactory, createStandardResolveNumber, createStandardFormatResult } = require("./update_handler_factory.cjs");
 const { updateBody } = require("./update_pr_description_helpers.cjs");
+const { buildCommonEntityUpdateData } = require("./update_entity_helpers.cjs");
 const { loadTemporaryProjectMap, replaceTemporaryProjectReferences } = require("./temporary_id.cjs");
-const { sanitizeTitle } = require("./sanitize_title.cjs");
+const { tryEnforceArrayLimit } = require("./limit_enforcement_helpers.cjs");
+const { ERR_VALIDATION } = require("./error_codes.cjs");
+const { buildWorkflowRunUrl } = require("./workflow_metadata_helpers.cjs");
+const { generateHistoryUrl } = require("./generate_history_link.cjs");
+const { fetchIssueState, mergeIssueState } = require("./safe_output_execution_metadata.cjs");
+const { MAX_LABELS, MAX_ASSIGNEES } = require("./constants.cjs");
+const { fetchAllRepoLabels } = require("./github_api_helpers.cjs");
+const { buildIssueIntentLabelUpdates, getIssueIntentLabelNames, hasIssueIntentsRuntimeFeature, normalizeIssueIntentLabelSpecs } = require("./issue_intents.cjs");
 
 /**
  * Execute the issue update API call
@@ -27,78 +35,144 @@ async function executeIssueUpdate(github, context, issueNumber, updateData) {
   // Default to "append" to add footer with AI attribution
   const operation = updateData._operation || "append";
   let rawBody = updateData._rawBody;
+  const includeFooter = updateData._includeFooter !== false; // Default to true
+  const titlePrefix = updateData._titlePrefix || "";
+  const labelsWereProvided = updateData.labels !== undefined;
+  const labelSpecs = labelsWereProvided ? normalizeIssueIntentLabelSpecs(updateData.labels) : undefined;
+  const useIssueIntentLabels = Boolean(labelSpecs) && hasIssueIntentsRuntimeFeature();
 
   // Remove internal fields
-  const { _operation, _rawBody, ...apiData } = updateData;
+  const { _operation, _rawBody, _includeFooter, _titlePrefix, _workflowRepo, ...apiData } = updateData;
+  if (labelSpecs) {
+    apiData.labels = getIssueIntentLabelNames(labelSpecs);
+  }
+  if (useIssueIntentLabels) {
+    delete apiData.labels;
+  }
 
-  // If we have a body, process it with the appropriate operation
-  if (rawBody !== undefined) {
-    // Load and apply temporary project URL replacements FIRST
-    // This resolves any temporary project IDs (e.g., #aw_abc123def456) to actual project URLs
-    const temporaryProjectMap = loadTemporaryProjectMap();
-    if (temporaryProjectMap.size > 0) {
-      rawBody = replaceTemporaryProjectReferences(rawBody, temporaryProjectMap);
-      core.debug(`Applied ${temporaryProjectMap.size} temporary project URL replacement(s)`);
-    }
+  /** @type {any | null} */
+  let currentIssue = null;
 
-    // Fetch current issue body for all operations (needed for append/prepend/replace-island/replace)
-    const { data: currentIssue } = await github.rest.issues.get({
+  // Fetch current issue if needed (title prefix validation or body update)
+  if (titlePrefix || rawBody !== undefined || useIssueIntentLabels) {
+    const response = await github.rest.issues.get({
       owner: context.repo.owner,
       repo: context.repo.repo,
       issue_number: issueNumber,
     });
-    const currentBody = currentIssue.body || "";
+    currentIssue = response.data;
 
-    // Get workflow run URL for AI attribution
-    const workflowName = process.env.GH_AW_WORKFLOW_NAME || "GitHub Agentic Workflow";
-    const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+    // Validate title prefix if specified
+    if (titlePrefix) {
+      const currentTitle = currentIssue.title || "";
+      if (!currentTitle.startsWith(titlePrefix)) {
+        throw new Error(`${ERR_VALIDATION}: Issue title "${currentTitle}" does not start with required prefix "${titlePrefix}"`);
+      }
+      core.info(`✓ Title prefix validation passed: "${titlePrefix}"`);
+    }
 
-    // Use helper to update body (handles all operations including replace)
-    apiData.body = updateBody({
-      currentBody,
-      newContent: rawBody,
-      operation,
-      workflowName,
-      runUrl,
-      runId: context.runId,
-    });
+    if (rawBody !== undefined) {
+      // Load and apply temporary project URL replacements FIRST
+      // This resolves any temporary project IDs (e.g., #aw_abc123def456) to actual project URLs
+      const temporaryProjectMap = loadTemporaryProjectMap();
+      if (temporaryProjectMap.size > 0) {
+        rawBody = replaceTemporaryProjectReferences(rawBody, temporaryProjectMap);
+        core.debug(`Applied ${temporaryProjectMap.size} temporary project URL replacement(s)`);
+      }
 
-    core.info(`Will update body (length: ${apiData.body.length})`);
+      const currentBody = currentIssue.body || "";
+
+      // Get workflow run URL for AI attribution.
+      // Use the original workflow repo (_workflowRepo) rather than context.repo, because
+      // context may be effectiveContext with repo overridden to a cross-repo target.
+      const workflowName = process.env.GH_AW_WORKFLOW_NAME || "GitHub Agentic Workflow";
+      const workflowId = process.env.GH_AW_WORKFLOW_ID || "";
+      const callerWorkflowId = process.env.GH_AW_CALLER_WORKFLOW_ID || "";
+      const workflowRepo = _workflowRepo || context.repo;
+      const runUrl = buildWorkflowRunUrl(context, workflowRepo);
+
+      const historyUrl =
+        generateHistoryUrl({
+          owner: context.repo.owner,
+          repo: context.repo.repo,
+          itemType: "issue",
+          workflowCallId: callerWorkflowId,
+          workflowId,
+          serverUrl: context.serverUrl,
+        }) || undefined;
+
+      // Use helper to update body (handles all operations including replace)
+      apiData.body = updateBody({
+        currentBody,
+        newContent: rawBody,
+        operation,
+        workflowName,
+        runUrl,
+        workflowId,
+        includeFooter, // Pass footer flag to helper
+        historyUrl,
+      });
+
+      core.info(`Will update body (length: ${apiData.body.length})`);
+    }
   }
 
-  const { data: issue } = await github.rest.issues.update({
-    owner: context.repo.owner,
-    repo: context.repo.repo,
-    issue_number: issueNumber,
-    ...apiData,
-  });
+  /** @type {any} */
+  let issue = currentIssue;
+  if (Object.keys(apiData).length > 0) {
+    const response = await github.rest.issues.update({
+      owner: context.repo.owner,
+      repo: context.repo.repo,
+      issue_number: issueNumber,
+      ...apiData,
+    });
+    issue = response.data;
+  }
+
+  if (useIssueIntentLabels && labelSpecs) {
+    const issueNodeId = issue?.node_id || currentIssue?.node_id;
+    if (!issueNodeId) {
+      throw new Error(`Failed to resolve GraphQL node ID for issue #${issueNumber}`);
+    }
+
+    const repoLabels = await fetchAllRepoLabels(github, context.repo.owner, context.repo.repo);
+    const labelIdByName = new Map(repoLabels.map(label => [label.name.toLowerCase(), label.id]));
+    const labels = buildIssueIntentLabelUpdates(labelSpecs, labelIdByName);
+    const result = await github.graphql(
+      `mutation($issueId: ID!, $labels: [LabelUpdateInput!]!) {
+        updateIssue(input: { id: $issueId, labels: $labels }) {
+          issue {
+            id
+            labels(first: 100) {
+              nodes {
+                name
+              }
+            }
+          }
+        }
+      }`,
+      { issueId: issueNodeId, labels }
+    );
+
+    issue = {
+      ...(issue || currentIssue || {}),
+      labels: result?.updateIssue?.issue?.labels?.nodes || [],
+    };
+  }
 
   return issue;
 }
 
 /**
  * Resolve issue number from message and configuration
- * @param {Object} item - The message item
- * @param {string} updateTarget - Target configuration
- * @param {Object} context - GitHub Actions context
- * @returns {{success: true, number: number} | {success: false, error: string}} Resolution result
+ * Uses the standard resolve helper for consistency with update_pull_request
  */
-function resolveIssueNumber(item, updateTarget, context) {
-  const targetResult = resolveTarget({
-    targetConfig: updateTarget,
-    item: { ...item, item_number: item.issue_number },
-    context: context,
-    itemType: "update_issue",
-    supportsPR: false, // Not used when supportsIssue is true
-    supportsIssue: true, // update_issue only supports issues, not PRs
-  });
-
-  if (!targetResult.success) {
-    return { success: false, error: targetResult.error };
-  }
-
-  return { success: true, number: targetResult.number };
-}
+const resolveIssueNumber = createStandardResolveNumber({
+  itemType: "update_issue",
+  itemNumberField: "issue_number",
+  supportsPR: false, // Not used when supportsIssue is true
+  supportsIssue: true, // update_issue only supports issues, not PRs
+});
 
 /**
  * Build update data from message
@@ -107,18 +181,15 @@ function resolveIssueNumber(item, updateTarget, context) {
  * @returns {{success: true, data: Object} | {success: false, error: string}} Update data result
  */
 function buildIssueUpdateData(item, config) {
-  const updateData = {};
+  // hasCommonUpdates is not needed here: the issue handler always continues to check
+  // entity-specific fields (state, labels, assignees, milestone, title prefix).
+  const { updateData } = buildCommonEntityUpdateData(item, config, {
+    defaultOperation: "append",
+    onBodyDisallowed: () => {
+      core.warning("Body update not allowed by safe-outputs configuration");
+    },
+  });
 
-  if (item.title !== undefined) {
-    // Sanitize title for Unicode security (no prefix handling needed for updates)
-    updateData.title = sanitizeTitle(item.title);
-  }
-  if (item.body !== undefined) {
-    // Store operation information for consistent footer/append behavior.
-    // Default to "append" so we preserve the original issue text.
-    updateData._operation = item.operation || "append";
-    updateData._rawBody = item.body;
-  }
   // The safe-outputs schema uses "status" (open/closed), while the GitHub API uses "state".
   // Accept both for compatibility.
   if (item.state !== undefined) {
@@ -136,23 +207,36 @@ function buildIssueUpdateData(item, config) {
     updateData.milestone = item.milestone;
   }
 
+  // Enforce max limits on labels and assignees before API calls
+  const labelsLimitResult = tryEnforceArrayLimit(updateData.labels, MAX_LABELS, "labels");
+  if (!labelsLimitResult.success) {
+    core.warning(`Issue update limit exceeded: ${labelsLimitResult.error}`);
+    return { success: false, error: labelsLimitResult.error };
+  }
+
+  const assigneesLimitResult = tryEnforceArrayLimit(updateData.assignees, MAX_ASSIGNEES, "assignees");
+  if (!assigneesLimitResult.success) {
+    core.warning(`Issue update limit exceeded: ${assigneesLimitResult.error}`);
+    return { success: false, error: assigneesLimitResult.error };
+  }
+
+  // Store title prefix for validation in executeIssueUpdate
+  if (config.title_prefix) {
+    updateData._titlePrefix = config.title_prefix;
+  }
+
   return { success: true, data: updateData };
 }
 
 /**
  * Format success result for issue update
- * @param {number} issueNumber - Issue number
- * @param {Object} updatedIssue - Updated issue object
- * @returns {Object} Formatted success result
+ * Uses the standard format helper for consistency across update handlers
  */
-function formatIssueSuccessResult(issueNumber, updatedIssue) {
-  return {
-    success: true,
-    number: issueNumber,
-    url: updatedIssue.html_url,
-    title: updatedIssue.title,
-  };
-}
+const formatIssueSuccessResult = createStandardFormatResult({
+  numberField: "number",
+  urlField: "url",
+  urlSource: "html_url",
+});
 
 /**
  * Main handler factory for update_issue
@@ -167,6 +251,15 @@ const main = createUpdateHandlerFactory({
   buildUpdateData: buildIssueUpdateData,
   executeUpdate: executeIssueUpdate,
   formatSuccessResult: formatIssueSuccessResult,
+  captureExecutionMetadata: {
+    captureBefore: async (githubClient, effectiveContext, issueNumber) => fetchIssueState(githubClient, effectiveContext.repo, issueNumber),
+    captureAfter: async (updatedIssue, beforeState) => mergeIssueState(beforeState, updatedIssue),
+  },
+  itemFilter: async (githubClient, repoParts, issueNumber, config) => {
+    const requiredLabels = Array.isArray(config.required_labels) ? config.required_labels : [];
+    const requiredTitlePrefix = config.required_title_prefix || "";
+    return checkRequiredFilter(githubClient, repoParts, issueNumber, requiredLabels, requiredTitlePrefix, "update_issue");
+  },
 });
 
 module.exports = { main, buildIssueUpdateData };

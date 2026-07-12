@@ -5,46 +5,13 @@ sidebar:
   order: 5
 ---
 
-Agentic workflows consist of two distinct parts with different editing requirements: the **YAML frontmatter** (configuration) and the **markdown body** (AI instructions). Understanding when changes require recompilation helps you iterate quickly and efficiently.
+Agentic workflows have two parts: the **YAML frontmatter**, which is compiled into the lock file and requires recompilation when changed, and the **markdown body**, which is loaded at runtime and takes effect on the next run. This lets you iterate on instructions quickly while keeping security-sensitive configuration behind compilation.
 
 See [Creating Agentic Workflows](/gh-aw/setup/creating-workflows/) for guidance on creating workflows with AI assistance.
 
-## Overview
-
-Workflow files (`.md`) are compiled into GitHub Actions workflow files (`.lock.yml`). The compilation process:
-
-- **Embeds frontmatter** directly into the lock file (changes require recompilation)
-- **Loads the markdown body** at runtime from the source file (changes do NOT require recompilation)
-
-This design allows you to quickly iterate on AI instructions without recompilation while maintaining strict control over security-sensitive configuration.
-
 ## Editing Without Recompilation
 
-> [!TIP]
-> You can edit the **markdown body** directly on GitHub.com or in any editor without recompiling. Changes take effect on the next workflow run.
-
-### What You Can Edit
-
-The markdown body is loaded at runtime from the original `.md` file. You can freely edit:
-
-- **AI instructions**: Task descriptions, step-by-step guidance, examples
-- **Context explanations**: Project conventions, background information
-- **Output formatting**: Templates for issues, PRs, comments
-- **Conditional logic**: "If X, then do Y" instructions
-- **Documentation**: Headers, examples, clarifications
-
-### Workflow for Quick Iterations
-
-```bash
-# 1. Edit the markdown body on GitHub.com
-#    Navigate to .github/workflows/my-workflow.md
-#    Click "Edit" and modify instructions
-
-# 2. Commit changes directly to main (or create PR)
-
-# 3. Trigger the workflow
-#    Changes are immediately active - no recompilation needed!
-```
+You can edit the **markdown body** directly on GitHub.com or in any editor without recompiling. That includes task instructions, output templates, conditional guidance, context, and examples.
 
 ### Example: Adding Instructions
 
@@ -92,24 +59,9 @@ For priority, consider:
 ## Editing With Recompilation Required
 
 > [!WARNING]
-> Changes to the **YAML frontmatter** always require recompilation. These are security-sensitive configuration options.
+> Changes to the **YAML frontmatter** always require recompilation because they affect security-sensitive configuration.
 
-### What Requires Recompilation
-
-Any changes to the frontmatter configuration between `---` markers:
-
-- **Triggers** (`on:`): Event types, filters, schedules
-- **Permissions** (`permissions:`): Repository access levels
-- **Tools** (`tools:`): Tool configurations, MCP servers, allowed tools
-- **Network** (`network:`): Allowed domains, firewall rules
-- **Safe outputs** (`safe-outputs:`): Output types, threat detection
-- **Safe inputs** (`safe-inputs:`): Input validation rules
-- **Runtimes** (`runtimes:`): Node, Python, Go version overrides
-- **Imports** (`imports:`): Shared configuration files
-- **Custom jobs** (`jobs:`): Additional workflow jobs
-- **Engine** (`engine:`): AI engine selection (copilot, claude, codex)
-- **Timeout** (`timeout-minutes:`): Maximum execution time
-- **Roles** (`roles:`): Permission requirements for actors
+Any change between the `---` markers requires recompilation, including triggers (`on:`), permissions, tools, network settings, safe outputs, MCP scripts, runtimes, imports, custom jobs, engine selection, timeouts, and roles.
 
 ### Example: Adding a Tool (Requires Recompilation)
 
@@ -119,9 +71,6 @@ Any changes to the frontmatter configuration between `---` markers:
 on:
   issues:
     types: [opened]
-
-permissions:
-  issues: write
 ---
 ```
 
@@ -132,9 +81,6 @@ on:
   issues:
     types: [opened]
 
-permissions:
-  issues: write
-
 tools:
   github:
     toolsets: [issues]
@@ -143,14 +89,9 @@ tools:
 
 ⚠️ Run `gh aw compile my-workflow` before committing this change.
 
-## Expressions and Environment Variables
+## Expressions in Markdown
 
-> [!CAUTION]
-> Adding GitHub Actions expressions (`${{ ... }}`) in the markdown body does NOT require recompilation, but they are subject to security validation.
-
-### Allowed Expressions
-
-You can safely use these expressions in markdown without recompilation:
+You can use these expressions in markdown without recompilation:
 
 ```markdown
 # Process Issue
@@ -159,15 +100,13 @@ Read issue #${{ github.event.issue.number }} in repository ${{ github.repository
 
 Issue title: "${{ github.event.issue.title }}"
 
-Use sanitized content: "${{ needs.activation.outputs.text }}"
+Use sanitized content: "${{ steps.sanitized.outputs.text }}"
 
 Actor: ${{ github.actor }}
 Repository: ${{ github.repository }}
 ```
 
 These expressions are evaluated at runtime and validated for security. See [Templating](/gh-aw/reference/templating/) for the complete list of allowed expressions.
-
-### Prohibited Expressions
 
 Arbitrary expressions are blocked for security. This will fail at runtime:
 
@@ -176,23 +115,13 @@ Arbitrary expressions are blocked for security. This will fail at runtime:
 Run this command: ${{ github.event.comment.body }}
 ```
 
-Use `needs.activation.outputs.text` for sanitized user input instead.
+Use `steps.sanitized.outputs.text` for sanitized user input instead.
 
-## Quick Reference
+## Quick Rule of Thumb
 
-| Change Type | Example | Recompilation? | Edit Location |
-|-------------|---------|----------------|---------------|
-| **AI instructions** | Add task steps | ❌ No | GitHub.com or any editor |
-| **Output templates** | Change issue format | ❌ No | GitHub.com or any editor |
-| **Conditional logic** | "If bug, then..." | ❌ No | GitHub.com or any editor |
-| **GitHub expressions** | Add `${{ github.actor }}` | ❌ No | GitHub.com or any editor |
-| **Tools** | Add GitHub toolset | ✅ Yes | Local + compile |
-| **Permissions** | Add `contents: write` | ✅ Yes | Local + compile |
-| **Triggers** | Add `schedule:` | ✅ Yes | Local + compile |
-| **Network rules** | Add allowed domain | ✅ Yes | Local + compile |
-| **Safe outputs** | Add `create-issue:` | ✅ Yes | Local + compile |
-| **Engine** | Change to Claude | ✅ Yes | Local + compile |
-| **Imports** | Add shared config | ✅ Yes | Local + compile |
+- Edit the markdown body for instruction changes.
+- Recompile after any frontmatter change.
+- Use sanitized step outputs instead of raw user input in expressions.
 
 ## Related Documentation
 

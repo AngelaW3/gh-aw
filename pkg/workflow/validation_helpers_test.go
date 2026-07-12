@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/fileutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -309,439 +310,505 @@ func TestValidateIntRangeWithRealWorldValues(t *testing.T) {
 	}
 }
 
-func TestValidateRequired(t *testing.T) {
-	t.Run("valid non-empty value", func(t *testing.T) {
-		err := ValidateRequired("title", "my title")
-		assert.NoError(t, err)
-	})
-
-	t.Run("empty value fails", func(t *testing.T) {
-		err := ValidateRequired("title", "")
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "field is required")
-		assert.Contains(t, err.Error(), "Provide a non-empty value")
-	})
-
-	t.Run("whitespace-only value fails", func(t *testing.T) {
-		err := ValidateRequired("title", "   ")
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "cannot be empty")
-	})
-}
-
-func TestValidateMaxLength(t *testing.T) {
-	t.Run("value within limit", func(t *testing.T) {
-		err := ValidateMaxLength("title", "short", 100)
-		assert.NoError(t, err)
-	})
-
-	t.Run("value at limit", func(t *testing.T) {
-		err := ValidateMaxLength("title", "12345", 5)
-		assert.NoError(t, err)
-	})
-
-	t.Run("value exceeds limit", func(t *testing.T) {
-		err := ValidateMaxLength("title", "too long value", 5)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "exceeds maximum length")
-		assert.Contains(t, err.Error(), "Shorten")
-	})
-}
-
-func TestValidateMinLength(t *testing.T) {
-	t.Run("value meets minimum", func(t *testing.T) {
-		err := ValidateMinLength("title", "hello", 3)
-		assert.NoError(t, err)
-	})
-
-	t.Run("value below minimum", func(t *testing.T) {
-		err := ValidateMinLength("title", "hi", 5)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "shorter than minimum length")
-		assert.Contains(t, err.Error(), "at least 5 characters")
-	})
-}
-
-func TestValidateInList(t *testing.T) {
-	allowedValues := []string{"open", "closed", "draft"}
-
-	t.Run("value in list", func(t *testing.T) {
-		err := ValidateInList("status", "open", allowedValues)
-		assert.NoError(t, err)
-	})
-
-	t.Run("value not in list", func(t *testing.T) {
-		err := ValidateInList("status", "invalid", allowedValues)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "not in allowed list")
-		assert.Contains(t, err.Error(), "open, closed, draft")
-	})
-}
-
-func TestValidatePositiveInt(t *testing.T) {
-	t.Run("positive integer", func(t *testing.T) {
-		err := ValidatePositiveInt("count", 5)
-		assert.NoError(t, err)
-	})
-
-	t.Run("zero fails", func(t *testing.T) {
-		err := ValidatePositiveInt("count", 0)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "must be a positive integer")
-	})
-
-	t.Run("negative fails", func(t *testing.T) {
-		err := ValidatePositiveInt("count", -1)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "must be a positive integer")
-	})
-}
-
-func TestValidateNonNegativeInt(t *testing.T) {
-	t.Run("positive integer", func(t *testing.T) {
-		err := ValidateNonNegativeInt("count", 5)
-		assert.NoError(t, err)
-	})
-
-	t.Run("zero is valid", func(t *testing.T) {
-		err := ValidateNonNegativeInt("count", 0)
-		assert.NoError(t, err)
-	})
-
-	t.Run("negative fails", func(t *testing.T) {
-		err := ValidateNonNegativeInt("count", -1)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "must be a non-negative integer")
-	})
-}
-
-// TestIsEmptyOrNil tests the isEmptyOrNil helper function
-func TestIsEmptyOrNil(t *testing.T) {
-	tests := []struct {
-		name     string
-		value    any
-		expected bool
-	}{
-		// Nil values
-		{"nil value", nil, true},
-
-		// String values
-		{"empty string", "", true},
-		{"whitespace string", "   ", true},
-		{"non-empty string", "hello", false},
-
-		// Integer values
-		{"zero int", 0, true},
-		{"positive int", 5, false},
-		{"negative int", -1, false},
-		{"zero int64", int64(0), true},
-		{"positive int64", int64(5), false},
-
-		// Unsigned integer values
-		{"zero uint", uint(0), true},
-		{"positive uint", uint(5), false},
-		{"zero uint64", uint64(0), true},
-		{"positive uint64", uint64(5), false},
-
-		// Float values
-		{"zero float32", float32(0), true},
-		{"positive float32", float32(5.5), false},
-		{"zero float64", float64(0), true},
-		{"positive float64", float64(5.5), false},
-
-		// Boolean values
-		{"false bool", false, true},
-		{"true bool", true, false},
-
-		// Slice values
-		{"empty slice", []any{}, true},
-		{"non-empty slice", []any{1, 2}, false},
-
-		// Map values
-		{"empty map", map[string]any{}, true},
-		{"non-empty map", map[string]any{"key": "value"}, false},
-
-		// Other types
-		{"struct value", struct{ field string }{"value"}, false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := isEmptyOrNil(tt.value)
-			assert.Equal(t, tt.expected, result, "isEmptyOrNil(%v) = %v, want %v", tt.value, result, tt.expected)
-		})
-	}
-}
-
-// TestGetMapFieldAsString tests the getMapFieldAsString helper function
-func TestGetMapFieldAsString(t *testing.T) {
-	tests := []struct {
-		name       string
-		m          map[string]any
-		key        string
-		defaultVal string
-		expected   string
-	}{
-		{
-			name:       "extract existing string",
-			m:          map[string]any{"title": "Test Title"},
-			key:        "title",
-			defaultVal: "",
-			expected:   "Test Title",
-		},
-		{
-			name:       "missing key returns default",
-			m:          map[string]any{"other": "value"},
-			key:        "title",
-			defaultVal: "default",
-			expected:   "default",
-		},
-		{
-			name:       "non-string value returns default",
-			m:          map[string]any{"title": 123},
-			key:        "title",
-			defaultVal: "default",
-			expected:   "default",
-		},
-		{
-			name:       "nil map returns default",
-			m:          nil,
-			key:        "title",
-			defaultVal: "default",
-			expected:   "default",
-		},
-		{
-			name:       "empty string value",
-			m:          map[string]any{"title": ""},
-			key:        "title",
-			defaultVal: "default",
-			expected:   "",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := getMapFieldAsString(tt.m, tt.key, tt.defaultVal)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
-}
-
-// TestGetMapFieldAsMap tests the getMapFieldAsMap helper function
-func TestGetMapFieldAsMap(t *testing.T) {
-	tests := []struct {
-		name     string
-		m        map[string]any
-		key      string
-		expected map[string]any
-	}{
-		{
-			name: "extract existing nested map",
-			m: map[string]any{
-				"network": map[string]any{
-					"allowed-domains": "example.com",
-				},
-			},
-			key:      "network",
-			expected: map[string]any{"allowed-domains": "example.com"},
-		},
-		{
-			name:     "missing key returns nil",
-			m:        map[string]any{"other": "value"},
-			key:      "network",
-			expected: nil,
-		},
-		{
-			name:     "non-map value returns nil",
-			m:        map[string]any{"network": "not a map"},
-			key:      "network",
-			expected: nil,
-		},
-		{
-			name:     "nil map returns nil",
-			m:        nil,
-			key:      "network",
-			expected: nil,
-		},
-		{
-			name:     "empty nested map",
-			m:        map[string]any{"network": map[string]any{}},
-			key:      "network",
-			expected: map[string]any{},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := getMapFieldAsMap(tt.m, tt.key)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
-}
-
-// TestGetMapFieldAsBool tests the getMapFieldAsBool helper function
-func TestGetMapFieldAsBool(t *testing.T) {
-	tests := []struct {
-		name       string
-		m          map[string]any
-		key        string
-		defaultVal bool
-		expected   bool
-	}{
-		{
-			name:       "extract true value",
-			m:          map[string]any{"enabled": true},
-			key:        "enabled",
-			defaultVal: false,
-			expected:   true,
-		},
-		{
-			name:       "extract false value",
-			m:          map[string]any{"enabled": false},
-			key:        "enabled",
-			defaultVal: true,
-			expected:   false,
-		},
-		{
-			name:       "missing key returns default",
-			m:          map[string]any{"other": true},
-			key:        "enabled",
-			defaultVal: true,
-			expected:   true,
-		},
-		{
-			name:       "non-bool value returns default",
-			m:          map[string]any{"enabled": "true"},
-			key:        "enabled",
-			defaultVal: false,
-			expected:   false,
-		},
-		{
-			name:       "nil map returns default",
-			m:          nil,
-			key:        "enabled",
-			defaultVal: true,
-			expected:   true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := getMapFieldAsBool(tt.m, tt.key, tt.defaultVal)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
-}
-
-// TestGetMapFieldAsInt tests the getMapFieldAsInt helper function
-func TestGetMapFieldAsInt(t *testing.T) {
-	tests := []struct {
-		name       string
-		m          map[string]any
-		key        string
-		defaultVal int
-		expected   int
-	}{
-		{
-			name:       "extract int value",
-			m:          map[string]any{"max-size": 100},
-			key:        "max-size",
-			defaultVal: 0,
-			expected:   100,
-		},
-		{
-			name:       "extract int64 value",
-			m:          map[string]any{"max-size": int64(200)},
-			key:        "max-size",
-			defaultVal: 0,
-			expected:   200,
-		},
-		{
-			name:       "extract float64 value",
-			m:          map[string]any{"max-size": float64(300)},
-			key:        "max-size",
-			defaultVal: 0,
-			expected:   300,
-		},
-		{
-			name:       "extract uint64 value",
-			m:          map[string]any{"max-size": uint64(400)},
-			key:        "max-size",
-			defaultVal: 0,
-			expected:   400,
-		},
-		{
-			name:       "missing key returns default",
-			m:          map[string]any{"other": 100},
-			key:        "max-size",
-			defaultVal: 50,
-			expected:   50,
-		},
-		{
-			name:       "non-numeric value returns default",
-			m:          map[string]any{"max-size": "100"},
-			key:        "max-size",
-			defaultVal: 50,
-			expected:   50,
-		},
-		{
-			name:       "nil map returns default",
-			m:          nil,
-			key:        "max-size",
-			defaultVal: 50,
-			expected:   50,
-		},
-		{
-			name:       "zero value",
-			m:          map[string]any{"max-size": 0},
-			key:        "max-size",
-			defaultVal: 100,
-			expected:   0,
-		},
-		{
-			name:       "negative value",
-			m:          map[string]any{"max-size": -10},
-			key:        "max-size",
-			defaultVal: 100,
-			expected:   -10,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := getMapFieldAsInt(tt.m, tt.key, tt.defaultVal)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
-}
-
-// TestDirExists tests the dirExists helper function
+// TestDirExists tests the fileutil.DirExists helper function
 func TestDirExists(t *testing.T) {
 	t.Run("empty path returns false", func(t *testing.T) {
-		result := dirExists("")
+		result := fileutil.DirExists("")
 		assert.False(t, result, "empty path should return false")
 	})
 
 	t.Run("non-existent path returns false", func(t *testing.T) {
-		result := dirExists("/nonexistent/path/to/directory")
+		result := fileutil.DirExists("/nonexistent/path/to/directory")
 		assert.False(t, result, "non-existent path should return false")
 	})
 
 	t.Run("file path returns false", func(t *testing.T) {
 		// validation_helpers.go should exist and be a file, not a directory
-		result := dirExists("validation_helpers.go")
+		result := fileutil.DirExists("validation_helpers.go")
 		assert.False(t, result, "file path should return false")
 	})
 
 	t.Run("directory path returns true", func(t *testing.T) {
 		// Current directory should exist
-		result := dirExists(".")
+		result := fileutil.DirExists(".")
 		assert.True(t, result, "current directory should return true")
 	})
 
 	t.Run("parent directory returns true", func(t *testing.T) {
 		// Parent directory should exist
-		result := dirExists("..")
+		result := fileutil.DirExists("..")
 		assert.True(t, result, "parent directory should return true")
 	})
+}
+
+// TestValidateMountStringFormat tests the shared mount format validation primitive.
+func TestValidateMountStringFormat(t *testing.T) {
+	tests := []struct {
+		name     string
+		mount    string
+		wantErr  bool
+		wantSrc  string
+		wantDest string
+		wantMode string
+		allEmpty bool // true when format error (all three return values are empty)
+	}{
+		{
+			name:     "valid ro mount",
+			mount:    "/host/data:/data:ro",
+			wantSrc:  "/host/data",
+			wantDest: "/data",
+			wantMode: "ro",
+		},
+		{
+			name:     "valid rw mount",
+			mount:    "/host/data:/data:rw",
+			wantSrc:  "/host/data",
+			wantDest: "/data",
+			wantMode: "rw",
+		},
+		{
+			name:     "too few parts — format error, all values empty",
+			mount:    "/host/path:/container/path",
+			wantErr:  true,
+			allEmpty: true,
+		},
+		{
+			name:     "too many parts — format error, all values empty",
+			mount:    "/host/path:/container/path:ro:extra",
+			wantErr:  true,
+			allEmpty: true,
+		},
+		{
+			name:     "invalid mode — source and dest returned, mode returned",
+			mount:    "/host/path:/container/path:xyz",
+			wantErr:  true,
+			wantSrc:  "/host/path",
+			wantDest: "/container/path",
+			wantMode: "xyz",
+		},
+		{
+			name:     "empty mode — source and dest returned, mode empty string",
+			mount:    "/host/path:/container/path:",
+			wantErr:  true,
+			wantSrc:  "/host/path",
+			wantDest: "/container/path",
+			wantMode: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src, dest, mode, err := validateMountStringFormat(tt.mount)
+
+			if tt.wantErr {
+				require.Error(t, err, "expected an error for mount %q", tt.mount)
+				if tt.allEmpty {
+					assert.Empty(t, src, "source should be empty on format error")
+					assert.Empty(t, dest, "dest should be empty on format error")
+					assert.Empty(t, mode, "mode should be empty on format error")
+				} else {
+					assert.Equal(t, tt.wantSrc, src, "source mismatch")
+					assert.Equal(t, tt.wantDest, dest, "dest mismatch")
+					assert.Equal(t, tt.wantMode, mode, "mode mismatch")
+				}
+			} else {
+				require.NoError(t, err, "unexpected error for mount %q", tt.mount)
+				assert.Equal(t, tt.wantSrc, src, "source mismatch")
+				assert.Equal(t, tt.wantDest, dest, "dest mismatch")
+				assert.Equal(t, tt.wantMode, mode, "mode mismatch")
+			}
+		})
+	}
+}
+
+// TestContainsTrigger tests the shared trigger detection helper.
+func TestContainsTrigger(t *testing.T) {
+	tests := []struct {
+		name        string
+		onSection   any
+		triggerName string
+		expected    bool
+	}{
+		// string form
+		{
+			name:        "string: matching trigger",
+			onSection:   "workflow_dispatch",
+			triggerName: "workflow_dispatch",
+			expected:    true,
+		},
+		{
+			name:        "string: non-matching trigger",
+			onSection:   "push",
+			triggerName: "workflow_dispatch",
+			expected:    false,
+		},
+		{
+			name:        "string: partial match does not count",
+			onSection:   "workflow_dispatch_extra",
+			triggerName: "workflow_dispatch",
+			expected:    false,
+		},
+		// []any form
+		{
+			name:        "slice: contains trigger",
+			onSection:   []any{"push", "workflow_dispatch"},
+			triggerName: "workflow_dispatch",
+			expected:    true,
+		},
+		{
+			name:        "slice: trigger absent",
+			onSection:   []any{"push", "pull_request"},
+			triggerName: "workflow_dispatch",
+			expected:    false,
+		},
+		{
+			name:        "slice: single element matching",
+			onSection:   []any{"workflow_call"},
+			triggerName: "workflow_call",
+			expected:    true,
+		},
+		{
+			name:        "slice: non-string element skipped",
+			onSection:   []any{42, "workflow_dispatch"},
+			triggerName: "workflow_dispatch",
+			expected:    true,
+		},
+		{
+			name:        "slice: empty slice",
+			onSection:   []any{},
+			triggerName: "workflow_dispatch",
+			expected:    false,
+		},
+		// map form
+		{
+			name:        "map: trigger key present",
+			onSection:   map[string]any{"workflow_dispatch": nil},
+			triggerName: "workflow_dispatch",
+			expected:    true,
+		},
+		{
+			name:        "map: trigger key present with value",
+			onSection:   map[string]any{"workflow_dispatch": map[string]any{"inputs": nil}},
+			triggerName: "workflow_dispatch",
+			expected:    true,
+		},
+		{
+			name:        "map: trigger key absent",
+			onSection:   map[string]any{"push": nil, "pull_request": nil},
+			triggerName: "workflow_dispatch",
+			expected:    false,
+		},
+		{
+			name:        "map: empty map",
+			onSection:   map[string]any{},
+			triggerName: "workflow_dispatch",
+			expected:    false,
+		},
+		// nil / unsupported types
+		{
+			name:        "nil onSection",
+			onSection:   nil,
+			triggerName: "workflow_dispatch",
+			expected:    false,
+		},
+		{
+			name:        "unsupported type",
+			onSection:   42,
+			triggerName: "workflow_dispatch",
+			expected:    false,
+		},
+		// workflow_call variant (ensures triggerName is respected)
+		{
+			name:        "string: workflow_call matching",
+			onSection:   "workflow_call",
+			triggerName: "workflow_call",
+			expected:    true,
+		},
+		{
+			name:        "string: workflow_dispatch does not match workflow_call",
+			onSection:   "workflow_dispatch",
+			triggerName: "workflow_call",
+			expected:    false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := containsTrigger(tt.onSection, tt.triggerName)
+			if result != tt.expected {
+				t.Errorf("containsTrigger(%v, %q) = %v, want %v", tt.onSection, tt.triggerName, result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestParseMountEntry(t *testing.T) {
+	tests := []struct {
+		name     string
+		mount    string
+		wantKind mountValidationKind
+		want     mountParts
+	}{
+		{
+			name:     "valid mount",
+			mount:    "/host/data:/data:ro",
+			wantKind: mountValidationOK,
+			want:     mountParts{source: "/host/data", dest: "/data", mode: "ro"},
+		},
+		{
+			name:     "format error",
+			mount:    "/host/data:/data",
+			wantKind: mountValidationFormatError,
+		},
+		{
+			name:     "mode error",
+			mount:    "/host/data:/data:nope",
+			wantKind: mountValidationModeError,
+			want:     mountParts{source: "/host/data", dest: "/data", mode: "nope"},
+		},
+		{
+			name:     "empty source",
+			mount:    ":/data:ro",
+			wantKind: mountValidationEmptySource,
+			want:     mountParts{source: "", dest: "/data", mode: "ro"},
+		},
+		{
+			name:     "empty destination",
+			mount:    "/host/data::ro",
+			wantKind: mountValidationEmptyDestination,
+			want:     mountParts{source: "/host/data", dest: "", mode: "ro"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, gotKind := parseMountEntry(tt.mount)
+			assert.Equal(t, tt.wantKind, gotKind, "mount kind for %q", tt.mount)
+			assert.Equal(t, tt.want, got, "mount parts for %q", tt.mount)
+		})
+	}
+}
+
+// TestPreprocessProtectedFilesField tests the preprocessProtectedFilesField helper.
+func TestPreprocessProtectedFilesField(t *testing.T) {
+	tests := []struct {
+		name          string
+		configData    map[string]any
+		wantExclude   []string
+		wantPFAfter   any  // expected value of configData["protected-files"] after preprocessing
+		wantPFPresent bool // whether configData["protected-files"] should exist after preprocessing
+	}{
+		{
+			name:          "string form passes through unchanged",
+			configData:    map[string]any{"protected-files": "blocked"},
+			wantExclude:   nil,
+			wantPFAfter:   "blocked",
+			wantPFPresent: true,
+		},
+		{
+			name:          "string form allowed passes through unchanged",
+			configData:    map[string]any{"protected-files": "allowed"},
+			wantExclude:   nil,
+			wantPFAfter:   "allowed",
+			wantPFPresent: true,
+		},
+		{
+			name: "object form with policy and exclude",
+			configData: map[string]any{
+				"protected-files": map[string]any{
+					"policy":  "fallback-to-issue",
+					"exclude": []any{"AGENTS.md", "CLAUDE.md"},
+				},
+			},
+			wantExclude:   []string{"AGENTS.md", "CLAUDE.md"},
+			wantPFAfter:   "fallback-to-issue",
+			wantPFPresent: true,
+		},
+		{
+			name: "object form with exclude only (no policy)",
+			configData: map[string]any{
+				"protected-files": map[string]any{
+					"exclude": []any{"AGENTS.md"},
+				},
+			},
+			wantExclude:   []string{"AGENTS.md"},
+			wantPFPresent: false, // key removed when no policy
+		},
+		{
+			name: "object form with empty policy string",
+			configData: map[string]any{
+				"protected-files": map[string]any{
+					"policy":  "",
+					"exclude": []any{"AGENTS.md"},
+				},
+			},
+			wantExclude:   []string{"AGENTS.md"},
+			wantPFPresent: false, // empty policy treated as absent
+		},
+		{
+			name:          "nil configData returns nil",
+			configData:    nil,
+			wantExclude:   nil,
+			wantPFPresent: false,
+		},
+		{
+			name:          "absent field returns nil",
+			configData:    map[string]any{"other": "value"},
+			wantExclude:   nil,
+			wantPFPresent: false,
+		},
+		{
+			name: "object form with empty exclude list",
+			configData: map[string]any{
+				"protected-files": map[string]any{
+					"policy":  "blocked",
+					"exclude": []any{},
+				},
+			},
+			wantExclude:   nil,
+			wantPFAfter:   "blocked",
+			wantPFPresent: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := preprocessProtectedFilesField(tt.configData, nil)
+			if len(tt.wantExclude) == 0 {
+				assert.Empty(t, got, "exclude list should be empty/nil")
+			} else {
+				assert.Equal(t, tt.wantExclude, got, "exclude list should match")
+			}
+
+			if tt.configData == nil {
+				return
+			}
+			pfVal, pfPresent := tt.configData["protected-files"]
+			assert.Equal(t, tt.wantPFPresent, pfPresent, "protected-files presence should match")
+			if tt.wantPFPresent {
+				assert.Equal(t, tt.wantPFAfter, pfVal, "protected-files value should match after preprocessing")
+			}
+		})
+	}
+}
+
+// TestValidateStringEnumField tests the validateStringEnumField helper.
+func TestValidateStringEnumField(t *testing.T) {
+	allowed := []string{"am", "bundle"}
+	tests := []struct {
+		name        string
+		configData  map[string]any
+		wantPresent bool
+		wantValue   any
+	}{
+		{
+			name:        "valid enum value is kept",
+			configData:  map[string]any{"patch-format": "am"},
+			wantPresent: true,
+			wantValue:   "am",
+		},
+		{
+			name:        "another valid enum value is kept",
+			configData:  map[string]any{"patch-format": "bundle"},
+			wantPresent: true,
+			wantValue:   "bundle",
+		},
+		{
+			name:        "invalid literal string is removed",
+			configData:  map[string]any{"patch-format": "invalid"},
+			wantPresent: false,
+		},
+		{
+			name:        "non-string value is removed",
+			configData:  map[string]any{"patch-format": 42},
+			wantPresent: false,
+		},
+		{
+			name:        "absent field is a no-op",
+			configData:  map[string]any{"other": "value"},
+			wantPresent: false,
+		},
+		{
+			name:        "nil configData is a no-op",
+			configData:  nil,
+			wantPresent: false,
+		},
+		{
+			name:        "GitHub Actions expression is passed through",
+			configData:  map[string]any{"patch-format": "${{ inputs.patch-format }}"},
+			wantPresent: true,
+			wantValue:   "${{ inputs.patch-format }}",
+		},
+		{
+			name:        "expression with spaces is passed through",
+			configData:  map[string]any{"patch-format": "${{ inputs.format || 'am' }}"},
+			wantPresent: true,
+			wantValue:   "${{ inputs.format || 'am' }}",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			validateStringEnumField(tt.configData, "patch-format", allowed, nil)
+			if tt.configData == nil {
+				return
+			}
+			val, present := tt.configData["patch-format"]
+			assert.Equal(t, tt.wantPresent, present, "field presence should match")
+			if tt.wantPresent {
+				assert.Equal(t, tt.wantValue, val, "field value should match")
+			}
+		})
+	}
+}
+
+// TestPreprocessProtectedFilesFieldWithExpression tests that GitHub Actions expressions
+// in the object-form policy field pass through the preprocessing step unchanged.
+func TestPreprocessProtectedFilesFieldWithExpression(t *testing.T) {
+	tests := []struct {
+		name          string
+		configData    map[string]any
+		wantExclude   []string
+		wantPFAfter   any
+		wantPFPresent bool
+	}{
+		{
+			name: "expression string form passes through unchanged",
+			configData: map[string]any{
+				"protected-files": "${{ inputs.protected-files-policy }}",
+			},
+			wantExclude:   nil,
+			wantPFAfter:   "${{ inputs.protected-files-policy }}",
+			wantPFPresent: true,
+		},
+		{
+			name: "object form with expression policy",
+			configData: map[string]any{
+				"protected-files": map[string]any{
+					"policy":  "${{ inputs.policy }}",
+					"exclude": []any{"AGENTS.md"},
+				},
+			},
+			wantExclude:   []string{"AGENTS.md"},
+			wantPFAfter:   "${{ inputs.policy }}",
+			wantPFPresent: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := preprocessProtectedFilesField(tt.configData, nil)
+			if len(tt.wantExclude) == 0 {
+				assert.Empty(t, got, "exclude list should be empty/nil")
+			} else {
+				assert.Equal(t, tt.wantExclude, got, "exclude list should match")
+			}
+
+			pfVal, pfPresent := tt.configData["protected-files"]
+			assert.Equal(t, tt.wantPFPresent, pfPresent, "protected-files presence should match")
+			if tt.wantPFPresent {
+				assert.Equal(t, tt.wantPFAfter, pfVal, "protected-files value should match after preprocessing")
+			}
+		})
+	}
 }

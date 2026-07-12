@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "fs";
 import path from "path";
+const { ERR_API, ERR_CONFIG, ERR_VALIDATION } = require("./error_codes.cjs");
 
 describe("parse_claude_log.cjs", () => {
   let mockCore, originalConsole, originalProcess;
@@ -407,7 +408,7 @@ describe("parse_claude_log.cjs", () => {
 
       expect(mockCore.summary.addRaw).toHaveBeenCalled();
       expect(mockCore.summary.write).toHaveBeenCalled();
-      expect(mockCore.setFailed).toHaveBeenCalledWith("MCP server(s) failed to launch: broken_server");
+      expect(mockCore.setFailed).toHaveBeenCalledWith(`${ERR_API}: MCP server(s) failed to launch: broken_server`);
     });
 
     it("should call setFailed when max-turns limit is hit", async () => {
@@ -421,7 +422,7 @@ describe("parse_claude_log.cjs", () => {
 
       expect(mockCore.summary.addRaw).toHaveBeenCalled();
       expect(mockCore.summary.write).toHaveBeenCalled();
-      expect(mockCore.setFailed).toHaveBeenCalledWith("Agent execution stopped: max-turns limit reached. The agent did not complete its task successfully.");
+      expect(mockCore.setFailed).toHaveBeenCalledWith(`${ERR_VALIDATION}: Agent execution stopped: max-turns limit reached. The agent did not complete its task successfully.`);
     });
 
     it("should handle missing log file", async () => {
@@ -436,6 +437,11 @@ describe("parse_claude_log.cjs", () => {
       await main();
       expect(mockCore.info).toHaveBeenCalledWith("No agent log file specified");
       expect(mockCore.setFailed).not.toHaveBeenCalled();
+    });
+
+    it("should fail when Claude log has no structured entries", async () => {
+      await runScript("this is not structured Claude JSON output");
+      expect(mockCore.setFailed).toHaveBeenCalledWith(`${ERR_CONFIG}: Claude execution failed: no structured log entries were produced. This usually indicates a startup or configuration error before tool execution.`);
     });
   });
 
@@ -610,6 +616,29 @@ describe("parse_claude_log.cjs", () => {
 
       // Should properly render the tool in initialization section
       expect(result.markdown).toContain("serena::ToolsSearch");
+    });
+
+    it("should render native thinking blocks with open circle icon and italic styling", () => {
+      const logWithThinking = JSON.stringify([
+        { type: "system", subtype: "init", session_id: "thinking-test", tools: ["Bash"], model: "claude-sonnet-4-20250514" },
+        {
+          type: "assistant",
+          message: {
+            content: [
+              { type: "thinking", thinking: "Let me reason through this problem step by step." },
+              { type: "text", text: "Here is my response." },
+            ],
+          },
+        },
+        { type: "result", num_turns: 1, usage: { input_tokens: 50, output_tokens: 20 } },
+      ]);
+      const result = parseClaudeLog(logWithThinking);
+
+      // Reasoning text should appear with open circle icon and italic markup
+      expect(result.markdown).toContain("◐");
+      expect(result.markdown).toContain("Let me reason through this problem step by step.");
+      // Regular text should appear without open circle
+      expect(result.markdown).toContain("Here is my response.");
     });
   });
 });

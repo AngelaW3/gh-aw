@@ -1,28 +1,39 @@
 ---
+private: true
+emoji: "🦁"
 description: Performs web searches using Brave search engine when invoked with /brave command in issues or PRs
 on:
   slash_command:
+    strategy: centralized
     name: brave
     events: [issue_comment]
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   issues: read
   pull-requests: read
-engine: copilot
+  copilot-requests: write
+engine:
+  id: copilot
+  copilot-sdk: true
 strict: true
 imports:
-  - shared/mood.md
   - shared/mcp/brave.md
+  - shared/otlp.md
 safe-outputs:
   add-comment:
     max: 1
   messages:
-    footer: "> 🦁 *Search results brought to you by [{workflow_name}]({run_url})*"
+    footer: "> 🦁 *Search results brought to you by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
     footer-workflow-recompile: "> 🔄 *Maintenance report by [{workflow_name}]({run_url}) for {repository}*"
-    run-started: "🔍 Brave Search activated! [{workflow_name}]({run_url}) is venturing into the web on this {event_type}..."
-    run-success: "🦁 Mission accomplished! [{workflow_name}]({run_url}) has returned with the findings. Knowledge acquired! 🏆"
-    run-failure: "🔍 Search interrupted! [{workflow_name}]({run_url}) {status}. The web remains unexplored..."
+    run-started: "🔍 [{workflow_name}]({run_url}) is searching the web on this {event_type}."
+    run-success: "✅ Research complete. [{workflow_name}]({run_url}) has returned with results."
+    run-failure: "❌ Search failed. [{workflow_name}]({run_url}) {status}. Unable to retrieve web sources."
 timeout-minutes: 10
+tools:
+  cli-proxy: true
+features:
+  gh-aw-detection: true
 ---
 
 # Brave Web Search Agent
@@ -41,7 +52,7 @@ When invoked with the `/brave` command in an issue or pull request comment, you 
 ## Current Context
 
 - **Repository**: ${{ github.repository }}
-- **Triggering Content**: "${{ needs.activation.outputs.text }}"
+- **Triggering Content**: "${{ steps.sanitized.outputs.text }}"
 - **Issue/PR Number**: ${{ github.event.issue.number || github.event.pull_request.number }}
 - **Triggered by**: @${{ github.actor }}
 
@@ -126,3 +137,5 @@ Your search summary should be formatted as a comment with:
 - **Attribution**: Always cite your sources with proper links
 
 Remember: Your goal is to provide valuable, actionable information from web searches that helps resolve the issue or improve the pull request.
+
+{{#runtime-import shared/noop-reminder.md}}

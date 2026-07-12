@@ -2,10 +2,11 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 const mockCore = { info: vi.fn(), warning: vi.fn() },
   mockGithub = { rest: { repos: { listCollaborators: vi.fn(), getCollaboratorPermissionLevel: vi.fn() }, users: { getByUsername: vi.fn() } } };
 ((global.core = mockCore), (global.github = mockGithub));
-const { extractMentions, isPayloadUserBot, getRecentCollaborators, checkUserPermission, resolveMentionsLazily } = require("./resolve_mentions.cjs");
+const { extractMentions, isPayloadUserBot, getRecentCollaborators, checkUserPermission, resolveMentionsLazily, resetMentionResolutionCaches } = require("./resolve_mentions.cjs");
 describe("resolve_mentions.cjs", () => {
   (beforeEach(() => {
     vi.clearAllMocks();
+    resetMentionResolutionCaches();
   }),
     describe("extractMentions", () => {
       (it("should extract single mention", () => {
@@ -35,6 +36,29 @@ describe("resolve_mentions.cjs", () => {
         it("should preserve original case", () => {
           const mentions = extractMentions("Hello @UserName");
           expect(mentions).toEqual(["UserName"]);
+        }),
+        it("should extract mentions with underscores", () => {
+          const mentions = extractMentions("Hello @user_name");
+          expect(mentions).toEqual(["user_name"]);
+        }),
+        it("should extract mentions with multiple underscores", () => {
+          const mentions = extractMentions("Hello @user_name_test");
+          expect(mentions).toEqual(["user_name_test"]);
+        }),
+        it("should extract mentions with underscores and hyphens", () => {
+          const mentions = extractMentions("Hello @user-name_test");
+          expect(mentions).toEqual(["user-name_test"]);
+        }),
+        it("should extract mentions with underscores at various positions", () => {
+          const mentions = extractMentions("@test_user @_invalid @user_ @valid_user_123");
+          // @_invalid: starts with underscore - not extracted (starts with non-alphanumeric)
+          // @user_: ends with underscore - extracted as "user" (underscore not at end)
+          // Other mentions are valid
+          expect(mentions).toEqual(["test_user", "user", "valid_user_123"]);
+        }),
+        it("should handle org/team mentions with underscores", () => {
+          const mentions = extractMentions("Hello @my_org/my_team");
+          expect(mentions).toEqual(["my_org/my_team"]);
         }));
     }),
     describe("isPayloadUserBot", () => {
@@ -134,6 +158,21 @@ describe("resolve_mentions.cjs", () => {
           (await resolveMentionsLazily("Hello @author1 @maintainer1", ["author1"], "owner", "repo", mockGithub, mockCore),
             expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Found 2 unique mentions")),
             expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Total allowed mentions")));
+        }),
+        it("should skip collaborator lookups when text has no mentions", async () => {
+          const result = await resolveMentionsLazily("Hello world", [], "owner", "repo", mockGithub, mockCore);
+          expect(result).toMatchObject({ allowedMentions: [], totalMentions: 0, resolvedCount: 0, limitExceeded: false });
+          expect(mockGithub.rest.repos.listCollaborators).not.toHaveBeenCalled();
+          expect(mockGithub.rest.users.getByUsername).not.toHaveBeenCalled();
+          expect(mockGithub.rest.repos.getCollaboratorPermissionLevel).not.toHaveBeenCalled();
+        }),
+        it("should reuse cached collaborator list across repeated resolution calls", async () => {
+          mockGithub.rest.repos.listCollaborators.mockResolvedValue({ data: [{ login: "maintainer1", type: "User", permissions: { maintain: true, admin: false, push: false } }] });
+
+          await resolveMentionsLazily("Hello @maintainer1", [], "owner", "repo", mockGithub, mockCore);
+          await resolveMentionsLazily("Hello @maintainer1", [], "owner", "repo", mockGithub, mockCore);
+
+          expect(mockGithub.rest.repos.listCollaborators).toHaveBeenCalledTimes(1);
         }));
     }));
 });

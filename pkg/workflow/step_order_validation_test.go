@@ -109,8 +109,8 @@ func TestIsPathScannedBySecretRedaction_ScannableFiles(t *testing.T) {
 			expected: true,
 		},
 		{
-			name:     "JSONL file in /opt/gh-aw/",
-			path:     "/opt/gh-aw/safeoutputs/outputs.jsonl",
+			name:     "JSONL file in ${RUNNER_TEMP}/gh-aw/",
+			path:     "${RUNNER_TEMP}/gh-aw/safeoutputs/outputs.jsonl",
 			expected: true,
 		},
 		{
@@ -126,6 +126,16 @@ func TestIsPathScannedBySecretRedaction_ScannableFiles(t *testing.T) {
 		{
 			name:     "Environment variable reference",
 			path:     "${{ env.GH_AW_SAFE_OUTPUTS }}",
+			expected: true,
+		},
+		{
+			name:     "Exclusion pattern (proxy-tls directory)",
+			path:     "!/tmp/gh-aw/proxy-logs/proxy-tls/",
+			expected: true,
+		},
+		{
+			name:     "Exclusion pattern (file outside /tmp/gh-aw/)",
+			path:     "!/some/other/path/file.key",
 			expected: true,
 		},
 	}
@@ -164,6 +174,18 @@ func TestIsPathScannedBySecretRedaction_UnscannableFiles(t *testing.T) {
 		{
 			name:     "Binary file in /tmp/gh-aw/",
 			path:     "/tmp/gh-aw/data.bin",
+			expected: false,
+		},
+		{
+			// Wildcard paths outside /tmp/gh-aw/ are rejected - engines must move files
+			// into /tmp/gh-aw/ via GetPreBundleSteps (e.g. gemini_engine.go)
+			name:     "Wildcard JSON under /tmp/ (not /tmp/gh-aw/)",
+			path:     "/tmp/gemini-client-error-*.json",
+			expected: false,
+		},
+		{
+			name:     "Wildcard log under /tmp/ (not /tmp/gh-aw/)",
+			path:     "/tmp/some-engine-*.log",
 			expected: false,
 		},
 	}

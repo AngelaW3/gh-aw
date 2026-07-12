@@ -22,11 +22,9 @@ func TestOutputPullRequestConfigParsing(t *testing.T) {
 on: push
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: read
   issues: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   create-pull-request:
@@ -89,14 +87,12 @@ func TestOutputPullRequestJobGeneration(t *testing.T) {
 on: push
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: read
   issues: read
 tools:
   github:
     allowed: [list_issues]
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   create-pull-request:
@@ -154,7 +150,7 @@ This workflow tests the create_pull_request job generation.
 		t.Error("Expected 'Download patch artifact' step in create_pull_request job")
 	}
 
-	if !strings.Contains(lockContentStr, "actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53") {
+	if !strings.Contains(lockContentStr, "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c") {
 		t.Error("Expected download-artifact action to be used in create_pull_request job")
 	}
 
@@ -167,7 +163,7 @@ This workflow tests the create_pull_request job generation.
 		t.Error("Expected 'Process Safe Outputs' (handler manager) step in safe_outputs job")
 	}
 
-	if !strings.Contains(lockContentStr, "uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd") {
+	if !strings.Contains(lockContentStr, "uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3") {
 		t.Error("Expected github-script action to be used in safe_outputs job")
 	}
 
@@ -197,14 +193,12 @@ func TestOutputPullRequestDraftFalse(t *testing.T) {
 on: push
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: read
   issues: read
 tools:
   github:
     allowed: [list_issues]
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   create-pull-request:
@@ -273,14 +267,12 @@ func TestOutputPullRequestDraftTrue(t *testing.T) {
 on: push
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: read
   issues: read
 tools:
   github:
     allowed: [list_issues]
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   create-pull-request:
@@ -339,6 +331,75 @@ This workflow tests the create_pull_request job generation with draft: true.
 	// t.Logf("Generated workflow content:\n%s", lockContentStr)
 }
 
+func TestOutputPullRequestDraftExpression(t *testing.T) {
+	// Create temporary directory for test files
+	tmpDir := testutil.TempDir(t, "output-pr-draft-expr-test")
+
+	// Test case with create-pull-request configuration with draft as an expression
+	testContent := `---
+on:
+  workflow_dispatch:
+    inputs:
+      draft-prs:
+        type: boolean
+        default: true
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+tools:
+  github:
+    allowed: [list_issues]
+engine: claude
+strict: false
+safe-outputs:
+  create-pull-request:
+    title-prefix: "[agent] "
+    labels: [automation]
+    draft: ${{ inputs.draft-prs }}
+---
+
+# Test Output Pull Request with Draft Expression
+
+This workflow tests the create_pull_request job generation with draft as an expression.
+`
+
+	testFile := filepath.Join(tmpDir, "test-output-pr-draft-expr.md")
+	if err := os.WriteFile(testFile, []byte(testContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+
+	// Compile the workflow
+	if err := compiler.CompileWorkflow(testFile); err != nil {
+		t.Fatalf("Unexpected error compiling workflow with draft expression: %v", err)
+	}
+
+	// Read the generated lock file
+	lockFile := stringutil.MarkdownToLockFile(testFile)
+	lockContent, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read generated lock file: %v", err)
+	}
+
+	lockContentStr := string(lockContent)
+
+	// Verify GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG is present and contains the draft expression
+	if !strings.Contains(lockContentStr, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+		t.Error("Expected handler manager config environment variable")
+	}
+
+	if !strings.Contains(lockContentStr, "draft") {
+		t.Error("Expected 'draft' field in handler manager config")
+	}
+
+	// The expression should be preserved in the handler config
+	if !strings.Contains(lockContentStr, "inputs.draft-prs") {
+		t.Error("Expected expression '${{ inputs.draft-prs }}' to be preserved in the handler config")
+	}
+}
+
 func TestCreatePullRequestIfNoChangesConfig(t *testing.T) {
 	// Create temporary directory for test files
 	tmpDir := testutil.TempDir(t, "create-pr-if-no-changes-test")
@@ -348,11 +409,9 @@ func TestCreatePullRequestIfNoChangesConfig(t *testing.T) {
 on: push
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: read
   issues: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   create-pull-request:
@@ -397,11 +456,9 @@ This workflow tests the create-pull-request if-no-changes configuration parsing.
 on: push
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: read
   issues: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 safe-outputs:
   create-pull-request:
@@ -454,7 +511,7 @@ This workflow tests the default if-no-changes behavior.
 }
 
 // TestCreatePullRequestPatchArtifactDownload verifies that when create-pull-request
-// is enabled, the safe_outputs job includes a step to download the aw.patch artifact
+// is enabled, the safe_outputs job includes a step to download the aw-*.patch artifact
 func TestCreatePullRequestPatchArtifactDownload(t *testing.T) {
 	// Create a temporary directory for the test
 	tmpDir := testutil.TempDir(t, "test-*")
@@ -471,7 +528,7 @@ safe-outputs:
 
 # Test Create Pull Request Patch Download
 
-This test verifies that the aw.patch artifact is downloaded in the safe_outputs job.
+This test verifies that the aw-*.patch artifact is downloaded in the safe_outputs job.
 `
 
 	// Write the test file
@@ -506,9 +563,9 @@ This test verifies that the aw.patch artifact is downloaded in the safe_outputs 
 		t.Errorf("Expected 'Download patch artifact' step in safe_outputs job when create-pull-request is enabled")
 	}
 
-	// Verify that patch is downloaded from unified agent-artifacts
-	if !strings.Contains(lockContentStr, "name: agent-artifacts") {
-		t.Errorf("Expected patch artifact to be downloaded from 'agent-artifacts'")
+	// Verify that patch is downloaded from unified agent artifact
+	if !strings.Contains(lockContentStr, "name: agent\n") {
+		t.Errorf("Expected patch artifact to be downloaded from unified 'agent' artifact")
 	}
 
 	if !strings.Contains(lockContentStr, "path: /tmp/gh-aw/") {
@@ -538,12 +595,10 @@ on:
   pull_request:
     types: [opened]
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+  pull-requests: read
   issues: read
 strict: false
-features:
-  dangerous-permissions-write: true
 safe-outputs:
   create-pull-request:
     title-prefix: "[bot] "
@@ -578,7 +633,7 @@ This test verifies that auto-merge configuration is properly handled.
 	}
 
 	// Verify auto-merge is set to true
-	if !workflowData.SafeOutputs.CreatePullRequests.AutoMerge {
+	if workflowData.SafeOutputs.CreatePullRequests.AutoMerge == nil || *workflowData.SafeOutputs.CreatePullRequests.AutoMerge != "true" {
 		t.Error("Expected auto-merge to be true")
 	}
 
@@ -604,5 +659,393 @@ This test verifies that auto-merge configuration is properly handled.
 	// Verify that the auto-merge configuration is in the handler config JSON
 	if !strings.Contains(lockContentStr, `"auto_merge":true`) {
 		t.Error("Expected auto_merge:true in handler config JSON")
+	}
+}
+
+func TestOutputPullRequestFallbackAsIssueFalse(t *testing.T) {
+	// Create temporary directory for test files
+	tmpDir := testutil.TempDir(t, "output-pr-fallback-false-test")
+
+	// Test case with create-pull-request configuration with fallback-as-issue: false
+	testContent := `---
+on: push
+permissions:
+  contents: read
+  pull-requests: read
+engine: claude
+strict: false
+safe-outputs:
+  create-pull-request:
+    title-prefix: "[test] "
+    fallback-as-issue: false
+  noop:
+    report-as-issue: false
+---
+
+# Test Output Pull Request Fallback False
+
+This workflow tests the create-pull-request with fallback-as-issue disabled.
+`
+
+	testFile := filepath.Join(tmpDir, "test-output-pr-fallback-false.md")
+	if err := os.WriteFile(testFile, []byte(testContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+
+	// Parse the workflow data
+	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	if err != nil {
+		t.Fatalf("Unexpected error parsing workflow with fallback-as-issue: false: %v", err)
+	}
+
+	// Verify that fallback-as-issue is parsed correctly
+	if workflowData.SafeOutputs == nil {
+		t.Fatal("Expected output configuration to be parsed")
+	}
+
+	if workflowData.SafeOutputs.CreatePullRequests == nil {
+		t.Fatal("Expected pull-request configuration to be parsed")
+	}
+
+	if workflowData.SafeOutputs.CreatePullRequests.FallbackAsIssue == nil {
+		t.Fatal("Expected fallback-as-issue to be set")
+	}
+
+	if *workflowData.SafeOutputs.CreatePullRequests.FallbackAsIssue {
+		t.Error("Expected fallback-as-issue to be false")
+	}
+
+	// Compile the workflow
+	if err := compiler.CompileWorkflow(testFile); err != nil {
+		t.Fatalf("Unexpected error compiling workflow with fallback-as-issue: false: %v", err)
+	}
+
+	// Read the generated lock file
+	lockFile := stringutil.MarkdownToLockFile(testFile)
+	lockContent, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read generated lock file: %v", err)
+	}
+
+	// Convert to string for easier testing
+	lockContentStr := string(lockContent)
+
+	// Find the safe_outputs job section in the lock file
+	safeOutputsJobSection := extractJobSection(lockContentStr, "safe_outputs")
+	if safeOutputsJobSection == "" {
+		t.Fatal("Could not find safe_outputs job in lock file")
+	}
+
+	// Verify permissions in safe_outputs job
+	if !strings.Contains(safeOutputsJobSection, "contents: write") {
+		t.Error("Expected contents: write permission in safe_outputs job")
+	}
+
+	if !strings.Contains(safeOutputsJobSection, "pull-requests: write") {
+		t.Error("Expected pull-requests: write permission in safe_outputs job")
+	}
+
+	// Verify handler config includes fallback_as_issue: false
+	if !strings.Contains(lockContentStr, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+		t.Error("Expected GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG environment variable")
+	}
+
+	if !strings.Contains(lockContentStr, `fallback_as_issue\":false`) {
+		t.Error("Expected fallback_as_issue:false in handler config JSON")
+	}
+}
+
+func TestOutputPullRequestSignedCommitsDisabled(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "output-pr-signed-commits-test")
+
+	testContent := `---
+on: push
+permissions:
+  contents: read
+  pull-requests: read
+engine: claude
+strict: false
+safe-outputs:
+  create-pull-request:
+    title-prefix: "[test] "
+    signed-commits: false
+  noop:
+    report-as-issue: false
+---
+
+# Test Output Pull Request Signed Commits Disabled
+`
+
+	testFile := filepath.Join(tmpDir, "test-output-pr-signed-commits.md")
+	if err := os.WriteFile(testFile, []byte(testContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	if err != nil {
+		t.Fatalf("Unexpected error parsing workflow with signed-commits: false: %v", err)
+	}
+	if workflowData.SafeOutputs == nil || workflowData.SafeOutputs.CreatePullRequests == nil {
+		t.Fatal("Expected create-pull-request configuration to be parsed")
+	}
+	if workflowData.SafeOutputs.CreatePullRequests.SignedCommits == nil {
+		t.Fatal("Expected signed-commits to be set")
+	}
+	if *workflowData.SafeOutputs.CreatePullRequests.SignedCommits {
+		t.Error("Expected signed-commits to be false")
+	}
+
+	if err := compiler.CompileWorkflow(testFile); err != nil {
+		t.Fatalf("Unexpected error compiling workflow with signed-commits: false: %v", err)
+	}
+
+	lockFile := stringutil.MarkdownToLockFile(testFile)
+	lockContent, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read generated lock file: %v", err)
+	}
+	if !strings.Contains(string(lockContent), `"signed_commits":false`) {
+		t.Error("Expected signed_commits:false in handler config JSON")
+	}
+}
+
+func TestOutputPullRequestFallbackAsIssueDefault(t *testing.T) {
+	// Create temporary directory for test files
+	tmpDir := testutil.TempDir(t, "output-pr-fallback-default-test")
+
+	// Test case with create-pull-request configuration without fallback-as-issue (should default to true)
+	testContent := `---
+on: push
+permissions:
+  contents: read
+  pull-requests: read
+engine: claude
+strict: false
+safe-outputs:
+  create-pull-request:
+    title-prefix: "[test] "
+---
+
+# Test Output Pull Request Fallback Default
+
+This workflow tests the create-pull-request with default fallback-as-issue behavior.
+`
+
+	testFile := filepath.Join(tmpDir, "test-output-pr-fallback-default.md")
+	if err := os.WriteFile(testFile, []byte(testContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+
+	// Parse the workflow data
+	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	if err != nil {
+		t.Fatalf("Unexpected error parsing workflow: %v", err)
+	}
+
+	// Verify that fallback-as-issue defaults to true (nil means default)
+	if workflowData.SafeOutputs == nil {
+		t.Fatal("Expected output configuration to be parsed")
+	}
+
+	if workflowData.SafeOutputs.CreatePullRequests == nil {
+		t.Fatal("Expected pull-request configuration to be parsed")
+	}
+
+	// When not specified, FallbackAsIssue should be nil (which means default to true)
+	if workflowData.SafeOutputs.CreatePullRequests.FallbackAsIssue != nil {
+		t.Logf("FallbackAsIssue is set to %v, expected nil for default", *workflowData.SafeOutputs.CreatePullRequests.FallbackAsIssue)
+	}
+
+	// Compile the workflow
+	if err := compiler.CompileWorkflow(testFile); err != nil {
+		t.Fatalf("Unexpected error compiling workflow: %v", err)
+	}
+
+	// Read the generated lock file
+	lockFile := stringutil.MarkdownToLockFile(testFile)
+	lockContent, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read generated lock file: %v", err)
+	}
+
+	// Convert to string for easier testing
+	lockContentStr := string(lockContent)
+
+	// Find the safe_outputs job section in the lock file
+	safeOutputsJobSection := extractJobSection(lockContentStr, "safe_outputs")
+	if safeOutputsJobSection == "" {
+		t.Fatal("Could not find safe_outputs job in lock file")
+	}
+
+	// Verify permissions in safe_outputs job include issues: write (default behavior)
+	if !strings.Contains(safeOutputsJobSection, "contents: write") {
+		t.Error("Expected contents: write permission in safe_outputs job")
+	}
+
+	if !strings.Contains(safeOutputsJobSection, "pull-requests: write") {
+		t.Error("Expected pull-requests: write permission in safe_outputs job")
+	}
+	if !strings.Contains(safeOutputsJobSection, "issues: write") {
+		t.Error("Expected issues: write permission in safe_outputs job when fallback-as-issue defaults to true")
+	}
+
+	// Verify handler config defaults fallback_as_issue to true (or omitted means default true)
+	if !strings.Contains(lockContentStr, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+		t.Error("Expected GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG environment variable")
+	}
+
+	// When not explicitly set, fallback_as_issue is omitted from JSON (defaults to true in handler)
+	// So we just verify it is NOT explicitly set to false
+	if strings.Contains(lockContentStr, `fallback_as_issue\":false`) {
+		t.Error("Did not expect fallback_as_issue:false in handler config JSON when using default")
+	}
+}
+
+func TestOutputPullRequestPreserveBranchName(t *testing.T) {
+	// Create temporary directory for test files
+	tmpDir := testutil.TempDir(t, "output-pr-preserve-branch-test")
+
+	// Test case with create-pull-request configuration with preserve-branch-name: true
+	testContent := `---
+on: push
+permissions:
+  contents: read
+  pull-requests: read
+engine: claude
+strict: false
+safe-outputs:
+  create-pull-request:
+    title-prefix: "[test] "
+    preserve-branch-name: true
+---
+
+# Test Output Pull Request Preserve Branch Name
+
+This workflow tests the create-pull-request with preserve-branch-name enabled.
+`
+
+	testFile := filepath.Join(tmpDir, "test-output-pr-preserve-branch.md")
+	if err := os.WriteFile(testFile, []byte(testContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+
+	// Parse the workflow data
+	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	if err != nil {
+		t.Fatalf("Unexpected error parsing workflow with preserve-branch-name: true: %v", err)
+	}
+
+	// Verify that preserve-branch-name is parsed correctly
+	if workflowData.SafeOutputs == nil {
+		t.Fatal("Expected output configuration to be parsed")
+	}
+
+	if workflowData.SafeOutputs.CreatePullRequests == nil {
+		t.Fatal("Expected pull-request configuration to be parsed")
+	}
+
+	if !workflowData.SafeOutputs.CreatePullRequests.PreserveBranchName {
+		t.Error("Expected preserve-branch-name to be true")
+	}
+
+	// Compile the workflow
+	if err := compiler.CompileWorkflow(testFile); err != nil {
+		t.Fatalf("Unexpected error compiling workflow with preserve-branch-name: true: %v", err)
+	}
+
+	// Read the generated lock file
+	lockFile := stringutil.MarkdownToLockFile(testFile)
+	lockContent, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read generated lock file: %v", err)
+	}
+
+	// Convert to string for easier testing
+	lockContentStr := string(lockContent)
+
+	// Verify GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG is present
+	if !strings.Contains(lockContentStr, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+		t.Error("Expected GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG environment variable")
+	}
+
+	// Verify preserve_branch_name is present in the handler config JSON
+	if !strings.Contains(lockContentStr, `preserve_branch_name\":true`) {
+		t.Error("Expected preserve_branch_name:true in handler config JSON")
+	}
+}
+
+func TestOutputPullRequestPreserveBranchNameDefault(t *testing.T) {
+	// Create temporary directory for test files
+	tmpDir := testutil.TempDir(t, "output-pr-preserve-branch-default-test")
+
+	// Test case with create-pull-request configuration without preserve-branch-name (default)
+	testContent := `---
+on: push
+permissions:
+  contents: read
+  pull-requests: read
+engine: claude
+strict: false
+safe-outputs:
+  create-pull-request:
+    title-prefix: "[test] "
+---
+
+# Test Output Pull Request Preserve Branch Name Default
+
+This workflow tests the create-pull-request without preserve-branch-name (default behavior).
+`
+
+	testFile := filepath.Join(tmpDir, "test-output-pr-preserve-branch-default.md")
+	if err := os.WriteFile(testFile, []byte(testContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+
+	// Parse the workflow data
+	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	if err != nil {
+		t.Fatalf("Unexpected error parsing workflow without preserve-branch-name: %v", err)
+	}
+
+	// Verify that preserve-branch-name defaults to false
+	if workflowData.SafeOutputs == nil {
+		t.Fatal("Expected output configuration to be parsed")
+	}
+
+	if workflowData.SafeOutputs.CreatePullRequests == nil {
+		t.Fatal("Expected pull-request configuration to be parsed")
+	}
+
+	if workflowData.SafeOutputs.CreatePullRequests.PreserveBranchName {
+		t.Error("Expected preserve-branch-name to default to false")
+	}
+
+	// Compile the workflow
+	if err := compiler.CompileWorkflow(testFile); err != nil {
+		t.Fatalf("Unexpected error compiling workflow without preserve-branch-name: %v", err)
+	}
+
+	// Read the generated lock file
+	lockFile := stringutil.MarkdownToLockFile(testFile)
+	lockContent, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read generated lock file: %v", err)
+	}
+
+	// Convert to string for easier testing
+	lockContentStr := string(lockContent)
+
+	// When not explicitly set, preserve_branch_name should NOT be in the config
+	if strings.Contains(lockContentStr, `preserve_branch_name`) {
+		t.Error("Did not expect preserve_branch_name in handler config JSON when using default")
 	}
 }

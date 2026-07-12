@@ -3,6 +3,7 @@
 package workflow
 
 import (
+	"maps"
 	"strings"
 	"testing"
 )
@@ -83,16 +84,14 @@ func TestApplyDefaultGitCommandsForSafeOutputs(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// Create a copy of input tools to avoid modifying test data
 			tools := make(map[string]any)
-			for k, v := range tt.tools {
-				tools[k] = v
-			}
+			maps.Copy(tools, tt.tools)
 
 			// Apply both default tool functions in sequence
 			tools = compiler.applyDefaultTools(tools, tt.safeOutputs, nil, nil)
 
 			// Extract cache-memory config
 			cacheMemoryConfig, _ := compiler.extractCacheMemoryConfigFromMap(tools)
-			result := engine.computeAllowedClaudeToolsString(tools, tt.safeOutputs, cacheMemoryConfig)
+			result := engine.computeAllowedClaudeToolsString(tools, tt.safeOutputs, cacheMemoryConfig, nil, nil)
 
 			// Parse the result string into individual tools
 			resultTools := []string{}
@@ -191,16 +190,14 @@ func TestAdditionalClaudeToolsForSafeOutputs(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// Create a copy of input tools to avoid modifying test data
 			tools := make(map[string]any)
-			for k, v := range tt.tools {
-				tools[k] = v
-			}
+			maps.Copy(tools, tt.tools)
 
 			// Apply both default tool functions in sequence
 			tools = compiler.applyDefaultTools(tools, tt.safeOutputs, nil, nil)
 
 			// Extract cache-memory config
 			cacheMemoryConfig, _ := compiler.extractCacheMemoryConfigFromMap(tools)
-			result := engine.computeAllowedClaudeToolsString(tools, tt.safeOutputs, cacheMemoryConfig)
+			result := engine.computeAllowedClaudeToolsString(tools, tt.safeOutputs, cacheMemoryConfig, nil, nil)
 
 			// Parse the result string into individual tools
 			resultTools := []string{}
@@ -209,14 +206,14 @@ func TestAdditionalClaudeToolsForSafeOutputs(t *testing.T) {
 			}
 
 			// Check if we have the expected editing tools
-			foundEditingTools := make(map[string]bool)
+			foundEditingTools := make(map[string]struct{})
 			hasWriteTool := false
 
 			for _, tool := range resultTools {
 				tool = strings.TrimSpace(tool)
 				for _, expectedTool := range expectedEditingTools {
 					if tool == expectedTool {
-						foundEditingTools[expectedTool] = true
+						foundEditingTools[expectedTool] = struct{}{}
 					}
 				}
 				if tool == expectedWriteTool {
@@ -234,7 +231,7 @@ func TestAdditionalClaudeToolsForSafeOutputs(t *testing.T) {
 				// Only check if we started with empty tools - if there were pre-existing tools, they should remain
 				if len(tt.tools) == 0 {
 					for _, tool := range expectedEditingTools {
-						if foundEditingTools[tool] {
+						if _, ok := foundEditingTools[tool]; ok {
 							t.Errorf("Unexpected editing tool %s found when not expected", tool)
 						}
 					}
@@ -244,7 +241,7 @@ func TestAdditionalClaudeToolsForSafeOutputs(t *testing.T) {
 
 			// Check that all expected editing tools are present (not including Write, which is handled separately)
 			for _, expectedTool := range expectedEditingTools {
-				if !foundEditingTools[expectedTool] {
+				if _, ok := foundEditingTools[expectedTool]; !ok {
 					t.Errorf("Expected editing tool %s to be present", expectedTool)
 				}
 			}

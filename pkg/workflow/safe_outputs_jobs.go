@@ -31,16 +31,16 @@ type SafeOutputJobConfig struct {
 	ScriptName string
 
 	// Job configuration
-	Permissions     *Permissions      // Job permissions
-	Outputs         map[string]string // Job outputs
-	Condition       ConditionNode     // Job condition (if clause)
-	Needs           []string          // Job dependencies
-	PreSteps        []string          // Optional steps to run before the GitHub Script step
-	PostSteps       []string          // Optional steps to run after the GitHub Script step
-	Token           string            // GitHub token for this output type
-	UseCopilotToken bool              // Whether to use Copilot token preference chain
-	UseAgentToken   bool              // Whether to use agent token preference chain (config token > GH_AW_AGENT_TOKEN)
-	TargetRepoSlug  string            // Target repository for cross-repo operations
+	Permissions                *Permissions      // Job permissions
+	Outputs                    map[string]string // Job outputs
+	Condition                  ConditionNode     // Job condition (if clause)
+	Needs                      []string          // Job dependencies
+	PreSteps                   []string          // Optional steps to run before the GitHub Script step
+	PostSteps                  []string          // Optional steps to run after the GitHub Script step
+	Token                      string            // GitHub token for this output type
+	UseCopilotRequestsToken    bool              // Whether to use Copilot token preference chain
+	UseCopilotCodingAgentToken bool              // Whether to use agent token preference chain (config token > GH_AW_AGENT_TOKEN)
+	TargetRepoSlug             string            // Target repository for cross-repo operations
 }
 
 // buildSafeOutputJob creates a safe output job with common scaffolding
@@ -53,16 +53,29 @@ func (c *Compiler) buildSafeOutputJob(data *WorkflowData, config SafeOutputJobCo
 	safeOutputsJobsLog.Printf("Building safe output job: %s (actionMode=%s)", config.JobName, c.actionMode)
 	var steps []string
 
-	// Add GitHub App token minting step if app is configured
-	if data.SafeOutputs != nil && data.SafeOutputs.App != nil {
-		safeOutputsJobsLog.Print("Adding GitHub App token minting step with auto-computed permissions")
-		steps = append(steps, c.buildGitHubAppTokenMintStep(data.SafeOutputs.App, config.Permissions)...)
-	}
-
 	// Add pre-steps if provided (e.g., checkout, git config for create-pull-request)
 	if len(config.PreSteps) > 0 {
 		safeOutputsJobsLog.Printf("Adding %d pre-steps to job", len(config.PreSteps))
 		steps = append(steps, config.PreSteps...)
+	}
+
+	// Add GitHub App token minting step if app is configured.
+	// This must run after setup/pre-steps so dynamic credentials can be prepared first.
+	if data.SafeOutputs != nil && data.SafeOutputs.GitHubApp != nil {
+		safeOutputsJobsLog.Print("Adding GitHub App token minting step with auto-computed permissions")
+		// For workflow_call relay workflows, scope the token to the platform repo name only
+		// (not the full slug) because actions/create-github-app-token expects repo names
+		// without the owner prefix when `owner` is also set.
+		var appTokenFallbackRepo string
+		if hasWorkflowCallTrigger(data.On) {
+			appTokenFallbackRepo = "${{ needs.activation.outputs.target_repo_name }}"
+		}
+		steps = append(steps, c.buildGitHubAppTokenMintStepForRepository(
+			data.SafeOutputs.GitHubApp,
+			config.Permissions,
+			appTokenFallbackRepo,
+			inferSingleCheckoutRepositoryForGitHubAppOwner(data),
+		)...)
 	}
 
 	// Build the step based on action mode
@@ -71,14 +84,14 @@ func (c *Compiler) buildSafeOutputJob(data *WorkflowData, config SafeOutputJobCo
 		// Use custom action mode (dev or release) if enabled and script name is provided
 		safeOutputsJobsLog.Printf("Using custom action mode (%s) for script: %s", c.actionMode, config.ScriptName)
 		scriptSteps = c.buildCustomActionStep(data, GitHubScriptStepConfig{
-			StepName:        config.StepName,
-			StepID:          config.StepID,
-			MainJobName:     config.MainJobName,
-			CustomEnvVars:   config.CustomEnvVars,
-			Script:          config.Script,
-			Token:           config.Token,
-			UseCopilotToken: config.UseCopilotToken,
-			UseAgentToken:   config.UseAgentToken,
+			StepName:                   config.StepName,
+			StepID:                     config.StepID,
+			MainJobName:                config.MainJobName,
+			CustomEnvVars:              config.CustomEnvVars,
+			Script:                     config.Script,
+			CustomToken:                config.Token,
+			UseCopilotRequestsToken:    config.UseCopilotRequestsToken,
+			UseCopilotCodingAgentToken: config.UseCopilotCodingAgentToken,
 		}, config.ScriptName)
 	} else {
 		// Use inline mode (default behavior)
@@ -91,15 +104,15 @@ func (c *Compiler) buildSafeOutputJob(data *WorkflowData, config SafeOutputJobCo
 			safeOutputsJobsLog.Printf("Using inline mode (actions/github-script)")
 		}
 		scriptSteps = c.buildGitHubScriptStep(data, GitHubScriptStepConfig{
-			StepName:        config.StepName,
-			StepID:          config.StepID,
-			MainJobName:     config.MainJobName,
-			CustomEnvVars:   config.CustomEnvVars,
-			Script:          config.Script,
-			ScriptFile:      scriptFile,
-			Token:           config.Token,
-			UseCopilotToken: config.UseCopilotToken,
-			UseAgentToken:   config.UseAgentToken,
+			StepName:                   config.StepName,
+			StepID:                     config.StepID,
+			MainJobName:                config.MainJobName,
+			CustomEnvVars:              config.CustomEnvVars,
+			Script:                     config.Script,
+			ScriptFile:                 scriptFile,
+			CustomToken:                config.Token,
+			UseCopilotRequestsToken:    config.UseCopilotRequestsToken,
+			UseCopilotCodingAgentToken: config.UseCopilotCodingAgentToken,
 		})
 	}
 	steps = append(steps, scriptSteps...)
@@ -107,12 +120,6 @@ func (c *Compiler) buildSafeOutputJob(data *WorkflowData, config SafeOutputJobCo
 	// Add post-steps if provided (e.g., assignees, reviewers)
 	if len(config.PostSteps) > 0 {
 		steps = append(steps, config.PostSteps...)
-	}
-
-	// Add GitHub App token invalidation step if app is configured
-	if data.SafeOutputs != nil && data.SafeOutputs.App != nil {
-		safeOutputsJobsLog.Print("Adding GitHub App token invalidation step")
-		steps = append(steps, c.buildGitHubAppTokenInvalidationStep()...)
 	}
 
 	// Determine job condition
@@ -132,8 +139,9 @@ func (c *Compiler) buildSafeOutputJob(data *WorkflowData, config SafeOutputJobCo
 	// Create the job with standard configuration
 	job := &Job{
 		Name:           config.JobName,
-		If:             jobCondition.Render(),
-		RunsOn:         c.formatSafeOutputsRunsOn(data.SafeOutputs),
+		If:             RenderCondition(jobCondition),
+		RunsOn:         c.formatFrameworkJobRunsOn(data),
+		Environment:    c.indentYAMLLines(resolveSafeOutputsEnvironment(data), "    "),
 		Permissions:    config.Permissions.RenderToYAML(),
 		TimeoutMinutes: 10, // 10-minute timeout as required for all safe output jobs
 		Steps:          steps,

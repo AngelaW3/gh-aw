@@ -50,9 +50,9 @@ const mockCore = {
             const result = sanitizeContentFunction("Check `@user` in code and @realuser outside");
             (expect(result).toContain("`@user`"), expect(result).toContain("`@realuser`"));
           }),
-          it("should neutralize bot trigger phrases", () => {
-            const result = sanitizeContentFunction("This fixes #123 and closes #456. Also resolves #789");
-            (expect(result).toContain("`fixes #123`"), expect(result).toContain("`closes #456`"), expect(result).toContain("`resolves #789`"));
+          it("should neutralize bot trigger phrases when count exceeds threshold", () => {
+            const result = sanitizeContentFunction("fixes #1 closes #2 resolves #3 fixes #4 closes #5 resolves #6 fixes #7 closes #8 resolves #9 fixes #10 closes #11");
+            (expect(result).not.toContain("`fixes #1`"), expect(result).not.toContain("`resolves #3`"), expect(result).toContain("`closes #11`"));
           }),
           it("should remove control characters except newlines and tabs", () => {
             const result = sanitizeContentFunction("Hello\0world\f\nNext line\tbad");
@@ -64,15 +64,15 @@ const mockCore = {
           }),
           it("should handle self-closing XML tags without whitespace", () => {
             const result = sanitizeContentFunction('Self-closing: <br/> <img src="test.jpg"/> <meta charset="utf-8"/>');
-            (expect(result).toContain("<br/>"), expect(result).toContain('(img src="test.jpg"/)'), expect(result).toContain('(meta charset="utf-8"/)'));
+            (expect(result).toContain("<br/>"), expect(result).toContain('<img src="test.jpg"/>'), expect(result).toContain('(meta charset="utf-8"/)'));
           }),
           it("should handle self-closing XML tags with whitespace", () => {
             const result = sanitizeContentFunction('With spaces: <br /> <img src="test.jpg" /> <meta charset="utf-8" />');
-            (expect(result).toContain("<br />"), expect(result).toContain('(img src="test.jpg" /)'), expect(result).toContain('(meta charset="utf-8" /)'));
+            (expect(result).toContain("<br />"), expect(result).toContain('<img src="test.jpg" />'), expect(result).toContain('(meta charset="utf-8" /)'));
           }),
           it("should handle XML tags with various whitespace patterns", () => {
             const result = sanitizeContentFunction('Various: <div\tclass="test">content</div> <span\n  id="test">text</span>');
-            (expect(result).toContain('(div\tclass="test")content(/div)'), expect(result).toContain('(span\n  id="test")text(/span)'));
+            (expect(result).toContain('(div\tclass="test")content(/div)'), expect(result).toContain('<span\n  id="test">text</span>'));
           }),
           it("should preserve non-XML uses of < and > characters", () => {
             const result = sanitizeContentFunction("Math: x < y, array[5] > 3, and <div>content</div>");
@@ -169,7 +169,7 @@ const mockCore = {
                 "\n# Issue Report by @user\n\nThis fixes #123 and has links:\n- HTTP: http://bad.com (should be blocked)\n- HTTPS: https://github.com/repo (should be preserved)\n- JavaScript: javascript:alert('xss') (should be blocked)\n\n<script>alert(\"xss\")<\/script>\n\nSpecial chars: \0 & \"quotes\" 'apostrophes'\n      ".trim(),
               result = sanitizeContentFunction(input);
             (expect(result).toContain("`@user`"),
-              expect(result).toContain("`fixes #123`"),
+              expect(result).toContain("fixes #123"),
               expect(result).toContain("(redacted)"),
               expect(result).toContain("https://github.com/repo"),
               expect(result).not.toContain("http://bad.com"),
@@ -207,9 +207,9 @@ const mockCore = {
             const result = sanitizeContentFunction("Code: `@user.method()` and normal @user mention");
             (expect(result).toContain("`@user.method()`"), expect(result).toContain("`@user`"));
           }),
-          it("should handle various bot trigger phrase formats", () => {
-            const result = sanitizeContentFunction("Fix #123, close #abc, FIXES #XYZ, resolves #456, fixes    #789");
-            (expect(result).toContain("`Fix #123`"), expect(result).toContain("`close #abc`"), expect(result).toContain("`FIXES #XYZ`"), expect(result).toContain("`resolves #456`"), expect(result).toContain("`fixes #789`"));
+          it("should handle various bot trigger phrase formats when count exceeds threshold", () => {
+            const result = sanitizeContentFunction("Fix #1, close #2, FIXES #3, resolves #4, fixes #5, close #6, fixes #7, closes #8, resolves #9, fix #10, close #11");
+            (expect(result).not.toContain("`Fix #1`"), expect(result).not.toContain("`close #2`"), expect(result).not.toContain("`resolves #4`"), expect(result).toContain("`close #11`"));
           }),
           it("should handle edge cases in protocol filtering", () => {
             const result = sanitizeContentFunction(
@@ -317,8 +317,13 @@ const mockCore = {
       }),
       describe("main function", () => {
         (beforeEach(() => {
+          const testDir = "/tmp/gh-aw";
           const testFile = "/tmp/gh-aw/test-output.txt";
-          (fs.existsSync(testFile) && fs.unlinkSync(testFile), (global.fs = fs));
+          if (!fs.existsSync(testDir)) {
+            fs.mkdirSync(testDir, { recursive: true });
+          }
+          fs.existsSync(testFile) && fs.unlinkSync(testFile);
+          global.fs = fs;
         }),
           afterEach(() => {
             delete global.fs;
@@ -355,7 +360,7 @@ const mockCore = {
             expect(outputCall).toBeDefined();
             const sanitizedOutput = outputCall[1];
             (expect(sanitizedOutput).toContain("`@user`"),
-              expect(sanitizedOutput).toContain("`fixes #123`"),
+              expect(sanitizedOutput).toContain("fixes #123"),
               expect(sanitizedOutput).toContain("/redacted"),
               expect(sanitizedOutput).toContain("https://github.com/repo"),
               fs.unlinkSync(testFile));
@@ -425,34 +430,34 @@ const mockCore = {
           (vi.clearAllMocks(), fs.existsSync("/tmp/gh-aw") || fs.mkdirSync("/tmp/gh-aw", { recursive: !0 }));
         }),
           it("should neutralize command at the start of text", async () => {
-            process.env.GH_AW_COMMAND = "test-bot";
+            process.env.GH_AW_COMMANDS = JSON.stringify(["test-bot"]);
             const content = "/test-bot please analyze this code",
               testFile = "/tmp/gh-aw/test-command-start.txt";
             (fs.writeFileSync(testFile, content), (process.env.GH_AW_SAFE_OUTPUTS = testFile), await eval(`(async () => { ${sanitizeScript}; await main(); })()`));
             const outputCall = mockCore.setOutput.mock.calls.find(call => "output" === call[0]);
             expect(outputCall).toBeDefined();
             const result = outputCall[1];
-            (expect(result).toContain("`/test-bot`"), expect(result).not.toMatch(/^\/test-bot/), fs.unlinkSync(testFile), delete process.env.GH_AW_COMMAND);
+            (expect(result).toContain("`/test-bot`"), expect(result).not.toMatch(/^\/test-bot/), fs.unlinkSync(testFile), delete process.env.GH_AW_COMMANDS);
           }),
           it("should not neutralize command when it appears later in text", async () => {
-            process.env.GH_AW_COMMAND = "helper";
+            process.env.GH_AW_COMMANDS = JSON.stringify(["helper"]);
             const content = "I need help from /helper please",
               testFile = "/tmp/gh-aw/test-command-middle.txt";
             (fs.writeFileSync(testFile, content), (process.env.GH_AW_SAFE_OUTPUTS = testFile), await eval(`(async () => { ${sanitizeScript}; await main(); })()`));
             const outputCall = mockCore.setOutput.mock.calls.find(call => "output" === call[0]);
             expect(outputCall).toBeDefined();
             const result = outputCall[1];
-            (expect(result).toContain("/helper"), expect(result).toContain("I need help from /helper please"), fs.unlinkSync(testFile), delete process.env.GH_AW_COMMAND);
+            (expect(result).toContain("/helper"), expect(result).toContain("I need help from /helper please"), fs.unlinkSync(testFile), delete process.env.GH_AW_COMMANDS);
           }),
           it("should handle command at start with leading whitespace", async () => {
-            process.env.GH_AW_COMMAND = "review-bot";
+            process.env.GH_AW_COMMANDS = JSON.stringify(["review-bot"]);
             const content = "  \n/review-bot analyze this PR",
               testFile = "/tmp/gh-aw/test-command-whitespace.txt";
             (fs.writeFileSync(testFile, content), (process.env.GH_AW_SAFE_OUTPUTS = testFile), await eval(`(async () => { ${sanitizeScript}; await main(); })()`));
             const outputCall = mockCore.setOutput.mock.calls.find(call => "output" === call[0]);
             expect(outputCall).toBeDefined();
             const result = outputCall[1];
-            (expect(result).toContain("`/review-bot`"), fs.unlinkSync(testFile), delete process.env.GH_AW_COMMAND);
+            (expect(result).toContain("`/review-bot`"), fs.unlinkSync(testFile), delete process.env.GH_AW_COMMANDS);
           }),
           it("should not modify text when no command is configured", async () => {
             const content = "/some-bot do something",
@@ -464,24 +469,24 @@ const mockCore = {
             (expect(result).toContain("/some-bot"), fs.unlinkSync(testFile));
           }),
           it("should handle special characters in command name", async () => {
-            process.env.GH_AW_COMMAND = "test-bot_v2";
+            process.env.GH_AW_COMMANDS = JSON.stringify(["test-bot_v2"]);
             const content = "/test-bot_v2 execute task",
               testFile = "/tmp/gh-aw/test-special-chars.txt";
             (fs.writeFileSync(testFile, content), (process.env.GH_AW_SAFE_OUTPUTS = testFile), await eval(`(async () => { ${sanitizeScript}; await main(); })()`));
             const outputCall = mockCore.setOutput.mock.calls.find(call => "output" === call[0]);
             expect(outputCall).toBeDefined();
             const result = outputCall[1];
-            (expect(result).toContain("`/test-bot_v2`"), fs.unlinkSync(testFile), delete process.env.GH_AW_COMMAND);
+            (expect(result).toContain("`/test-bot_v2`"), fs.unlinkSync(testFile), delete process.env.GH_AW_COMMANDS);
           }),
           it("should combine command neutralization with other sanitizations", async () => {
-            process.env.GH_AW_COMMAND = "analyze-bot";
+            process.env.GH_AW_COMMANDS = JSON.stringify(["analyze-bot"]);
             const content = "/analyze-bot check @user for https://evil.com issues",
               testFile = "/tmp/gh-aw/test-combined.txt";
             (fs.writeFileSync(testFile, content), (process.env.GH_AW_SAFE_OUTPUTS = testFile), await eval(`(async () => { ${sanitizeScript}; await main(); })()`));
             const outputCall = mockCore.setOutput.mock.calls.find(call => "output" === call[0]);
             expect(outputCall).toBeDefined();
             const result = outputCall[1];
-            (expect(result).toContain("`/analyze-bot`"), expect(result).toContain("`@user`"), expect(result).toContain("/redacted"), fs.unlinkSync(testFile), delete process.env.GH_AW_COMMAND);
+            (expect(result).toContain("`/analyze-bot`"), expect(result).toContain("`@user`"), expect(result).toContain("/redacted"), fs.unlinkSync(testFile), delete process.env.GH_AW_COMMANDS);
           }));
       }),
       describe("URL Redaction Logging", () => {

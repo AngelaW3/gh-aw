@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/stringutil"
 
 	"github.com/github/gh-aw/pkg/testutil"
@@ -31,10 +32,8 @@ func TestGitHubRemoteModeConfiguration(t *testing.T) {
 			frontmatter: `---
 on: issues
 permissions:
-  issues: write
+  issues: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 tools:
   github:
@@ -51,10 +50,8 @@ tools:
 			frontmatter: `---
 on: issues
 permissions:
-  issues: write
+  issues: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 tools:
   github:
@@ -91,10 +88,8 @@ tools:
 			frontmatter: `---
 on: issues
 permissions:
-  issues: write
+  issues: read
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 tools:
   github:
@@ -110,10 +105,8 @@ tools:
 			frontmatter: `---
 on: issues
 permissions:
-  issues: write
+  issues: read
 engine: copilot
-features:
-  dangerous-permissions-write: true
 strict: false
 tools:
   github:
@@ -149,19 +142,16 @@ tools:
 			frontmatter: `---
 on: issues
 permissions:
-  issues: write
+  issues: read
 engine: codex
-features:
-  dangerous-permissions-write: true
 strict: false
 tools:
   github:
     mode: remote
-    read-only: false
     toolsets: [issues]
 ---`,
 			expectedType:  "remote",
-			expectedURL:   "https://api.githubcopilot.com/mcp/",
+			expectedURL:   "https://api.githubcopilot.com/mcp-readonly/",
 			expectedToken: "${{ secrets.GH_AW_GITHUB_MCP_SERVER_TOKEN || secrets.GH_AW_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}",
 			engineType:    "codex",
 		},
@@ -170,20 +160,17 @@ tools:
 			frontmatter: `---
 on: issues
 permissions:
-  issues: write
+  issues: read
 engine: codex
-features:
-  dangerous-permissions-write: true
 strict: false
 tools:
   github:
     mode: remote
-    read-only: false
     github-token: "${{ secrets.CUSTOM_PAT }}"
     toolsets: [issues]
 ---`,
 			expectedType:  "remote",
-			expectedURL:   "https://api.githubcopilot.com/mcp/",
+			expectedURL:   "https://api.githubcopilot.com/mcp-readonly/",
 			expectedToken: "${{ secrets.CUSTOM_PAT }}",
 			engineType:    "codex",
 		},
@@ -252,10 +239,8 @@ This is a test workflow for GitHub remote mode configuration.
 					}
 					// For read-only mode, the endpoint URL should include /mcp-readonly/
 					// No need to check for X-MCP-Readonly header since we use the endpoint URL
-					// Should NOT contain old-style type = "http"
-					if strings.Contains(lockContent, `type = "http"`) {
-						t.Errorf("Expected no 'type = \"http\"' (old format) but found it in:\n%s", lockContent)
-					}
+					// NOTE: We do not check for absence of type = "http" here because the safe-outputs
+					// MCP server also uses HTTP transport, causing false positives on whole-file scans.
 					// Should NOT contain Docker configuration
 					if strings.Contains(lockContent, `command = "docker"`) {
 						t.Errorf("Expected no Docker command but found it in:\n%s", lockContent)
@@ -270,10 +255,10 @@ This is a test workflow for GitHub remote mode configuration.
 					}
 					// For Copilot engine, check for new ${} syntax
 					if tt.engineType == "copilot" {
-						if !strings.Contains(lockContent, `"Authorization": "Bearer \${GITHUB_PERSONAL_ACCESS_TOKEN}"`) {
+						if !strings.Contains(lockContent, `"Authorization": "Bearer \\${GITHUB_PERSONAL_ACCESS_TOKEN}"`) {
 							t.Errorf("Expected Authorization header with ${GITHUB_PERSONAL_ACCESS_TOKEN} syntax but didn't find it in:\n%s", lockContent)
 						}
-						if !strings.Contains(lockContent, `"GITHUB_PERSONAL_ACCESS_TOKEN": "\${GITHUB_MCP_SERVER_TOKEN}"`) {
+						if !strings.Contains(lockContent, `"GITHUB_PERSONAL_ACCESS_TOKEN": "\\${GITHUB_MCP_SERVER_TOKEN}"`) {
 							t.Errorf("Expected env section with GITHUB_PERSONAL_ACCESS_TOKEN passthrough but didn't find it in:\n%s", lockContent)
 						}
 					} else {
@@ -317,22 +302,11 @@ This is a test workflow for GitHub remote mode configuration.
 						t.Errorf("Expected container field but didn't find it in:\n%s", lockContent)
 					}
 				}
-				if !strings.Contains(lockContent, `ghcr.io/github/github-mcp-server:v0.30.3`) {
+				if !strings.Contains(lockContent, "ghcr.io/github/github-mcp-server:"+string(constants.DefaultGitHubMCPServerVersion)) {
 					t.Errorf("Expected Docker image but didn't find it in:\n%s", lockContent)
 				}
-				// Should NOT contain HTTP type
-				if tt.engineType == "codex" {
-					if strings.Contains(lockContent, `type = "http"`) {
-						t.Errorf("Expected no HTTP type but found it in:\n%s", lockContent)
-					}
-					if strings.Contains(lockContent, `experimental_use_rmcp_client`) {
-						t.Errorf("Expected no experimental_use_rmcp_client flag but found it in:\n%s", lockContent)
-					}
-				} else {
-					if strings.Contains(lockContent, `"type": "http"`) {
-						t.Errorf("Expected no HTTP type but found it in:\n%s", lockContent)
-					}
-				}
+				// NOTE: We do not check for absence of HTTP type here because the safe-outputs
+				// MCP server also uses HTTP transport, causing false positives on whole-file scans.
 			}
 		})
 	}
@@ -359,6 +333,43 @@ func TestGitHubRemoteModeHelperFunctions(t *testing.T) {
 		githubType := getGitHubType(githubTool)
 		if githubType != "local" {
 			t.Errorf("Expected default mode 'local', got '%s'", githubType)
+		}
+	})
+
+	t.Run("getGitHubType normalizes explicit type", func(t *testing.T) {
+		githubTool := map[string]any{
+			"type":    " Remote ",
+			"allowed": []string{"list_issues"},
+		}
+
+		githubType := getGitHubType(githubTool)
+		if githubType != "remote" {
+			t.Errorf("Expected normalized type 'remote', got '%s'", githubType)
+		}
+	})
+
+	t.Run("getGitHubType normalizes explicit local type", func(t *testing.T) {
+		githubTool := map[string]any{
+			"type":    " LoCaL ",
+			"allowed": []string{"list_issues"},
+		}
+
+		githubType := getGitHubType(githubTool)
+		if githubType != "local" {
+			t.Errorf("Expected normalized type 'local', got '%s'", githubType)
+		}
+	})
+
+	t.Run("getGitHubType falls back to local for invalid type and mode", func(t *testing.T) {
+		githubTool := map[string]any{
+			"type":    "invalid",
+			"mode":    "unknown",
+			"allowed": []string{"list_issues"},
+		}
+
+		githubType := getGitHubType(githubTool)
+		if githubType != "local" {
+			t.Errorf("Expected fallback type 'local', got '%s'", githubType)
 		}
 	})
 
@@ -444,12 +455,12 @@ This tests that GITHUB_PERSONAL_ACCESS_TOKEN is exported and passed to Docker.
 	}
 
 	// Check that the MCP config still uses the ${} syntax
-	if !strings.Contains(lockContent, `"Authorization": "Bearer \${GITHUB_PERSONAL_ACCESS_TOKEN}"`) {
+	if !strings.Contains(lockContent, `"Authorization": "Bearer \\${GITHUB_PERSONAL_ACCESS_TOKEN}"`) {
 		t.Errorf("Expected Authorization header with ${GITHUB_PERSONAL_ACCESS_TOKEN} syntax but didn't find it in lock file")
 	}
 
 	// Check that the env section still defines the variable
-	if !strings.Contains(lockContent, `"GITHUB_PERSONAL_ACCESS_TOKEN": "\${GITHUB_MCP_SERVER_TOKEN}"`) {
+	if !strings.Contains(lockContent, `"GITHUB_PERSONAL_ACCESS_TOKEN": "\\${GITHUB_MCP_SERVER_TOKEN}"`) {
 		t.Errorf("Expected env section with GITHUB_PERSONAL_ACCESS_TOKEN but didn't find it in lock file")
 	}
 }

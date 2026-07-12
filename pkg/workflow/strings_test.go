@@ -3,6 +3,8 @@
 package workflow
 
 import (
+	"regexp"
+	"sort"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -52,7 +54,7 @@ func TestSortStrings(t *testing.T) {
 			result := make([]string, len(tt.input))
 			copy(result, tt.input)
 
-			SortStrings(result)
+			sort.Strings(result)
 
 			assert.Equal(t, tt.expected, result, "SortStrings failed for test case: %s", tt.name)
 		})
@@ -63,7 +65,7 @@ func TestSortStrings_NilSlice(t *testing.T) {
 	var nilSlice []string
 
 	// Should not panic with nil slice
-	SortStrings(nilSlice)
+	sort.Strings(nilSlice)
 
 	assert.Nil(t, nilSlice, "SortStrings should handle nil slice without panic")
 }
@@ -273,6 +275,11 @@ func TestShortenCommand(t *testing.T) {
 			assert.Equal(t, tt.expected, result, "ShortenCommand failed for test case: %s", tt.name)
 		})
 	}
+}
+
+func TestEscapeYAMLSingleQuoted(t *testing.T) {
+	assert.Equal(t, "owner''s workflow", escapeYAMLSingleQuoted("owner's workflow"))
+	assert.Equal(t, "plain", escapeYAMLSingleQuoted("plain"))
 }
 
 func TestSanitizeName(t *testing.T) {
@@ -501,6 +508,191 @@ func TestSanitizeName_NilOptions(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			result := SanitizeName(tt.input, nil)
 			assert.Equal(t, tt.expected, result, "SanitizeName with nil options failed for test case: %s", tt.name)
+		})
+	}
+}
+
+func TestGenerateHeredocDelimiterFromContent_Stability(t *testing.T) {
+	content := `{"key":"value","items":[1,2,3]}`
+
+	// Same name and content must always produce the same delimiter.
+	result1 := GenerateHeredocDelimiterFromContent("MCP_CONFIG", content)
+	result2 := GenerateHeredocDelimiterFromContent("MCP_CONFIG", content)
+	assert.Equal(t, result1, result2, "Same name+content should produce identical delimiters")
+
+	// Format should match GH_AW_<NAME>_<16hex>_EOF.
+	pattern := regexp.MustCompile(`^GH_AW_MCP_CONFIG_[0-9a-f]{16}_EOF$`)
+	assert.True(t, pattern.MatchString(result1), "Content-based delimiter should match expected format, got %q", result1)
+}
+
+func TestGenerateHeredocDelimiterFromContent_KnownChecksum(t *testing.T) {
+	result := GenerateHeredocDelimiterFromContent("MCP_CONFIG", `{"key":"value","items":[1,2,3]}`)
+	assert.Equal(t, "GH_AW_MCP_CONFIG_1987a252437b4244_EOF", result)
+}
+
+func TestGenerateHeredocDelimiterFromContent_ContentSensitive(t *testing.T) {
+	// Different content should produce different delimiters.
+	delim1 := GenerateHeredocDelimiterFromContent("PROMPT", "hello world")
+	delim2 := GenerateHeredocDelimiterFromContent("PROMPT", "hello world!")
+	assert.NotEqual(t, delim1, delim2, "Different content should produce different delimiters")
+}
+
+func TestGenerateHeredocDelimiterFromContent_DifferentNames(t *testing.T) {
+	content := "shared content"
+
+	// Same content, different names → different delimiters.
+	promptDelim := GenerateHeredocDelimiterFromContent("PROMPT", content)
+	mcpDelim := GenerateHeredocDelimiterFromContent("MCP_CONFIG", content)
+	safeDelim := GenerateHeredocDelimiterFromContent("SAFE_OUTPUTS_CONFIG", content)
+
+	assert.NotEqual(t, promptDelim, mcpDelim, "Different names should produce different delimiters")
+	assert.NotEqual(t, mcpDelim, safeDelim, "Different names should produce different delimiters")
+	assert.NotEqual(t, promptDelim, safeDelim, "Different names should produce different delimiters")
+
+	assert.Contains(t, promptDelim, "GH_AW_PROMPT_", "Delimiter should contain the name")
+	assert.Contains(t, mcpDelim, "GH_AW_MCP_CONFIG_", "Delimiter should contain the name")
+	assert.Contains(t, safeDelim, "GH_AW_SAFE_OUTPUTS_CONFIG_", "Delimiter should contain the name")
+}
+
+func TestGenerateHeredocDelimiterFromContent_EmptyName(t *testing.T) {
+	// Empty name should produce GH_AW_<16hex>_EOF (no name segment).
+	result := GenerateHeredocDelimiterFromContent("", "some content")
+	pattern := regexp.MustCompile(`^GH_AW_[0-9a-f]{16}_EOF$`)
+	assert.True(t, pattern.MatchString(result), "Empty-name content delimiter should match GH_AW_<hex>_EOF, got %q", result)
+}
+
+func TestGenerateHeredocDelimiterFromContent_EmptyContent(t *testing.T) {
+	// Empty content should still produce a valid, stable delimiter.
+	result1 := GenerateHeredocDelimiterFromContent("PROMPT", "")
+	result2 := GenerateHeredocDelimiterFromContent("PROMPT", "")
+	assert.Equal(t, result1, result2, "Empty content should produce a stable delimiter")
+
+	pattern := regexp.MustCompile(`^GH_AW_PROMPT_[0-9a-f]{16}_EOF$`)
+	assert.True(t, pattern.MatchString(result1), "Empty-content delimiter should match expected format, got %q", result1)
+}
+
+func TestGenerateHeredocDelimiterFromContent_NameCaseNormalized(t *testing.T) {
+	// Name should be uppercased, so mixed and upper case produce the same delimiter.
+	lower := GenerateHeredocDelimiterFromContent("prompt", "content")
+	upper := GenerateHeredocDelimiterFromContent("PROMPT", "content")
+	assert.Equal(t, lower, upper, "Name casing should be normalised to uppercase")
+}
+
+func TestValidateHeredocContent(t *testing.T) {
+	tests := []struct {
+		name      string
+		content   string
+		delimiter string
+		wantErr   bool
+	}{
+		{
+			name:      "safe content without delimiter",
+			content:   "console.log('hello world');",
+			delimiter: "GH_AW_PROMPT_abc123def456789a_EOF",
+			wantErr:   false,
+		},
+		{
+			name:      "content containing delimiter",
+			content:   "line1\nGH_AW_PROMPT_abc123def456789a_EOF\nline3",
+			delimiter: "GH_AW_PROMPT_abc123def456789a_EOF",
+			wantErr:   true,
+		},
+		{
+			name:      "delimiter embedded in larger string",
+			content:   "echo GH_AW_PROMPT_abc123def456789a_EOF done",
+			delimiter: "GH_AW_PROMPT_abc123def456789a_EOF",
+			wantErr:   true,
+		},
+		{
+			name:      "empty content",
+			content:   "",
+			delimiter: "GH_AW_PROMPT_abc123def456789a_EOF",
+			wantErr:   false,
+		},
+		{
+			name:      "empty delimiter",
+			content:   "some content",
+			delimiter: "",
+			wantErr:   true,
+		},
+		{
+			name:      "multiline content without delimiter",
+			content:   "line1\nline2\nline3",
+			delimiter: "GH_AW_MCP_SCRIPTS_JS_TOOL_abc123def456789a_EOF",
+			wantErr:   false,
+		},
+		{
+			name:      "delimiter with single quote rejected",
+			content:   "safe content",
+			delimiter: "GH_AW_PROMPT'_EOF",
+			wantErr:   true,
+		},
+		{
+			name:      "delimiter with newline rejected",
+			content:   "safe content",
+			delimiter: "GH_AW_PROMPT\n_EOF",
+			wantErr:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateHeredocContent(tt.content, tt.delimiter)
+			if tt.wantErr {
+				assert.Error(t, err, "Expected error for test case: %s", tt.name)
+			} else {
+				assert.NoError(t, err, "Expected no error for test case: %s", tt.name)
+			}
+		})
+	}
+}
+
+func TestValidateHeredocDelimiter(t *testing.T) {
+	tests := []struct {
+		name      string
+		delimiter string
+		wantErr   bool
+	}{
+		{
+			name:      "valid delimiter",
+			delimiter: "GH_AW_PROMPT_abc123def456789a_EOF",
+			wantErr:   false,
+		},
+		{
+			name:      "single quote",
+			delimiter: "DELIM'QUOTE",
+			wantErr:   true,
+		},
+		{
+			name:      "newline",
+			delimiter: "DELIM\nNEWLINE",
+			wantErr:   true,
+		},
+		{
+			name:      "carriage return",
+			delimiter: "DELIM\rCR",
+			wantErr:   true,
+		},
+		{
+			name:      "non-printable control char",
+			delimiter: "DELIM\x01CTRL",
+			wantErr:   true,
+		},
+		{
+			name:      "tab allowed",
+			delimiter: "DELIM\tTAB",
+			wantErr:   false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateHeredocDelimiter(tt.delimiter)
+			if tt.wantErr {
+				assert.Error(t, err, "Expected error for test case: %s", tt.name)
+			} else {
+				assert.NoError(t, err, "Expected no error for test case: %s", tt.name)
+			}
 		})
 	}
 }

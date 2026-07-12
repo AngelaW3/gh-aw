@@ -45,14 +45,14 @@ Each safe output type has additional environment variables specific to its confi
 | Variable | Description | Set When | Example |
 |----------|-------------|----------|---------|
 | `GH_AW_WORKFLOW_ID` | Workflow identifier for branch naming | Always | `"agent"` (job name) |
-| `GH_AW_BASE_BRANCH` | Base branch for PR | Always | `${{ github.ref_name }}` |
+| `GH_AW_BASE_BRANCH` | Base branch for PR | Always | `${{ github.base_ref \|\| github.ref_name }}` |
 | `GH_AW_PR_TITLE_PREFIX` | Prefix for PR titles | `title-prefix` configured | `"[agent] "` |
 | `GH_AW_PR_LABELS` | Comma-separated labels to add | `labels` configured | `"automation"` |
 | `GH_AW_PR_ALLOWED_LABELS` | Comma-separated allowed labels | `allowed-labels` configured | `"automation,bug"` |
 | `GH_AW_PR_DRAFT` | Create as draft PR | Always (default: `true`) | `"true"` or `"false"` |
 | `GH_AW_PR_IF_NO_CHANGES` | Behavior when no changes detected | Always (default: `warn`) | `"warn"`, `"error"`, or `"ignore"` |
 | `GH_AW_PR_ALLOW_EMPTY` | Allow PRs with no changes | Always (default: `false`) | `"true"` or `"false"` |
-| `GH_AW_MAX_PATCH_SIZE` | Maximum patch size in KB | Always (default: `1024`) | `1024` |
+| `GH_AW_MAX_PATCH_SIZE` | Maximum patch size in KB | Always (default: `4096`) | `4096` |
 | `GH_AW_PR_EXPIRES` | Days until auto-close (same-repo only) | `expires` configured | `"14"` |
 | `GH_AW_COMMENT_ID` | Comment ID from activation job | Command-triggered workflow | From activation job output |
 | `GH_AW_COMMENT_REPO` | Repository containing comment | Command-triggered workflow | From activation job output |
@@ -136,7 +136,7 @@ Each safe output type has additional environment variables specific to its confi
 | `GH_AW_PR_TITLE_PREFIX` | Required title prefix | `title-prefix` configured | `"[bot] "` |
 | `GH_AW_PR_LABELS` | Required labels (all must match) | `labels` configured | `"automated"` |
 | `GH_AW_COMMIT_TITLE_SUFFIX` | Suffix for commit titles | `commit-title-suffix` configured | `" [skip ci]"` |
-| `GH_AW_MAX_PATCH_SIZE` | Maximum patch size in KB | Always (default: `1024`) | `1024` |
+| `GH_AW_MAX_PATCH_SIZE` | Maximum patch size in KB | Always (default: `4096`) | `4096` |
 | `GH_AW_COMMENT_ID` | Comment ID from activation job | Command-triggered workflow | From activation job output |
 | `GH_AW_COMMENT_REPO` | Repository containing comment | Command-triggered workflow | From activation job output |
 
@@ -168,12 +168,12 @@ Each safe output type has additional environment variables specific to its confi
 |----------|-------------|----------|---------|
 | `GH_AW_MILESTONES_ALLOWED` | Comma-separated allowed milestone titles | `allowed` configured | `"v1.0,v2.0"` |
 
-### Create Agent Task (`create-agent-session:`)
+### Create Agent Session (`create-agent-session:`)
 
 | Variable | Description | Set When | Example |
 |----------|-------------|----------|---------|
-| `GH_AW_AGENT_TASK_BASE` | Base branch for pull request | `base` configured or `${{ github.ref_name }}` fallback | `"main"` or `"develop"` |
-| `GH_AW_TARGET_REPO` | Target repository for cross-repo tasks | `target-repo` configured | `"owner/repo"` |
+| `GITHUB_AW_AGENT_SESSION_BASE` | Base branch for pull request | `base` configured or `${{ github.base_ref \|\| github.ref_name }}` fallback | `"main"` or `"develop"` |
+| `GH_AW_TARGET_REPO_SLUG` | Target repository for cross-repo tasks | `target-repo` configured | `"owner/repo"` |
 
 ### Assign to Agent (`assign-to-agent:`)
 
@@ -261,7 +261,7 @@ safe-outputs:
     GITHUB_TOKEN: ${{ secrets.CUSTOM_PAT }}
     DEBUG_MODE: "true"
     CUSTOM_API_KEY: ${{ secrets.CUSTOM_API_KEY }}
-```text
+```
 
 These variables are added to all safe output jobs and take precedence over default values.
 
@@ -296,7 +296,7 @@ safe-outputs:
       steps:
         - name: Print environment variables
           run: env | grep GH_AW_ | sort
-```text
+```
 
 ## Related Documentation
 

@@ -40,37 +40,6 @@ func TestWorkflowStep_IsUsesStep(t *testing.T) {
 	}
 }
 
-func TestWorkflowStep_IsRunStep(t *testing.T) {
-	tests := []struct {
-		name string
-		step *WorkflowStep
-		want bool
-	}{
-		{
-			name: "step with run field",
-			step: &WorkflowStep{Run: "echo hello"},
-			want: true,
-		},
-		{
-			name: "step with uses field only",
-			step: &WorkflowStep{Uses: "actions/checkout@v4"},
-			want: false,
-		},
-		{
-			name: "empty step",
-			step: &WorkflowStep{},
-			want: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := tt.step.IsRunStep()
-			assert.Equal(t, tt.want, got, "IsRunStep should return correct value for %s", tt.name)
-		})
-	}
-}
-
 func TestWorkflowStep_ToMap(t *testing.T) {
 	tests := []struct {
 		name string
@@ -263,6 +232,36 @@ func TestMapToStep(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "step with integer and bool env values",
+			stepMap: map[string]any{
+				"name": "Run stale-repos",
+				"id":   "stale-repos",
+				"uses": "github/stale-repos@v9.0.6",
+				"env": map[string]any{
+					"GH_TOKEN":           "${{ secrets.GITHUB_TOKEN }}",
+					"ORGANIZATION":       "${{ env.ORGANIZATION }}",
+					"EXEMPT_TOPICS":      "keep,template",
+					"INACTIVE_DAYS":      365,
+					"ADDITIONAL_METRICS": "release,pr",
+					"DRY_RUN":            true,
+				},
+			},
+			want: &WorkflowStep{
+				Name: "Run stale-repos",
+				ID:   "stale-repos",
+				Uses: "github/stale-repos@v9.0.6",
+				Env: map[string]string{
+					"GH_TOKEN":           "${{ secrets.GITHUB_TOKEN }}",
+					"ORGANIZATION":       "${{ env.ORGANIZATION }}",
+					"EXEMPT_TOPICS":      "keep,template",
+					"INACTIVE_DAYS":      "365",
+					"ADDITIONAL_METRICS": "release,pr",
+					"DRY_RUN":            "true",
+				},
+			},
+			wantErr: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -309,51 +308,6 @@ func TestWorkflowStep_Clone(t *testing.T) {
 	clone.Env["NEW_VAR"] = "new-val"
 	_, exists = original.Env["NEW_VAR"]
 	assert.False(t, exists, "Clone should deep copy Env map - modifying clone should not affect original")
-}
-
-func TestWorkflowStep_ToYAML(t *testing.T) {
-	tests := []struct {
-		name    string
-		step    *WorkflowStep
-		wantErr bool
-	}{
-		{
-			name: "simple step",
-			step: &WorkflowStep{
-				Name: "Test step",
-				Uses: "actions/checkout@v4",
-			},
-			wantErr: false,
-		},
-		{
-			name: "step with complex fields",
-			step: &WorkflowStep{
-				Name: "Complex step",
-				Uses: "some/action@v1",
-				With: map[string]any{
-					"string-field": "value",
-					"int-field":    42,
-					"bool-field":   true,
-				},
-				Env: map[string]string{
-					"VAR": "value",
-				},
-			},
-			wantErr: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := tt.step.ToYAML()
-			if tt.wantErr {
-				require.Error(t, err, "ToYAML should return error for %s", tt.name)
-				return
-			}
-			require.NoError(t, err, "ToYAML should succeed for %s", tt.name)
-			assert.NotEmpty(t, got, "ToYAML should return non-empty string for %s", tt.name)
-		})
-	}
 }
 
 func TestMapToStep_RoundTrip(t *testing.T) {
@@ -795,62 +749,6 @@ func TestClone_DeepNestedMaps(t *testing.T) {
 	// Note: Current implementation does shallow copy, so this test documents existing behavior
 	// In a true deep copy, this would be "value" instead of "modified"
 	assert.Equal(t, "modified", origLevel2["level3"], "Current Clone implementation does shallow copy of nested maps")
-}
-
-func TestToYAML_ErrorHandling(t *testing.T) {
-	tests := []struct {
-		name        string
-		step        *WorkflowStep
-		wantErr     bool
-		description string
-	}{
-		{
-			name: "step with complex nested maps",
-			step: &WorkflowStep{
-				Name: "Complex step",
-				Uses: "some/action@v1",
-				With: map[string]any{
-					"nested": map[string]any{
-						"deep": map[string]any{
-							"value": "test",
-						},
-					},
-				},
-			},
-			wantErr:     false,
-			description: "should handle complex nested structures",
-		},
-		{
-			name: "step with special characters",
-			step: &WorkflowStep{
-				Name: "Test: Special chars!",
-				Run:  "echo 'hello' && echo \"world\"",
-			},
-			wantErr:     false,
-			description: "should handle special characters in strings",
-		},
-		{
-			name: "step with multiline run",
-			step: &WorkflowStep{
-				Name: "Multiline",
-				Run:  "line1\nline2\nline3",
-			},
-			wantErr:     false,
-			description: "should handle multiline strings",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			yaml, err := tt.step.ToYAML()
-			if tt.wantErr {
-				require.Error(t, err, "ToYAML should return error for %s", tt.description)
-			} else {
-				require.NoError(t, err, "ToYAML should succeed for %s", tt.description)
-				assert.NotEmpty(t, yaml, "ToYAML should return non-empty YAML for %s", tt.description)
-			}
-		})
-	}
 }
 
 func TestSliceToSteps_MixedValidInvalid(t *testing.T) {

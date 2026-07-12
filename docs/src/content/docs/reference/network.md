@@ -5,96 +5,37 @@ sidebar:
   order: 1300
 ---
 
-Control network access for AI engines using the top-level `network` field to specify which domains and services your agentic workflows can access during execution.
+Control network access for AI engines using the top-level `network` field to specify which domains and services your agentic workflows can access during execution. Supported by all four engines (Copilot, Claude, Codex, Gemini) via the AWF firewall.
 
-> **Note**: Network permissions are currently supported by the Claude engine and the Copilot engine (when using the [firewall feature](/gh-aw/reference/sandbox/)).
-
-If no `network:` permission is specified, it defaults to `network: defaults` which allows access to basic infrastructure domains (certificates, JSON schema, Ubuntu, common package mirrors, Microsoft sources).
+If no `network:` permission is specified, it defaults to `network: defaults`, which allows basic infrastructure domains (certificates, JSON schema, Ubuntu, common package mirrors, Microsoft sources).
 
 > [!TIP]
-> New to Network Configuration?
-> See the [Network Configuration Guide](/gh-aw/guides/network-configuration/) for practical examples, common patterns, and troubleshooting tips for package registries and CDNs.
+> New to network configuration? See the [Network Configuration Guide](/gh-aw/guides/network-configuration/) for practical examples and troubleshooting tips.
 
 ## Configuration
 
-```yaml wrap
-# Default: basic infrastructure only
-engine:
-  id: copilot
-network: defaults
+Network permissions follow the principle of least privilege:
 
-# Ecosystems + custom domains
+- **Default** (`network: defaults`): Basic infrastructure only
+- **Selective** (`network: { allowed: [...] }`): Only listed domains/ecosystems
+- **No access** (`network: {}`): All network blocked
+
+Listed domains automatically match all subdomains; wildcard patterns (`*.example.com`) are also supported — see [Wildcard Domain Patterns](#wildcard-domain-patterns).
+
+```yaml wrap
 network:
   allowed:
     - defaults              # Basic infrastructure
     - python               # Python/PyPI ecosystem
     - node                 # Node.js/NPM ecosystem
     - "api.example.com"    # Custom domain
-
-# Custom domains with wildcard patterns
-network:
-  allowed:
-    - "api.example.com"      # Exact domain (also matches subdomains)
-    - "*.cdn.example.com"    # Wildcard: matches any subdomain of cdn.example.com
-
-# Protocol-specific domain filtering (Copilot engine only)
-network:
-  allowed:
-    - "https://secure.api.example.com"   # HTTPS-only access
-    - "http://legacy.example.com"        # HTTP-only access
-    - "example.org"                      # Both HTTP and HTTPS (default)
-
-# Protocol-specific domain filtering (Copilot engine only)
-network:
-  allowed:
-    - "https://secure.api.example.com"   # HTTPS-only access
-    - "http://legacy.example.com"        # HTTP-only access
-    - "example.org"                      # Both HTTP and HTTPS (default)
-
-# No network access
-network: {}
-
-# Block specific domains
-network:
-  allowed:
-    - defaults              # Basic infrastructure
-    - python               # Python/PyPI ecosystem
-  blocked:
-    - "tracker.example.com" # Block specific tracking domain
-    - "analytics.example.com" # Block analytics
-
-# Block entire ecosystems
-network:
-  allowed:
-    - defaults
-    - github
-    - node
-  blocked:
-    - python               # Block Python/PyPI even if in defaults
 ```
 
 ## Blocking Domains
 
-Use the `blocked` field to block specific domains or ecosystems while allowing others. Blocked domains take precedence over allowed domains, enabling fine-grained control:
+Use the `blocked` field to exclude specific domains or ecosystems from the allowed set. Blocked entries take precedence over allowed ones and include all subdomains — useful for privacy (block trackers), security (block known-bad domains), or compliance:
 
 ```yaml wrap
-# Block specific tracking/analytics domains
-network:
-  allowed:
-    - defaults
-    - github
-  blocked:
-    - "tracker.example.com"
-    - "analytics.example.com"
-
-# Block entire ecosystem within broader allowed set
-network:
-  allowed:
-    - defaults              # Includes many ecosystems
-  blocked:
-    - python               # Block Python/PyPI specifically
-
-# Combine domain and ecosystem blocking
 network:
   allowed:
     - defaults
@@ -105,41 +46,9 @@ network:
     - "cdn.example.com"    # Block specific CDN
 ```
 
-> [!TIP]
-> When to Use Blocked Domains
-> - **Privacy**: Block tracking and analytics domains while allowing legitimate services
-> - **Security**: Block known malicious or compromised domains
-> - **Compliance**: Enforce organizational network policies
-> - **Fine-grained control**: Allow broad ecosystem access but block specific problematic domains
-
-**Key behaviors**:
-- Blocked domains are subtracted from the allowed list
-- Supports both individual domains and ecosystem identifiers
-- Blocked domains include all subdomains (like allowed domains)
-- Useful for blocking specific domains within broader ecosystem allowlists
-
-## Configuration
-
-Network permissions follow the principle of least privilege with four access levels:
-
-1. **Default Allow List** (`network: defaults`): Basic infrastructure only
-2. **Selective Access** (`network: { allowed: [...] }`): Only listed domains/ecosystems are accessible
-3. **No Access** (`network: {}`): All network access denied
-4. **Automatic Subdomain Matching**: Listed domains automatically match all subdomains (e.g., `github.com` allows `api.github.com`, `raw.githubusercontent.com`, etc.)
-5. **Wildcard Patterns**: Use `*.example.com` to explicitly match any subdomain of `example.com`
-
 ## Protocol-Specific Domain Filtering
 
-For fine-grained security control, you can restrict domains to specific protocols (HTTP or HTTPS only). This is particularly useful when:
-- Working with legacy systems that only support HTTP
-- Ensuring secure connections by restricting to HTTPS-only
-- Migrating from HTTP to HTTPS gradually
-
-> [!TIP]
-> Copilot Engine Support
-> Protocol-specific filtering is currently supported by the Copilot engine with AWF firewall enabled. Domains without protocol prefixes allow both HTTP and HTTPS traffic (backward compatible).
-
-### Usage Examples
+Restrict domains to a specific protocol (HTTP or HTTPS only) for legacy systems, strict HTTPS enforcement, or gradual migration. Currently supported by the Copilot and Claude engines with AWF firewall enabled; domains without a protocol prefix allow both HTTP and HTTPS.
 
 ```yaml wrap
 engine: copilot
@@ -151,32 +60,6 @@ network:
     - "https://*.api.example.com"        # HTTPS wildcard
 ```
 
-**Compiled to AWF:**
-```bash
---allow-domains ...,example.org,http://legacy.example.com,https://secure.api.example.com,...
-```
-
-### Supported Protocols
-
-- `https://` - HTTPS-only access
-- `http://` - HTTP-only access
-- No prefix - Both HTTP and HTTPS (backward compatible)
-
-> [!CAUTION]
-> Protocol Validation
-> Invalid protocols (e.g., `ftp://`, `ws://`) are rejected at compile time with a clear error message:
-> ```
-> error: network.allowed[0]: domain pattern 'ftp://invalid.example.com' 
-> has invalid protocol, only 'http://' and 'https://' are allowed
-> ```
-
-### Best Practices
-
-- **Prefer HTTPS**: Use `https://` prefix for all external APIs and services
-- **Legacy Systems**: Only use `http://` for internal or legacy systems that don't support HTTPS
-- **Default Behavior**: Omit the protocol prefix for domains that should accept both protocols
-- **Gradual Migration**: Use protocol-specific filtering to migrate from HTTP to HTTPS incrementally
-
 ## Content Sanitization
 
 The `network:` configuration also controls which domains are allowed in sanitized content. URLs from domains not in the allowed list are replaced with `(redacted)` to prevent potential data exfiltration through untrusted links.
@@ -186,7 +69,6 @@ The `network:` configuration also controls which domains are allowed in sanitize
 
 GitHub domains (`github.com`, `githubusercontent.com`, etc.) are always allowed by default.
 
-
 ## Ecosystem Identifiers
 
 Mix ecosystem identifiers with specific domains for fine-grained control:
@@ -194,76 +76,129 @@ Mix ecosystem identifiers with specific domains for fine-grained control:
 | Identifier | Includes |
 |------------|----------|
 | `defaults` | Basic infrastructure (certificates, JSON schema, Ubuntu, package mirrors) |
-| `github` | GitHub domains |
-| `containers` | Docker Hub, GitHub Container Registry, Quay |
-| `linux-distros` | Debian, Alpine, and other Linux package repositories |
-| `dotnet`, `dart`, `go`, `haskell`, `java`, `node`, `perl`, `php`, `python`, `ruby`, `rust`, `swift` | Language-specific package managers and registries |
-| `terraform` | HashiCorp and Terraform domains |
-| `playwright` | Playwright testing framework domains |
+| `github` | GitHub domains (`github.com`, `docs.github.com`, `github.blog`, `*.githubusercontent.com`, and related) |
+| `local` | Loopback addresses (`localhost`, `127.0.0.1`, `::1`) |
+| `dev-tools` | Popular CI/CD and developer tool services (Codecov, Shields.io, Snyk, Renovate, CircleCI, etc.) |
+| `default-safe-outputs` | Compound: `defaults` + `dev-tools` + `github` + `local` — recommended baseline for `safe-outputs.allowed-domains` |
+| `containers` | Docker Hub, GitHub Container Registry, Quay, GCR, MCR |
+| `linux-distros` | Debian, Ubuntu, Alpine, Fedora, and other Linux package repositories |
+| `playwright` | Playwright browser testing (see [Playwright Reference](/gh-aw/reference/playwright/)) |
+| `chrome` | Headless Chrome/Puppeteer (`*.google.com`, `*.googleapis.com`, `*.gvt1.com`) |
+| `fonts` | Google Fonts (`fonts.googleapis.com`, `fonts.gstatic.com`) |
+| `terraform` | HashiCorp registry, apt/yum releases |
+| `bazel` | Bazel build system (`releases.bazel.build`, `bcr.bazel.build`) |
+| `clojure` | Clojure packages (`clojars.org`) |
+| `dart` | Dart/Flutter packages (`pub.dev`, `storage.googleapis.com`) |
+| `deno` | Deno runtime (`deno.land`, `jsr.io`, `googleapis.deno.dev`) |
+| `dotnet` | NuGet packages and .NET SDK |
+| `elixir` | Elixir packages (`hex.pm`) |
+| `go` | Go modules (`proxy.golang.org`, `sum.golang.org`) |
+| `haskell` | Haskell packages (`hackage.haskell.org`, GHCup) |
+| `java` | Maven Central, Gradle, Adoptium |
+| `julia` | Julia packages (`pkg.julialang.org`, `storage.julialang.net`) |
+| `kotlin` | Kotlin/JetBrains packages (`download.jetbrains.com`) |
+| `latex` | CTAN, TUG, MiKTeX packages — **note**: TeX Live's `tlmgr` uses redirected CTAN mirrors not reachable through the firewall; prefer `apt-get install texlive-full` (covered by `defaults`) or MiKTeX (`packages.miktex.org`) |
+| `lean` | Lean packages (`lean-lang.org`, `reservoir.lean-lang.org`) |
+| `lua` | Lua packages (`luarocks.org`) |
+| `node` | npm, yarn, pnpm, Node.js, Bun |
+| `node-cdns` | Node.js CDN assets (jsDelivr, jQuery CDN) |
+| `ocaml` | OCaml packages (`opam.ocaml.org`) |
+| `perl` | Perl/CPAN packages (`cpan.org`, `metacpan.org`) |
+| `php` | PHP Composer packages (`packagist.org`, `getcomposer.org`) |
+| `powershell` | PowerShell Gallery (`powershellgallery.com`) |
+| `python` | PyPI, conda, pythonhosted.org |
+| `python-native` | PyPI + crates.io — for Python packages with native extensions (pyo3/maturin) |
+| `r` | R/CRAN packages (`cran.r-project.org`) |
+| `ruby` | RubyGems, Bundler |
+| `rust` | Rust crates (`crates.io`, `static.rust-lang.org`, `sh.rustup.rs`) |
+| `scala` | Scala packages (`repo.scala-sbt.org`, `jitpack.io`) |
+| `swift` | Swift packages (`swift.org`, `cocoapods.org`) |
+| `zig` | Zig packages (`ziglang.org`) |
 
-> [!TIP]
-> Common Use Cases
-> - **Python projects**: Add `python` for PyPI, pip, and files.pythonhosted.org
-> - **Node.js projects**: Add `node` for registry.npmjs.org, yarn, and pnpm
-> - **Container builds**: Add `containers` for Docker Hub and other registries
-> - **Go projects**: Add `go` for proxy.golang.org and sum.golang.org
->
-> See the [Network Configuration Guide](/gh-aw/guides/network-configuration/) for complete examples and domain lists.
+### Ecosystem Identifier Validation
 
+Single-word entries in `network.allowed` that match the ecosystem identifier pattern (`[a-z][a-z0-9-]*`) are validated against the known ecosystem list at compile time. An unrecognized identifier produces a compilation error with the full list of valid options:
+
+```yaml wrap
+# ❌ Compilation error: 'rustxxxx' is not a valid ecosystem identifier
+network:
+  allowed:
+    - defaults
+    - rustxxxx
+
+# ✅ Use the correct identifier
+network:
+  allowed:
+    - defaults
+    - rust
+
+# ✅ Dotted domain names are validated as domains, not ecosystem identifiers
+network:
+  allowed:
+    - defaults
+    - crates.io
+```
+
+## Strict Mode Validation
+
+When [strict mode](/gh-aw/reference/frontmatter/#strict-mode-strict) is enabled (default), strict mode warns when you list individual ecosystem member domains (e.g., `pypi.org`, `npmjs.org`) and recommends the ecosystem identifier instead (e.g., `python`, `node`). Custom domains outside known ecosystems are allowed without warnings.
+
+````yaml wrap
+# ⚠ Warns: recommend 'python' instead of 'pypi.org'
+strict: true
+network:
+  allowed:
+    - defaults
+    - "pypi.org"
+    - "npmjs.org"
+
+# ✅ No warnings
+strict: true
+network:
+  allowed:
+    - defaults
+    - python
+    - node
+    - "api.example.com"  # Custom domain
+````
+
+The emitted message takes the form:
+
+````text
+recommend using ecosystem identifiers instead of individual domain names for better maintainability: 'pypi.org' → 'python', 'npmjs.org' → 'node'
+````
 
 ## Implementation
 
-Network permissions are enforced differently depending on the AI engine:
-
-### Copilot Engine
-
-The Copilot engine supports network permissions through AWF (Agent Workflow Firewall). AWF is a network firewall wrapper sourced from [github.com/github/gh-aw-firewall](https://github.com/github/gh-aw-firewall) that wraps Copilot CLI execution and enforces domain-based access controls.
-
-Enable network permissions in your workflow:
+All engines (Copilot, Claude, Codex, Gemini) enforce network permissions through AWF (Agent Workflow Firewall) — a wrapper sourced from [github.com/github/gh-aw-firewall](https://github.com/github/gh-aw-firewall) that enforces domain-based access controls via `--allow-domains`. AWF automatically includes all subdomains (e.g., `github.com` allows `api.github.com`), supports wildcard patterns, and logs all network activity for audit.
 
 ```yaml wrap
-engine: copilot
-
+engine: copilot          # or claude, codex, gemini
 network:
-  firewall: true           # Enable AWF enforcement
   allowed:
     - defaults             # Basic infrastructure
     - python              # Python ecosystem
     - "api.example.com"   # Custom domain
 ```
 
-When enabled, AWF:
-- Wraps the Copilot CLI execution command
-- Enforces domain allowlisting using the `--allow-domains` flag
-- Automatically includes all subdomains (e.g., `github.com` allows `api.github.com`)
-- Supports wildcard patterns (e.g., `*.cdn.example.com` matches `img.cdn.example.com`)
-- Logs all network activity for audit purposes
-- Blocks access to domains not explicitly allowed
+Each engine has a built-in default domain list for its CLI authentication. See [`domains.go`](https://github.com/github/gh-aw/blob/main/pkg/workflow/domains.go) for the full lists.
 
 ### Firewall Log Level
 
-Control the verbosity of AWF firewall logs using the `log-level` field:
+Control the verbosity of AWF firewall logs using `log-level`. Options: `debug` (verbose), `info` (default), `warn`, `error`.
 
 ```yaml wrap
 network:
   firewall:
-    log-level: info      # Options: debug, info, warn, error
+    log-level: info
   allowed:
     - defaults
     - python
 ```
 
-Available log levels:
-- `debug`: Detailed diagnostic information for troubleshooting
-- `info`: General informational messages (default)
-- `warn`: Warning messages for potential issues
-- `error`: Error messages only
-
-The default log level is `info`, which provides a balance between visibility and log volume. Use `debug` for troubleshooting network access issues or `error` to minimize log output.
-
 ### SSL Bump for HTTPS Inspection
 
-Enable SSL bump to allow the AWF firewall to inspect HTTPS traffic and filter by URL path patterns:
+Enable SSL bump to filter HTTPS traffic by URL path patterns instead of just domain names — useful when you need to allow specific API endpoints while blocking others on the same domain. Use `allow-urls` to specify the permitted HTTPS patterns.
 
 ```yaml wrap
 network:
@@ -276,88 +211,42 @@ network:
     - defaults
 ```
 
-The `ssl-bump` feature enables deep packet inspection of HTTPS traffic, allowing the firewall to filter based on URL paths instead of just domain names. When SSL bump is enabled, use `allow-urls` to specify HTTPS URL patterns that should be permitted through the firewall.
-
-**Configuration Options:**
-
-- `ssl-bump`: Boolean flag to enable SSL Bump for HTTPS content inspection (default: `false`)
-- `allow-urls`: Array of HTTPS URL patterns to allow when SSL bump is enabled. Each pattern:
-  - Must use the `https://` scheme
-  - Supports wildcards (`*`) for flexible path matching
-  - Example patterns: `https://github.com/githubnext/*`, `https://api.github.com/repos/*/issues`
-
-**Usage Example with Log Level:**
-
-```yaml wrap
-network:
-  firewall:
-    ssl-bump: true
-    allow-urls:
-      - "https://github.com/githubnext/*"
-      - "https://api.github.com/repos/*"
-    log-level: debug
-  allowed:
-    - defaults
-    - "github.com"
-    - "api.github.com"
-```
-
-> [!CAUTION]
-> Security Considerations
-> - SSL bump intercepts and decrypts HTTPS traffic for inspection, acting as a man-in-the-middle
-> - Only enable SSL bump when URL-level filtering is necessary for your security requirements
-> - Use `allow-urls` patterns carefully to avoid breaking legitimate HTTPS connections
-> - This feature is specific to AWF (Agent Workflow Firewall) and does not apply to Sandbox Runtime (SRT) or other sandbox configurations
-> - Requires AWF version 0.9.0 or later
-
-> [!TIP]
-> When to Use SSL Bump
-> - You need to filter HTTPS traffic by specific URL paths, not just domain names
-> - You want to allow access to specific API endpoints while blocking others on the same domain
-> - You need fine-grained control over HTTPS resources accessed by the AI engine
-
-See the [Sandbox Configuration](/gh-aw/reference/sandbox/) documentation for detailed AWF configuration options.
+**Security**: SSL bump intercepts and decrypts HTTPS as a man-in-the-middle — only enable when URL-level filtering is necessary, and craft `allow-urls` patterns carefully to avoid breaking legitimate connections. Requires AWF v0.9.0+ and does not apply to Sandbox Runtime (SRT). See [Sandbox Configuration](/gh-aw/reference/sandbox/) for full AWF options.
 
 ### Disabling the Firewall
 
-> [!CAUTION]
-> Deprecated
-> The `network.firewall` field is deprecated. The agent sandbox is now mandatory and defaults to AWF. See [Sandbox Configuration](/gh-aw/reference/sandbox/) for details.
+The firewall is enabled by default via `sandbox.agent: awf`. When disabled, network permissions still apply for content sanitization but the agent can make unrestricted network requests. Only disable during development or when AWF is incompatible with your workflow; keep it enabled in production.
 
-The firewall is always enabled via the default `sandbox.agent: awf` configuration:
+## Caller-Extensible Allowlist (`network.allowed-input`)
+
+Reusable workflows compiled to `.lock.yml` bake their `network.allowed` into the lock file, so consumers normally can't extend it without forking. Set `network.allowed-input: true` to expose a `workflow_call` input named `network_allowed` that lets callers add domains or ecosystems at runtime.
+
+The compiled `network.allowed` remains the baseline; the caller's value is unioned in before AWF starts, with ecosystem shorthands expanded to their concrete domain sets and the result deduplicated.
 
 ```yaml wrap
-engine: copilot
+# source workflow (compiled to a reusable .lock.yml)
+on:
+  workflow_call:
 network:
   allowed:
     - defaults
-    - python
-    - "api.example.com"
-# sandbox.agent defaults to 'awf' if not specified
+  allowed-input: true
 ```
-
-**Legacy approach (deprecated):**
 
 ```yaml wrap
-strict: false
-network:
-  allowed:
-    - defaults
-    - python
-    - "api.example.com"
-  firewall: false
+# consumer workflow
+jobs:
+  run:
+    uses: owner/repo/.github/workflows/worker.lock.yml@v1
+    with:
+      network_allowed: rust,github.com
 ```
 
-When the firewall is disabled:
-- Network permissions are still applied for content sanitization
-- The agent can make network requests without firewall enforcement
-- This is useful during development or when the firewall is incompatible with your workflow
-
-For production workflows, enabling the firewall is recommended for better network security.
+The `network_allowed` input is a string accepting comma-separated ecosystem identifiers and/or domains. The behavior of the source workflow is unchanged when `allowed-input` is omitted or `false`.
 
 ## Wildcard Domain Patterns
 
-Use wildcard patterns (`*.example.com`) to match any subdomain of a domain. Wildcards provide explicit control when you need to allow a family of subdomains.
+Wildcard patterns (`*.example.com`) match the base domain and all subdomains at any depth, making subdomain intent explicit. Only a single leading wildcard is allowed (`*.*.example.com` is invalid), and it must be followed by a dot and domain. Both `example.com` and `*.example.com` match all subdomains.
 
 ```yaml wrap
 network:
@@ -367,31 +256,24 @@ network:
     - "*.storage.example.com" # Matches files.storage.example.com
 ```
 
-**Wildcard matching behavior:**
-- `*.example.com` matches `subdomain.example.com` and `deep.nested.example.com`
-- `*.example.com` also matches the base domain `example.com`
-- Only a single wildcard at the start is allowed (e.g., `*.*.example.com` is invalid)
-- The wildcard must be followed by a dot and domain (e.g., `*` alone is not allowed in strict mode)
-
-> [!TIP]
-> When to Use Wildcards vs Base Domains
-> Both approaches work for subdomain matching:
-> - **Base domain** (`example.com`): Simpler syntax, automatically matches all subdomains
-> - **Wildcard pattern** (`*.example.com`): Explicit about subdomain matching intent, useful when you want to clearly document that subdomains are expected
-
-## Best Practices
-
-Follow the principle of least privilege by only allowing access to domains and ecosystems actually needed. Prefer ecosystem identifiers over listing individual domains. For custom domains, both base domains (e.g., `trusted.com`) and wildcard patterns (e.g., `*.trusted.com`) work for subdomain matching.
-
 ## Troubleshooting
 
-If you encounter network access blocked errors, verify that required domains or ecosystems are included in the `allowed` list. Start with `network: defaults` and add specific requirements incrementally. Network access violations are logged in workflow execution logs.
+If you encounter network access blocked errors, verify that required domains or ecosystems are in the `allowed` list. Start with `network: defaults` and add specific requirements incrementally. Network access violations are logged in workflow execution logs.
 
-Use `gh aw logs --run-id <run-id>` to view firewall activity and identify blocked domains. See the [Network Configuration Guide](/gh-aw/guides/network-configuration/#troubleshooting-firewall-blocking) for detailed troubleshooting steps and common solutions.
+Use `gh aw logs --run-id <run-id>` to view firewall activity and identify blocked domains. For detailed diagnostics, use `gh aw audit <run-id>` — the **Firewall Analysis** section lists every domain request with its allow/deny status, request volume, and policy attribution. Pass two run IDs to compare firewall behavior between runs:
+
+```bash
+gh aw audit 12345678              # Single run
+gh aw audit 12345678 12345679     # Compare two runs
+```
+
+See the [Network Configuration Guide](/gh-aw/guides/network-configuration/#troubleshooting-firewall-blocking) and [Audit Commands](/gh-aw/reference/audit/) for more.
 
 ## Related Documentation
 
 - [Network Configuration Guide](/gh-aw/guides/network-configuration/) - Practical examples and common patterns
 - [Frontmatter](/gh-aw/reference/frontmatter/) - Complete frontmatter configuration guide
 - [Tools](/gh-aw/reference/tools/) - Tool-specific network access configuration
+- [Playwright](/gh-aw/reference/playwright/) - Browser automation and network requirements
+- [Audit Commands](/gh-aw/reference/audit/) - Firewall analysis and cross-run diff for understanding domain allow/block behavior
 - [Security Guide](/gh-aw/introduction/architecture/) - Comprehensive security guidance

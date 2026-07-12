@@ -38,7 +38,7 @@ func TestThreatDetectionSteps_UseFilePathReferences(t *testing.T) {
 	compiler := createTestCompiler(t)
 	data := createTestWorkflowData(t, &ThreatDetectionConfig{})
 
-	steps := compiler.buildThreatDetectionSteps(data, "agent")
+	steps := compiler.buildDetectionJobSteps(data)
 	stepsString := strings.Join(steps, "")
 
 	tests := []struct {
@@ -90,28 +90,16 @@ func TestThreatDetectionSteps_UseFilePathReferences(t *testing.T) {
 	}
 }
 
-// TestThreatDetectionSteps_IncludeBashReadTools verifies that bash read tools are configured
+// TestThreatDetectionSteps_IncludeBashReadTools verifies that bash is configured as an
+// unrestricted tool in the detection job. The detection job uses bash: ["*"] so the
+// compiled steps reference "Bash" (no per-command restriction).
 func TestThreatDetectionSteps_IncludeBashReadTools(t *testing.T) {
 	compiler := createTestCompiler(t)
 	data := createTestWorkflowData(t, &ThreatDetectionConfig{})
 
-	steps := compiler.buildThreatDetectionSteps(data, "agent")
+	steps := compiler.buildDetectionJobSteps(data)
 	stepsString := strings.Join(steps, "")
-
-	// Verify bash tools are configured - check for the comments in the execution step
-	expectedBashTools := []string{
-		"Bash(cat)",
-		"Bash(head)",
-		"Bash(tail)",
-		"Bash(wc)",
-		"Bash(grep)",
-		"Bash(ls)",
-		"Bash(jq)",
-	}
-
-	for _, tool := range expectedBashTools {
-		assert.Contains(t, stepsString, tool, "threat detection should include bash tool: %s", tool)
-	}
+	assert.Contains(t, stepsString, "Bash", "threat detection should include unrestricted Bash tool")
 }
 
 // TestThreatDetectionTemplate_UsesFilePathPlaceholder verifies the template markdown uses file path
@@ -172,85 +160,18 @@ func TestThreatDetectionTemplate_UsesFilePathPlaceholder(t *testing.T) {
 	}
 }
 
-// TestBuildDownloadArtifactStep_IncludesRequiredArtifacts tests artifact download step generation
-func TestBuildDownloadArtifactStep_IncludesRequiredArtifacts(t *testing.T) {
-	compiler := createTestCompiler(t)
-	steps := compiler.buildDownloadArtifactStep("agent")
-	stepsString := strings.Join(steps, "")
+func TestThreatDetectionTemplate_IncludesNpmValidationGuidance(t *testing.T) {
+	templatePath := "../../actions/setup/md/threat_detection.md"
+	data, err := os.ReadFile(templatePath)
+	require.NoError(t, err, "should read threat detection template file")
 
-	tests := []struct {
-		name      string
-		substring string
-		message   string
-	}{
-		{
-			name:      "includes agent artifacts download step",
-			substring: "Download agent artifacts",
-			message:   "should include agent artifacts download step",
-		},
-		{
-			name:      "includes agent output download step",
-			substring: "Download agent output artifact",
-			message:   "should include agent output download step",
-		},
-		{
-			name:      "downloads agent-artifacts",
-			substring: "agent-artifacts",
-			message:   "should download agent-artifacts",
-		},
-		{
-			name:      "downloads agent-output",
-			substring: "agent-output",
-			message:   "should download agent-output artifact",
-		},
-		{
-			name:      "uses threat-detection directory",
-			substring: "/tmp/gh-aw/threat-detection/",
-			message:   "should download to threat-detection directory",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Contains(t, stepsString, tt.substring, tt.message)
-		})
-	}
-}
-
-// TestBuildEchoAgentOutputsStep_GeneratesCorrectOutput tests agent outputs echo step generation
-func TestBuildEchoAgentOutputsStep_GeneratesCorrectOutput(t *testing.T) {
-	tests := []struct {
-		name        string
-		mainJobName string
-		checkOutput func(*testing.T, string)
-	}{
-		{
-			name:        "default agent job name",
-			mainJobName: "agent",
-			checkOutput: func(t *testing.T, output string) {
-				assert.Contains(t, output, "Echo agent output types", "should have descriptive step name")
-				assert.Contains(t, output, "AGENT_OUTPUT_TYPES: ${{ needs.agent.outputs.output_types }}", "should reference agent job outputs")
-				assert.Contains(t, output, "echo \"Agent output-types: $AGENT_OUTPUT_TYPES\"", "should echo the output types")
-			},
-		},
-		{
-			name:        "custom job name",
-			mainJobName: "custom_agent",
-			checkOutput: func(t *testing.T, output string) {
-				assert.Contains(t, output, "needs.custom_agent.outputs.output_types", "should reference custom agent job outputs")
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			compiler := createTestCompiler(t)
-			steps := compiler.buildEchoAgentOutputsStep(tt.mainJobName)
-			stepsString := strings.Join(steps, "")
-
-			tt.checkOutput(t, stepsString)
-		})
-	}
+	templateContent := string(data)
+	assert.Contains(t, templateContent, "npm Lockfile Validation", "template should include npm lockfile validation guidance")
+	assert.Contains(t, templateContent, "npm view <package>@<version> --json", "template should document how to fetch current npm metadata")
+	assert.Contains(t, templateContent, "Confirm the package version exists in the npm registry", "template should require verifying npm package existence")
+	assert.Contains(t, templateContent, "Confirm `resolved` matches npm's official tarball URL for that exact version", "template should require validating resolved tarball URL")
+	assert.Contains(t, templateContent, "Confirm `integrity` matches npm's official integrity hash for that exact version", "template should require validating integrity hash")
+	assert.Contains(t, templateContent, "Treat stale-version claims as false positives", "template should avoid stale metadata false positives")
 }
 
 // TestBuildThreatDetectionAnalysisStep_ConfiguresEnvironment tests threat analysis step generation
@@ -291,7 +212,7 @@ func TestBuildThreatDetectionAnalysisStep_ConfiguresEnvironment(t *testing.T) {
 			name: "includes HAS_PATCH env var",
 			data: createTestWorkflowData(t, &ThreatDetectionConfig{}),
 			checkStep: func(t *testing.T, stepsString string) {
-				assert.Contains(t, stepsString, "HAS_PATCH: ${{ needs.agent.outputs.has_patch }}", "should include HAS_PATCH env var from agent job outputs")
+				assert.Contains(t, stepsString, "HAS_PATCH: ${{ needs.agent.outputs.has_patch }}", "should include HAS_PATCH env var from agent job output")
 			},
 		},
 	}
@@ -299,7 +220,7 @@ func TestBuildThreatDetectionAnalysisStep_ConfiguresEnvironment(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			compiler := createTestCompiler(t)
-			steps := compiler.buildThreatDetectionAnalysisStep(tt.data, "agent")
+			steps := compiler.buildThreatDetectionAnalysisStep(tt.data)
 			stepsString := strings.Join(steps, "")
 
 			tt.checkStep(t, stepsString)

@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "📊"
 description: Generates high-quality data visualizations and trend charts using Python scientific computing libraries
 on:
   workflow_dispatch:
@@ -7,19 +9,28 @@ permissions:
   actions: read
   issues: read
   pull-requests: read
-engine: copilot
+engine:
+  id: copilot
+  copilot-sdk: true
 tools:
+  cli-proxy: true
   agentic-workflows:
   edit:
 imports:
-  - shared/mood.md
   - shared/charts-with-trending.md
+  - shared/otlp.md
 safe-outputs:
-  upload-asset:
+  upload-artifact:
+    max-uploads: 3
+    retention-days: 30
+    skip-archive: true
   create-discussion:
+    expires: 1d
     category: "artifacts"
     max: 1
 timeout-minutes: 15
+
+
 ---
 
 # Python Data Visualization Generator
@@ -170,3 +181,5 @@ This report contains data visualizations and trending analysis generated using P
 - ✅ **Document Cache**: Report on cache status and trending capabilities
 
 Refer to the Charts with Trending Guide (imported above) for complete examples, trending patterns, cache-memory integration, and best practices.
+
+{{#runtime-import shared/noop-reminder.md}}

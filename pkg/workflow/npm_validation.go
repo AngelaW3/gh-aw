@@ -1,3 +1,5 @@
+//go:build !js && !wasm
+
 // This file provides NPM package validation for agentic workflows.
 //
 // # NPM Package Validation
@@ -15,7 +17,7 @@
 // NPM package validation queries the npm registry using the npm CLI:
 //   - Uses `npm view <package> name` to check package existence
 //   - Returns hard errors if packages don't exist (unlike pip validation)
-//   - Requires npm to be installed on the system
+//   - Returns ErrNpmNotAvailable (treated as a warning) when npm is not installed
 //
 // # When to Add Validation Here
 //
@@ -38,10 +40,9 @@ import (
 	"strings"
 
 	"github.com/github/gh-aw/pkg/console"
-	"github.com/github/gh-aw/pkg/logger"
 )
 
-var npmValidationLog = logger.New("workflow:npm_validation")
+var npmValidationLog = newValidationLogger("npm")
 
 // validateNpxPackages validates that npx packages are available on npm registry
 func (c *Compiler) validateNpxPackages(workflowData *WorkflowData) error {
@@ -53,25 +54,42 @@ func (c *Compiler) validateNpxPackages(workflowData *WorkflowData) error {
 
 	npmValidationLog.Printf("Validating %d npx packages", len(packages))
 
+	// Reject any package names starting with '-' before invoking npm.
+	// These would be interpreted as flags by the npm CLI (argument injection).
+	if err := rejectHyphenPrefixPackages(packages, "npx"); err != nil {
+		npmValidationLog.Printf("npx package name validation failed: %v", err)
+		return err
+	}
+
+	// Validate each package name against the npm naming rules.
+	// This provides a second layer of defence against names that could be
+	// misinterpreted by the npm CLI even after the hyphen-prefix check.
+	for _, pkg := range packages {
+		if err := validateNpmPackageName(pkg); err != nil {
+			npmValidationLog.Printf("npm package name validation failed: %v", err)
+			return NewValidationError(
+				"npx.packages",
+				"invalid npm package name",
+				err.Error(),
+				fmt.Sprintf("npm package names must match @scope/name or name (lowercase alphanumeric, hyphens, dots, underscores).\n\nInvalid name: %q", pkg),
+			)
+		}
+	}
+
 	// Check if npm is available
 	_, err := exec.LookPath("npm")
 	if err != nil {
 		npmValidationLog.Print("npm command not found, cannot validate npx packages")
-		return NewOperationError(
-			"validate",
-			"npx packages",
-			"",
-			err,
-			"Install Node.js and npm to enable npx package validation:\n\nUsing nvm (recommended):\n$ nvm install --lts\n\nOr download from https://nodejs.org\n\nAlternatively, disable validation by setting GH_AW_SKIP_NPX_VALIDATION=true",
-		)
+		return ErrNpmNotAvailable
 	}
 
 	var errors []string
 	for _, pkg := range packages {
 		npmValidationLog.Printf("Validating npm package: %s", pkg)
 
-		// Use npm view to check if package exists
-		cmd := exec.Command("npm", "view", pkg, "name")
+		// Use npm view to check if package exists.
+		// Pass -- to prevent the package name being interpreted as a flag (argument injection defence).
+		cmd := exec.Command("npm", "view", "--", pkg, "name")
 		output, err := cmd.CombinedOutput()
 
 		if err != nil {
@@ -80,7 +98,7 @@ func (c *Compiler) validateNpxPackages(workflowData *WorkflowData) error {
 		} else {
 			npmValidationLog.Printf("Package validated successfully: %s", pkg)
 			if c.verbose {
-				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("✓ npm package validated: %s", pkg)))
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessage("✓ npm package validated: "+pkg))
 			}
 		}
 	}

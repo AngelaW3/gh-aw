@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -30,14 +31,26 @@ func UpdateFieldInFrontmatter(content, fieldName, fieldValue string) (string, er
 		frontmatterEditorLog.Printf("Using raw frontmatter lines for field update (%d lines)", len(result.FrontmatterLines))
 		// Look for existing field in the raw lines
 		fieldUpdated := false
-		frontmatterLines := make([]string, len(result.FrontmatterLines))
-		copy(frontmatterLines, result.FrontmatterLines)
+		skipChildren := false
+		fieldIndentLevel := 0
+		newFrontmatterLines := make([]string, 0, len(result.FrontmatterLines))
 
-		// Try to find and update the field in place
-		for i, line := range frontmatterLines {
+		for _, line := range result.FrontmatterLines {
 			trimmedLine := strings.TrimSpace(line)
+
+			// If we just updated the field, skip its child lines (block mapping values)
+			if skipChildren {
+				currentIndent := len(line) - len(strings.TrimLeft(line, " \t"))
+				if currentIndent > fieldIndentLevel {
+					// This line is a child of the replaced field — drop it
+					continue
+				}
+				// No longer in the child block
+				skipChildren = false
+			}
+
 			// Check if this line contains our field
-			if strings.HasPrefix(trimmedLine, fieldName+":") {
+			if !fieldUpdated && strings.HasPrefix(trimmedLine, fieldName+":") {
 				// Preserve the original indentation and comments
 				leadingSpace := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
 
@@ -49,28 +62,35 @@ func UpdateFieldInFrontmatter(content, fieldName, fieldValue string) (string, er
 				}
 
 				// Update the field value while preserving formatting
+				var updatedLine string
 				if comment != "" {
-					frontmatterLines[i] = fmt.Sprintf("%s%s: %s %s", leadingSpace, fieldName, fieldValue, comment)
+					updatedLine = fmt.Sprintf("%s%s: %s %s", leadingSpace, fieldName, fieldValue, comment)
 				} else {
-					frontmatterLines[i] = fmt.Sprintf("%s%s: %s", leadingSpace, fieldName, fieldValue)
+					updatedLine = fmt.Sprintf("%s%s: %s", leadingSpace, fieldName, fieldValue)
 				}
+				newFrontmatterLines = append(newFrontmatterLines, updatedLine)
 				fieldUpdated = true
-				frontmatterEditorLog.Printf("Updated existing field %s in place (line %d)", fieldName, i+1)
-				break
+				// Track the indent level so we can skip any child lines that follow
+				fieldIndentLevel = len(leadingSpace)
+				skipChildren = true
+				frontmatterEditorLog.Printf("Updated existing field %s", fieldName)
+				continue
 			}
+
+			newFrontmatterLines = append(newFrontmatterLines, line)
 		}
 
 		// If field wasn't found in the raw lines, add it at the end
 		if !fieldUpdated {
 			newField := fmt.Sprintf("%s: %s", fieldName, fieldValue)
-			frontmatterLines = append(frontmatterLines, newField)
+			newFrontmatterLines = append(newFrontmatterLines, newField)
 			frontmatterEditorLog.Printf("Added new field %s at end of frontmatter", fieldName)
 		}
 
 		// Reconstruct the file with preserved formatting
 		var lines []string
 		lines = append(lines, "---")
-		lines = append(lines, frontmatterLines...)
+		lines = append(lines, newFrontmatterLines...)
 		lines = append(lines, "---")
 		if result.Markdown != "" {
 			// Add empty line before markdown content to match original format
@@ -121,7 +141,9 @@ func updateFieldInFrontmatterFallback(result *parser.FrontmatterResult, fieldNam
 
 // addFieldToFrontmatter adds a new field to the frontmatter while preserving formatting.
 // This is used when we know the field doesn't exist yet.
-func addFieldToFrontmatter(content, fieldName, fieldValue string) (string, error) {
+// When trailingBlankLine is true, a blank line is appended after the new field to provide
+// visual separation from fields added subsequently (e.g., separating engine from source).
+func addFieldToFrontmatter(content, fieldName, fieldValue string, trailingBlankLine bool) (string, error) {
 	// Parse frontmatter using parser package
 	result, err := parser.ExtractFrontmatterFromContent(content)
 	if err != nil {
@@ -139,12 +161,14 @@ func addFieldToFrontmatter(content, fieldName, fieldValue string) (string, error
 		}
 
 		// Field doesn't exist, add it manually to preserve formatting
-		frontmatterLines := make([]string, len(result.FrontmatterLines))
-		copy(frontmatterLines, result.FrontmatterLines)
+		frontmatterLines := append([]string(nil), result.FrontmatterLines...)
 
 		// Add field at the end of the frontmatter, preserving original formatting
 		newField := fmt.Sprintf("%s: %s", fieldName, fieldValue)
 		frontmatterLines = append(frontmatterLines, newField)
+		if trailingBlankLine {
+			frontmatterLines = append(frontmatterLines, "")
+		}
 
 		// Reconstruct the file with preserved formatting
 		var lines []string
@@ -213,7 +237,7 @@ func RemoveFieldFromOnTrigger(content, fieldName string) (string, error) {
 		skipNextLine := false
 		fieldIndentLevel := 0
 
-		for i := 0; i < len(result.FrontmatterLines); i++ {
+		for i := range len(result.FrontmatterLines) {
 			line := result.FrontmatterLines[i]
 			trimmedLine := strings.TrimSpace(line)
 
@@ -302,7 +326,7 @@ func SetFieldInOnTrigger(content, fieldName, fieldValue string) (string, error) 
 	// Check if frontmatter exists
 	if result.Frontmatter == nil {
 		// No frontmatter, cannot set nested field without 'on' block
-		return "", fmt.Errorf("no frontmatter found, cannot set field in 'on' trigger")
+		return "", errors.New("no frontmatter found, cannot set field in 'on' trigger")
 	}
 
 	// Check if 'on' field exists
@@ -334,14 +358,14 @@ func SetFieldInOnTrigger(content, fieldName, fieldValue string) (string, error) 
 		}
 
 		// No frontmatter lines, cannot create 'on' block
-		return "", fmt.Errorf("no frontmatter found, cannot set field in 'on' trigger")
+		return "", errors.New("no frontmatter found, cannot set field in 'on' trigger")
 	}
 
 	// Check if 'on' is an object (map)
 	_, isMap := onValue.(map[string]any)
 	if !isMap {
 		// 'on' is not a map (might be a string), cannot set field
-		return "", fmt.Errorf("'on' field is not an object, cannot set nested field")
+		return "", errors.New("'on' field is not an object, cannot set nested field")
 	}
 
 	// Work with raw frontmatter lines to preserve formatting
@@ -353,7 +377,7 @@ func SetFieldInOnTrigger(content, fieldName, fieldValue string) (string, error) 
 		onIndentLevel := 0
 		fieldUpdated := false
 
-		for i := 0; i < len(result.FrontmatterLines); i++ {
+		for i := range len(result.FrontmatterLines) {
 			line := result.FrontmatterLines[i]
 			trimmedLine := strings.TrimSpace(line)
 
@@ -451,5 +475,94 @@ func SetFieldInOnTrigger(content, fieldName, fieldValue string) (string, error) 
 
 	// This should rarely happen since we already checked for frontmatter existence
 	frontmatterEditorLog.Printf("No raw frontmatter lines available")
-	return "", fmt.Errorf("no frontmatter lines available to modify")
+	return "", errors.New("no frontmatter lines available to modify")
+}
+
+// UpdateScheduleInOnBlock updates the "schedule" sub-key inside the "on:" block mapping in
+// the workflow frontmatter. It replaces the existing schedule value—whether a scalar
+// (schedule: daily) or a list (schedule:\n  - cron: "0 9 * * *")—with a new scalar
+// expression, while preserving all sibling trigger keys (e.g., workflow_dispatch, push).
+func UpdateScheduleInOnBlock(content, scheduleExpr string) (string, error) {
+	frontmatterEditorLog.Printf("Updating schedule in on: block to %q", scheduleExpr)
+
+	result, err := parser.ExtractFrontmatterFromContent(content)
+	if err != nil {
+		return "", fmt.Errorf("failed to parse frontmatter: %w", err)
+	}
+
+	if len(result.FrontmatterLines) == 0 {
+		return "", errors.New("no frontmatter lines available to modify")
+	}
+
+	frontmatterLines := make([]string, 0, len(result.FrontmatterLines))
+	inOnBlock := false
+	onIndentLevel := 0
+	scheduleFound := false
+	skipScheduleChildren := false
+	scheduleIndentLevel := 0
+
+	for _, line := range result.FrontmatterLines {
+		trimmedLine := strings.TrimSpace(line)
+		currentIndent := len(line) - len(strings.TrimLeft(line, " \t"))
+
+		// Detect the start of the 'on:' block (bare "on:" key, with optional trailing comment).
+		if !inOnBlock &&
+			(trimmedLine == "on:" || trimmedLine == `"on":` ||
+				strings.HasPrefix(trimmedLine, "on: #") || strings.HasPrefix(trimmedLine, `"on": #`)) {
+			inOnBlock = true
+			onIndentLevel = currentIndent
+			frontmatterLines = append(frontmatterLines, line)
+			continue
+		}
+
+		if inOnBlock {
+			// Drop child lines of the schedule: key (e.g., "- cron: daily").
+			if skipScheduleChildren {
+				if currentIndent > scheduleIndentLevel {
+					continue
+				}
+				skipScheduleChildren = false
+			}
+
+			// Exit the on: block when a non-empty, non-comment line appears at or above on: indent.
+			if trimmedLine != "" && !strings.HasPrefix(trimmedLine, "#") && currentIndent <= onIndentLevel {
+				inOnBlock = false
+				frontmatterLines = append(frontmatterLines, line)
+				continue
+			}
+
+			// Replace the schedule: line (handles both scalar and bare-key forms).
+			if !scheduleFound &&
+				(trimmedLine == "schedule:" ||
+					strings.HasPrefix(trimmedLine, "schedule: ") ||
+					strings.HasPrefix(trimmedLine, "schedule:\t")) {
+				leadingSpace := line[:currentIndent]
+				frontmatterLines = append(frontmatterLines, fmt.Sprintf("%sschedule: %s", leadingSpace, scheduleExpr))
+				scheduleFound = true
+				scheduleIndentLevel = currentIndent
+				skipScheduleChildren = true
+				frontmatterEditorLog.Printf("Updated schedule in on: block to %q", scheduleExpr)
+				continue
+			}
+
+			frontmatterLines = append(frontmatterLines, line)
+			continue
+		}
+
+		frontmatterLines = append(frontmatterLines, line)
+	}
+
+	if !scheduleFound {
+		return "", errors.New("schedule key not found inside on: block")
+	}
+
+	var lines []string
+	lines = append(lines, "---")
+	lines = append(lines, frontmatterLines...)
+	lines = append(lines, "---")
+	if result.Markdown != "" {
+		lines = append(lines, "")
+		lines = append(lines, result.Markdown)
+	}
+	return strings.Join(lines, "\n"), nil
 }

@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🦅"
 name: Dev Hawk
 description: Monitors development workflow activities and provides real-time alerts and insights on pull requests and CI status
 on:
@@ -14,11 +16,11 @@ permissions:
   contents: read
   actions: read
   pull-requests: read
-engine: copilot
+  copilot-requests: write
+engine:
+  id: copilot
+  copilot-sdk: true
 tools:
-  agentic-workflows:
-  github:
-    toolsets: [pull_requests, actions, repos]
   bash:
     - "gh agent-task create *"
 safe-outputs:
@@ -26,14 +28,18 @@ safe-outputs:
     max: 1
     target: "*"
   messages:
-    footer: "> 🦅 *Observed from above by [{workflow_name}]({run_url})*"
+    footer: "> 🦅 *Observed from above by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
     run-started: "🦅 Dev Hawk circles the sky! [{workflow_name}]({run_url}) is monitoring this {event_type} from above..."
     run-success: "🦅 Hawk eyes report! [{workflow_name}]({run_url}) has completed reconnaissance. Intel delivered! 🎯"
     run-failure: "🦅 Hawk down! [{workflow_name}]({run_url}) {status}. The skies grow quiet..."
 timeout-minutes: 15
 strict: true
 imports:
-  - shared/mood.md
+  - uses: shared/meta-analysis-base.md
+    with:
+      toolsets: [pull_requests, actions, repos]
+  - shared/reporting.md
+  - shared/otlp.md
 ---
 
 # Dev Hawk - Development Workflow Monitor
@@ -138,7 +144,7 @@ You monitor "Dev" workflow completions on copilot/* branches (workflow_dispatch 
 
 **Success:**
 ```markdown
-# ✅ Dev Hawk Report - Success
+### ✅ Dev Hawk Report - Success
 **Workflow**: [#${{ github.event.workflow_run.run_number }}](${{ github.event.workflow_run.html_url }})
 - Status: ${{ github.event.workflow_run.conclusion }}
 - Commit: ${{ github.event.workflow_run.head_sha }}
@@ -148,30 +154,34 @@ Dev workflow completed successfully! 🎉
 
 **Failure (with root cause identified):**
 ```markdown
-# ⚠️ Dev Hawk Report - Failure Analysis
+### ⚠️ Dev Hawk Report - Failure Analysis
 **Workflow**: [#${{ github.event.workflow_run.run_number }}](${{ github.event.workflow_run.html_url }})
 - Status: ${{ github.event.workflow_run.conclusion }}
 - Commit: ${{ github.event.workflow_run.head_sha }}
 
-## Root Cause Analysis
+#### Root Cause Analysis
 [Detailed explanation of what went wrong, correlating audit errors with PR changes]
 
-### Affected Files
+##### Affected Files
 - `path/to/file.ext` - [Specific issue found]
 - `path/to/another.ext` - [Another issue if applicable]
 
-## Error Details
+<details>
+<summary>🔍 Error Details</summary>
+
 ```
 [Key error messages from audit]
 ```
 
-## Agent Task Created
+</details>
+
+#### Agent Task Created
 🤖 I've created an agent task for Copilot to fix this issue:
 - Task: [Agent Task URL or ID]
 
 The task includes detailed instructions on what needs to be fixed and how to verify the solution.
 
-## Manual Review
+#### Manual Review
 If you prefer to fix this manually:
 - [ ] [Specific fix step 1]
 - [ ] [Specific fix step 2]
@@ -180,18 +190,22 @@ If you prefer to fix this manually:
 
 **Failure (without clear root cause):**
 ```markdown
-# ⚠️ Dev Hawk Report - Failure
+### ⚠️ Dev Hawk Report - Failure
 **Workflow**: [#${{ github.event.workflow_run.run_number }}](${{ github.event.workflow_run.html_url }})
 - Status: ${{ github.event.workflow_run.conclusion }}
 - Commit: ${{ github.event.workflow_run.head_sha }}
 
-## Analysis Summary
+#### Analysis Summary
 [Summary of failure from audit]
 
-## Key Errors
+<details>
+<summary>🔍 Key Errors</summary>
+
 [Error messages and patterns found]
 
-## Investigation Needed
+</details>
+
+#### Investigation Needed
 I couldn't automatically determine the exact root cause. This may require:
 - [ ] Manual review of the error logs
 - [ ] Deeper investigation of [specific area]
@@ -237,3 +251,5 @@ Only create an agent task if ALL of these are true:
 If any are false, provide analysis in comment but don't create a task.
 
 **Security**: Process only workflow_dispatch runs (filtered by `if`), same-repo PRs only, don't execute untrusted code from logs
+
+{{#runtime-import shared/noop-reminder.md}}

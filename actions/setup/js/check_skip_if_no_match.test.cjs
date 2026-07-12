@@ -1,6 +1,7 @@
 // @ts-check
 import { describe, it, expect, beforeEach } from "vitest";
 const { main } = require("./check_skip_if_no_match.cjs");
+const { ERR_API, ERR_CONFIG } = require("./error_codes.cjs");
 
 describe("check_skip_if_no_match", () => {
   let mockCore;
@@ -18,6 +19,10 @@ describe("check_skip_if_no_match", () => {
       warnings: [],
       errors: [],
       outputs: {},
+      summary: {
+        addRaw: () => mockCore.summary,
+        write: async () => {},
+      },
     };
 
     mockCore.info = msg => {
@@ -62,7 +67,7 @@ describe("check_skip_if_no_match", () => {
 
     await main();
 
-    expect(mockCore.errors).toContain("Configuration error: GH_AW_SKIP_QUERY not specified.");
+    expect(mockCore.errors).toContain(`${ERR_CONFIG}: Configuration error: GH_AW_SKIP_QUERY not specified.`);
   });
 
   it("should fail when GH_AW_WORKFLOW_NAME is not specified", async () => {
@@ -71,7 +76,7 @@ describe("check_skip_if_no_match", () => {
 
     await main();
 
-    expect(mockCore.errors).toContain("Configuration error: GH_AW_WORKFLOW_NAME not specified.");
+    expect(mockCore.errors).toContain(`${ERR_CONFIG}: Configuration error: GH_AW_WORKFLOW_NAME not specified.`);
   });
 
   it("should fail when GH_AW_SKIP_MIN_MATCHES is not a valid positive integer", async () => {
@@ -81,7 +86,7 @@ describe("check_skip_if_no_match", () => {
 
     await main();
 
-    expect(mockCore.errors).toContain('Configuration error: GH_AW_SKIP_MIN_MATCHES must be a positive integer, got "invalid".');
+    expect(mockCore.errors).toContain(`${ERR_CONFIG}: Configuration error: GH_AW_SKIP_MIN_MATCHES must be a positive integer, got "invalid".`);
   });
 
   it("should fail when GH_AW_SKIP_MIN_MATCHES is zero", async () => {
@@ -91,7 +96,7 @@ describe("check_skip_if_no_match", () => {
 
     await main();
 
-    expect(mockCore.errors).toContain('Configuration error: GH_AW_SKIP_MIN_MATCHES must be a positive integer, got "0".');
+    expect(mockCore.errors).toContain(`${ERR_CONFIG}: Configuration error: GH_AW_SKIP_MIN_MATCHES must be a positive integer, got "0".`);
   });
 
   it("should use default min matches of 1 when not specified", async () => {
@@ -195,7 +200,7 @@ describe("check_skip_if_no_match", () => {
 
     await main();
 
-    expect(mockCore.errors).toContain("Failed to execute search query: API rate limit exceeded");
+    expect(mockCore.errors).toContain(`${ERR_API}: Failed to execute search query: API rate limit exceeded`);
   });
 
   it("should log info messages during execution", async () => {
@@ -213,5 +218,42 @@ describe("check_skip_if_no_match", () => {
     expect(mockCore.infos).toContain("Minimum matches threshold: 5");
     expect(mockCore.infos).toContain("Scoped query: is:open is:issue label:enhancement repo:test-owner/test-repo");
     expect(mockCore.infos).toContain("Search found 8 matching items");
+  });
+
+  it("should use raw query when GH_AW_SKIP_SCOPE is 'none'", async () => {
+    process.env.GH_AW_SKIP_QUERY = "org:myorg label:agent-fix is:issue is:open";
+    process.env.GH_AW_WORKFLOW_NAME = "test-workflow";
+    process.env.GH_AW_SKIP_SCOPE = "none";
+    delete process.env.GH_AW_SKIP_MIN_MATCHES;
+
+    let capturedQuery;
+    mockGithub.rest.search.issuesAndPullRequests = async ({ q }) => {
+      capturedQuery = q;
+      return { data: { total_count: 3 } };
+    };
+
+    await main();
+
+    expect(capturedQuery).toBe("org:myorg label:agent-fix is:issue is:open");
+    expect(mockCore.infos).toContain("Using raw query (scope: none): org:myorg label:agent-fix is:issue is:open");
+    expect(mockCore.outputs["skip_no_match_check_ok"]).toBe("true");
+  });
+
+  it("should scope query to repo when GH_AW_SKIP_SCOPE is not set", async () => {
+    process.env.GH_AW_SKIP_QUERY = "is:issue is:open label:bug";
+    process.env.GH_AW_WORKFLOW_NAME = "test-workflow";
+    delete process.env.GH_AW_SKIP_SCOPE;
+    delete process.env.GH_AW_SKIP_MIN_MATCHES;
+
+    let capturedQuery;
+    mockGithub.rest.search.issuesAndPullRequests = async ({ q }) => {
+      capturedQuery = q;
+      return { data: { total_count: 1 } };
+    };
+
+    await main();
+
+    expect(capturedQuery).toBe("is:issue is:open label:bug repo:test-owner/test-repo");
+    expect(mockCore.infos).toContain("Scoped query: is:issue is:open label:bug repo:test-owner/test-repo");
   });
 });

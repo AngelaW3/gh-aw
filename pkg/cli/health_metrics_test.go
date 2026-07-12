@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/github/gh-aw/pkg/console"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -78,7 +79,7 @@ func TestCalculateWorkflowHealth(t *testing.T) {
 			}
 
 			if len(tt.runs) > 0 {
-				assert.Equal(t, len(tt.runs), health.TotalRuns, "Total runs should match")
+				assert.Len(t, tt.runs, health.TotalRuns, "Total runs should match")
 			}
 
 			// Check below threshold flag
@@ -157,52 +158,6 @@ func TestCalculateTrend(t *testing.T) {
 	}
 }
 
-func TestFormatDuration(t *testing.T) {
-	tests := []struct {
-		name     string
-		duration time.Duration
-		expected string
-	}{
-		{
-			name:     "zero duration",
-			duration: 0,
-			expected: "0s",
-		},
-		{
-			name:     "seconds only",
-			duration: 45 * time.Second,
-			expected: "45s",
-		},
-		{
-			name:     "minutes only",
-			duration: 5 * time.Minute,
-			expected: "5m",
-		},
-		{
-			name:     "minutes and seconds",
-			duration: 2*time.Minute + 30*time.Second,
-			expected: "2m 30s",
-		},
-		{
-			name:     "hours only",
-			duration: 2 * time.Hour,
-			expected: "2h",
-		},
-		{
-			name:     "hours and minutes",
-			duration: 1*time.Hour + 15*time.Minute,
-			expected: "1h 15m",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := formatDuration(tt.duration)
-			assert.Equal(t, tt.expected, result, "Formatted duration should match")
-		})
-	}
-}
-
 func TestGroupRunsByWorkflow(t *testing.T) {
 	runs := []WorkflowRun{
 		{WorkflowName: "workflow-a", Conclusion: "success"},
@@ -218,22 +173,6 @@ func TestGroupRunsByWorkflow(t *testing.T) {
 	assert.Len(t, grouped["workflow-a"], 2, "workflow-a should have 2 runs")
 	assert.Len(t, grouped["workflow-b"], 2, "workflow-b should have 2 runs")
 	assert.Len(t, grouped["workflow-c"], 1, "workflow-c should have 1 run")
-}
-
-func TestFilterWorkflowsByName(t *testing.T) {
-	runs := []WorkflowRun{
-		{WorkflowName: "workflow-a", Conclusion: "success"},
-		{WorkflowName: "workflow-b", Conclusion: "success"},
-		{WorkflowName: "workflow-a", Conclusion: "failure"},
-		{WorkflowName: "workflow-c", Conclusion: "success"},
-	}
-
-	filtered := FilterWorkflowsByName(runs, "workflow-a")
-
-	assert.Len(t, filtered, 2, "Should filter to 2 runs for workflow-a")
-	for _, run := range filtered {
-		assert.Equal(t, "workflow-a", run.WorkflowName, "All filtered runs should be workflow-a")
-	}
 }
 
 func TestCalculateHealthSummary(t *testing.T) {
@@ -313,44 +252,8 @@ func TestFormatTokens(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := formatTokens(tt.tokens)
+			result := console.FormatTokens(tt.tokens)
 			assert.Equal(t, tt.expected, result, "Formatted tokens should match")
-		})
-	}
-}
-
-func TestFormatCost(t *testing.T) {
-	tests := []struct {
-		name     string
-		cost     float64
-		expected string
-	}{
-		{
-			name:     "zero cost",
-			cost:     0.0,
-			expected: "-",
-		},
-		{
-			name:     "very small cost",
-			cost:     0.0001,
-			expected: "< 0.001",
-		},
-		{
-			name:     "small cost",
-			cost:     0.123,
-			expected: "0.123",
-		},
-		{
-			name:     "large cost",
-			cost:     5.678,
-			expected: "5.678",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := formatCost(tt.cost)
-			assert.Equal(t, tt.expected, result, "Formatted cost should match")
 		})
 	}
 }

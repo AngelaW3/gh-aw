@@ -7,13 +7,17 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/github/gh-aw/pkg/setutil"
+	"github.com/github/gh-aw/pkg/stringutil"
 )
 
 var mcpInspectServerLog = logger.New("cli:mcp_inspect_server")
@@ -48,7 +52,7 @@ func (h *headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 }
 
 // inspectMCPServer connects to an MCP server and queries its capabilities
-func inspectMCPServer(config parser.MCPServerConfig, toolFilter string, verbose bool, useActionsSecrets bool) error {
+func inspectMCPServer(config parser.RegistryMCPServerConfig, toolFilter string, verbose bool, useActionsSecrets bool) error {
 	mcpInspectServerLog.Printf("Inspecting MCP server: name=%s, type=%s", config.Name, config.Type)
 	fmt.Fprintf(os.Stderr, "%s %s (%s)\n",
 		console.FormatCommandMessage(config.Name),
@@ -91,16 +95,16 @@ func inspectMCPServer(config parser.MCPServerConfig, toolFilter string, verbose 
 }
 
 // buildConnectionString creates a display string for the connection details
-func buildConnectionString(config parser.MCPServerConfig) string {
+func buildConnectionString(config parser.RegistryMCPServerConfig) string {
 	switch config.Type {
 	case "stdio":
 		if config.Container != "" {
-			return fmt.Sprintf("docker: %s", config.Container)
+			return "docker: " + config.Container
 		}
 		if len(config.Args) > 0 {
 			return fmt.Sprintf("cmd: %s %s", config.Command, strings.Join(config.Args, " "))
 		}
-		return fmt.Sprintf("cmd: %s", config.Command)
+		return "cmd: " + config.Command
 	case "http":
 		return config.URL
 	default:
@@ -109,7 +113,8 @@ func buildConnectionString(config parser.MCPServerConfig) string {
 }
 
 // connectToMCPServer establishes a connection to the MCP server and queries its capabilities
-func connectToMCPServer(config parser.MCPServerConfig, verbose bool) (*parser.MCPServerInfo, error) {
+func connectToMCPServer(config parser.RegistryMCPServerConfig, verbose bool) (*parser.MCPServerInfo, error) {
+	mcpInspectServerLog.Printf("Connecting to MCP server: name=%s, type=%s", config.Name, config.Type)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -127,7 +132,8 @@ func connectToMCPServer(config parser.MCPServerConfig, verbose bool) (*parser.MC
 }
 
 // connectStdioMCPServer connects to a stdio-based MCP server using the Go SDK
-func connectStdioMCPServer(ctx context.Context, config parser.MCPServerConfig, verbose bool) (*parser.MCPServerInfo, error) {
+func connectStdioMCPServer(ctx context.Context, config parser.RegistryMCPServerConfig, verbose bool) (*parser.MCPServerInfo, error) {
+	mcpInspectServerLog.Printf("Connecting to stdio MCP server: command=%s, args=%d", config.Command, len(config.Args))
 	if verbose {
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Starting stdio MCP server: %s %s", config.Command, strings.Join(config.Args, " "))))
 	}
@@ -144,10 +150,12 @@ func connectStdioMCPServer(ctx context.Context, config parser.MCPServerConfig, v
 	if config.Container != "" {
 		// Docker container mode
 		args := append([]string{"run", "--rm", "-i"}, config.Args...)
-		cmd = exec.Command("docker", args...)
+		cmd = exec.CommandContext(ctx, "docker", args...)
 	} else {
 		// Direct command mode
-		cmd = exec.Command(config.Command, config.Args...)
+		// #nosec G204 -- config.Command is validated via exec.LookPath above (line 138);
+		// exec.Command with separate args (not shell execution) prevents shell injection.
+		cmd = exec.CommandContext(ctx, config.Command, config.Args...)
 	}
 
 	// Set environment variables
@@ -159,7 +167,9 @@ func connectStdioMCPServer(ctx context.Context, config parser.MCPServerConfig, v
 	}
 
 	// Create MCP client and connect
-	client := mcp.NewClient(&mcp.Implementation{Name: "gh-aw-inspector", Version: "1.0.0"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "gh-aw-inspector", Version: "1.0.0"}, &mcp.ClientOptions{
+		Logger: logger.NewSlogLoggerWithHandler(mcpInspectServerLog),
+	})
 	transport := &mcp.CommandTransport{Command: cmd}
 
 	// Create a timeout context for connection
@@ -188,8 +198,8 @@ func connectStdioMCPServer(ctx context.Context, config parser.MCPServerConfig, v
 	// List tools
 	listToolsCtx, cancel := context.WithTimeout(ctx, MCPOperationTimeout)
 	defer cancel()
-
 	toolsResult, err := session.ListTools(listToolsCtx, &mcp.ListToolsParams{})
+	cancel()
 	if err != nil {
 		if verbose {
 			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to list tools: %v", err)))
@@ -201,8 +211,8 @@ func connectStdioMCPServer(ctx context.Context, config parser.MCPServerConfig, v
 	// List resources
 	listResourcesCtx, cancel := context.WithTimeout(ctx, MCPOperationTimeout)
 	defer cancel()
-
 	resourcesResult, err := session.ListResources(listResourcesCtx, &mcp.ListResourcesParams{})
+	cancel()
 	if err != nil {
 		if verbose {
 			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to list resources: %v", err)))
@@ -213,45 +223,28 @@ func connectStdioMCPServer(ctx context.Context, config parser.MCPServerConfig, v
 
 	// Note: Roots are not directly available via MCP protocol in the current spec,
 	// so we'll keep an empty list or try to infer from resources
-	for _, resource := range info.Resources {
-		// Simple heuristic: extract root URIs from resources
-		if strings.Contains(resource.URI, "://") {
-			parts := strings.SplitN(resource.URI, "://", 2)
-			if len(parts) == 2 {
-				rootURI := parts[0] + "://"
-				// Check if we already have this root
-				found := false
-				for _, root := range info.Roots {
-					if root.URI == rootURI {
-						found = true
-						break
-					}
-				}
-				if !found {
-					info.Roots = append(info.Roots, &mcp.Root{
-						URI:  rootURI,
-						Name: parts[0],
-					})
-				}
-			}
-		}
-	}
+	info.Roots = extractRootsFromResources(info.Resources)
 
 	return info, nil
 }
 
 // connectHTTPMCPServer connects to an HTTP-based MCP server using the Go SDK
-func connectHTTPMCPServer(ctx context.Context, config parser.MCPServerConfig, verbose bool) (*parser.MCPServerInfo, error) {
+func connectHTTPMCPServer(ctx context.Context, config parser.RegistryMCPServerConfig, verbose bool) (*parser.MCPServerInfo, error) {
 	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Connecting to HTTP MCP server: %s", config.URL)))
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Connecting to HTTP MCP server: "+config.URL))
 	}
 
-	// Create MCP client
-	client := mcp.NewClient(&mcp.Implementation{Name: "gh-aw-inspector", Version: "1.0.0"}, nil)
+	// Create MCP client with logger for better debugging
+	client := mcp.NewClient(&mcp.Implementation{Name: "gh-aw-inspector", Version: "1.0.0"}, &mcp.ClientOptions{
+		Logger: logger.NewSlogLoggerWithHandler(mcpInspectServerLog),
+	})
 
-	// Create streamable client transport for HTTP
+	// Create streamable client transport for HTTP.
+	// DisableStandaloneSSE reduces resource usage: the inspector only queries
+	// capabilities and never needs to receive server-initiated messages.
 	transport := &mcp.StreamableClientTransport{
-		Endpoint: config.URL,
+		Endpoint:             config.URL,
+		DisableStandaloneSSE: true,
 	}
 
 	// Add custom headers if provided
@@ -296,8 +289,8 @@ func connectHTTPMCPServer(ctx context.Context, config parser.MCPServerConfig, ve
 	// List tools
 	listToolsCtx, cancel := context.WithTimeout(ctx, MCPOperationTimeout)
 	defer cancel()
-
 	toolsResult, err := session.ListTools(listToolsCtx, &mcp.ListToolsParams{})
+	cancel()
 	if err != nil {
 		if verbose {
 			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to list tools: %v", err)))
@@ -309,8 +302,8 @@ func connectHTTPMCPServer(ctx context.Context, config parser.MCPServerConfig, ve
 	// List resources
 	listResourcesCtx, cancel := context.WithTimeout(ctx, MCPOperationTimeout)
 	defer cancel()
-
 	resourcesResult, err := session.ListResources(listResourcesCtx, &mcp.ListResourcesParams{})
+	cancel()
 	if err != nil {
 		if verbose {
 			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to list resources: %v", err)))
@@ -320,21 +313,30 @@ func connectHTTPMCPServer(ctx context.Context, config parser.MCPServerConfig, ve
 	}
 
 	// Extract root URIs from resources (simple heuristic)
-	for _, resource := range info.Resources {
+	info.Roots = extractRootsFromResources(info.Resources)
+
+	return info, nil
+}
+
+// extractRootsFromResources infers root URIs from a list of resources by extracting
+// the scheme portion (e.g. "file://") of each resource URI.
+func extractRootsFromResources(resources []*mcp.Resource) []*mcp.Root {
+	var roots []*mcp.Root
+	for _, resource := range resources {
 		if strings.Contains(resource.URI, "://") {
 			parts := strings.SplitN(resource.URI, "://", 2)
 			if len(parts) == 2 {
 				rootURI := parts[0] + "://"
 				// Check if we already have this root
 				found := false
-				for _, root := range info.Roots {
+				for _, root := range roots {
 					if root.URI == rootURI {
 						found = true
 						break
 					}
 				}
 				if !found {
-					info.Roots = append(info.Roots, &mcp.Root{
+					roots = append(roots, &mcp.Root{
 						URI:  rootURI,
 						Name: parts[0],
 					})
@@ -342,12 +344,12 @@ func connectHTTPMCPServer(ctx context.Context, config parser.MCPServerConfig, ve
 			}
 		}
 	}
-
-	return info, nil
+	return roots
 }
 
 // displayServerCapabilities shows the server's tools, resources, and roots in formatted tables
 func displayServerCapabilities(info *parser.MCPServerInfo, toolFilter string) {
+	mcpInspectServerLog.Printf("Displaying server capabilities: tools=%d, resources=%d, toolFilter=%q", len(info.Tools), len(info.Resources), toolFilter)
 	// Display tools with allowed/not allowed status
 	if len(info.Tools) > 0 {
 		// If a specific tool is requested, show detailed information
@@ -364,9 +366,8 @@ func displayServerCapabilities(info *parser.MCPServerInfo, toolFilter string) {
 				ShowVerboseHint: false,
 			}
 
-			// Render the table using the shared helper
-			table := renderMCPToolTable(info, opts)
-			fmt.Print(table)
+			// Render the table using the shared helper and print to stdout (structured data)
+			fmt.Fprint(os.Stdout, renderMCPToolTable(info, opts))
 
 			// Add helpful hint about how to allow tools in workflow frontmatter
 			displayToolAllowanceHint(info)
@@ -388,10 +389,7 @@ func displayServerCapabilities(info *parser.MCPServerInfo, toolFilter string) {
 		rows := make([][]string, 0, len(info.Resources))
 
 		for _, resource := range info.Resources {
-			description := resource.Description
-			if len(description) > 40 {
-				description = description[:37] + "..."
-			}
+			description := stringutil.Truncate(resource.Description, 40)
 
 			mimeType := resource.MIMEType
 			if mimeType == "" {
@@ -401,11 +399,10 @@ func displayServerCapabilities(info *parser.MCPServerInfo, toolFilter string) {
 			rows = append(rows, []string{resource.URI, resource.Name, description, mimeType})
 		}
 
-		table := console.RenderTable(console.TableConfig{
+		fmt.Fprint(os.Stdout, console.RenderTable(console.TableConfig{
 			Headers: headers,
 			Rows:    rows,
-		})
-		fmt.Print(table)
+		}))
 	} else if toolFilter == "" {
 		fmt.Fprintf(os.Stderr, "\n%s\n", console.FormatWarningMessage("No resources available"))
 	}
@@ -421,11 +418,10 @@ func displayServerCapabilities(info *parser.MCPServerInfo, toolFilter string) {
 			rows = append(rows, []string{root.URI, root.Name})
 		}
 
-		table := console.RenderTable(console.TableConfig{
+		fmt.Fprint(os.Stdout, console.RenderTable(console.TableConfig{
 			Headers: headers,
 			Rows:    rows,
-		})
-		fmt.Print(table)
+		}))
 	} else if toolFilter == "" {
 		fmt.Fprintf(os.Stderr, "\n%s\n", console.FormatWarningMessage("No roots available"))
 	}
@@ -457,14 +453,11 @@ func displayDetailedToolInfo(info *parser.MCPServerInfo, toolName string) {
 
 	// Check if tool is allowed
 	isAllowed := len(info.Config.Allowed) == 0 // Default to allowed if no allowlist
-	for _, allowed := range info.Config.Allowed {
-		if allowed == toolName {
-			isAllowed = true
-			break
-		}
+	if slices.Contains(info.Config.Allowed, toolName) {
+		isAllowed = true
 	}
 
-	fmt.Fprintf(os.Stderr, "\n%s\n", console.FormatSectionHeader(fmt.Sprintf("🛠️  Tool Details: %s", foundTool.Name)))
+	fmt.Fprintf(os.Stderr, "\n%s\n", console.FormatSectionHeader("🛠️  Tool Details: "+foundTool.Name))
 
 	// Display basic information
 	fmt.Fprintf(os.Stderr, "📋 **Name:** %s\n", foundTool.Name)
@@ -547,15 +540,17 @@ func displayDetailedToolInfo(info *parser.MCPServerInfo, toolName string) {
 // displayToolAllowanceHint shows helpful information about how to allow tools in workflow frontmatter
 func displayToolAllowanceHint(info *parser.MCPServerInfo) {
 	// Create a map for quick lookup of allowed tools
-	allowedMap := make(map[string]bool)
+	allowedMap := make(map[string]struct {
+	})
 	for _, allowed := range info.Config.Allowed {
-		allowedMap[allowed] = true
+		allowedMap[allowed] = struct {
+		}{}
 	}
 
 	// Count blocked tools and collect their names
 	var blockedTools []string
 	for _, tool := range info.Tools {
-		if len(info.Config.Allowed) > 0 && !allowedMap[tool.Name] {
+		if len(info.Config.Allowed) > 0 && !setutil.Contains(allowedMap, tool.Name) {
 			blockedTools = append(blockedTools, tool.Name)
 		}
 	}
@@ -576,12 +571,9 @@ func displayToolAllowanceHint(info *parser.MCPServerInfo) {
 		}
 
 		// Show first few blocked tools as examples (limit to 3 for readability)
-		exampleCount := len(blockedTools)
-		if exampleCount > 3 {
-			exampleCount = 3
-		}
+		exampleCount := min(len(blockedTools), 3)
 
-		for i := 0; i < exampleCount; i++ {
+		for i := range exampleCount {
 			fmt.Fprintf(os.Stderr, "      - %s\n", blockedTools[i])
 		}
 
@@ -592,7 +584,7 @@ func displayToolAllowanceHint(info *parser.MCPServerInfo) {
 		fmt.Fprintf(os.Stderr, "```\n")
 
 		if len(blockedTools) > 3 {
-			fmt.Fprintf(os.Stderr, "\n%s\n", console.FormatInfoMessage(fmt.Sprintf("📋 All blocked tools: %s", strings.Join(blockedTools, ", "))))
+			fmt.Fprintf(os.Stderr, "\n%s\n", console.FormatInfoMessage("📋 All blocked tools: "+strings.Join(blockedTools, ", ")))
 		}
 	} else if len(info.Config.Allowed) == 0 {
 		// No explicit allowed list - all tools are allowed by default

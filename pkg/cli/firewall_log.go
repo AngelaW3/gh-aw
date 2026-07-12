@@ -12,13 +12,30 @@ import (
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/sliceutil"
 )
 
 var firewallLogLog = logger.New("cli:firewall_log")
 
+// unknownDomain is a sentinel value used in RequestsByDomain when iptables drops
+// traffic before Squid can identify the destination, and no fallback IP:port is
+// available (both domain and destIPPort are "-"). These entries are tracked for
+// informational purposes but excluded from BlockedDomains/AllowedDomains since
+// they carry no actionable domain information.
+const unknownDomain = "(unknown)"
+
 // Pre-compiled regexes for firewall log parsing (performance optimization)
 var (
 	firewallLogFieldSplitter = regexp.MustCompile(`(?:[^\s"]+|"[^"]*")+`)
+
+	// agentLogAllowDomainsPattern matches Codex CLI firewall warning lines that suggest
+	// adding a blocked domain to the allow-list.
+	// Captures the full token after --allow-domains (up to whitespace) to support
+	// hostnames, protocol prefixes, wildcard patterns, and ports.
+	// Example: "add --allow-domains chatgpt.com to your command"
+	// Example: "add --allow-domains chatgpt.com,other.com to your command"
+	// Example: "add --allow-domains https://api.example.com:443 to your command"
+	agentLogAllowDomainsPattern = regexp.MustCompile(`--allow-domains\s+([^\s]+)`)
 )
 
 // Firewall Log Parser
@@ -126,7 +143,44 @@ func (f *FirewallAnalysis) AddMetrics(other LogAnalysis) {
 		f.AllowedRequests += otherFirewall.AllowedRequests
 		f.BlockedRequests += otherFirewall.BlockedRequests
 
+		// Merge blocked domain lists
+		if len(otherFirewall.BlockedDomains) > 0 {
+			domainSet := make(map[string]struct{}, len(f.BlockedDomains)+len(otherFirewall.BlockedDomains))
+			for _, d := range f.BlockedDomains {
+				domainSet[d] = struct{}{}
+			}
+			for _, d := range otherFirewall.BlockedDomains {
+				domainSet[d] = struct{}{}
+			}
+			merged := make([]string, 0, len(domainSet))
+			for d := range domainSet {
+				merged = append(merged, d)
+			}
+			sort.Strings(merged)
+			f.SetBlockedDomains(merged)
+		}
+
+		// Merge allowed domain lists
+		if len(otherFirewall.AllowedDomains) > 0 {
+			domainSet := make(map[string]struct{}, len(f.AllowedDomains)+len(otherFirewall.AllowedDomains))
+			for _, d := range f.AllowedDomains {
+				domainSet[d] = struct{}{}
+			}
+			for _, d := range otherFirewall.AllowedDomains {
+				domainSet[d] = struct{}{}
+			}
+			merged := make([]string, 0, len(domainSet))
+			for d := range domainSet {
+				merged = append(merged, d)
+			}
+			sort.Strings(merged)
+			f.SetAllowedDomains(merged)
+		}
+
 		// Merge request stats by domain
+		if f.RequestsByDomain == nil {
+			f.RequestsByDomain = make(map[string]DomainRequestStats)
+		}
 		for domain, stats := range otherFirewall.RequestsByDomain {
 			existing := f.RequestsByDomain[domain]
 			existing.Allowed += stats.Allowed
@@ -231,15 +285,11 @@ func parseFirewallLog(logPath string, verbose bool) (*FirewallAnalysis, error) {
 	defer file.Close()
 
 	analysis := &FirewallAnalysis{
-		DomainBuckets: DomainBuckets{
-			AllowedDomains: []string{},
-			BlockedDomains: []string{},
-		},
 		RequestsByDomain: make(map[string]DomainRequestStats),
 	}
 
-	allowedDomainsSet := make(map[string]bool)
-	blockedDomainsSet := make(map[string]bool)
+	allowedDomainsSet := make(map[string]struct{})
+	blockedDomainsSet := make(map[string]struct{})
 
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
@@ -250,23 +300,42 @@ func parseFirewallLog(logPath string, verbose bool) (*FirewallAnalysis, error) {
 			continue
 		}
 
+		// Skip internal Squid error entries (client IP ::1, no domain, no destination)
+		// These are internal Squid connection errors (e.g., error:transaction-end-before-headers)
+		// and are not actual external network requests.
+		// Example: 1773003472.027 ::1:52010 - -:- 0.0 - 0 NONE_NONE:HIER_NONE error:transaction-end-before-headers "-"
+		if strings.HasPrefix(entry.ClientIPPort, "::1:") && entry.Domain == "-" && (entry.DestIPPort == "-:-" || entry.DestIPPort == "-") {
+			continue
+		}
+
 		analysis.TotalRequests++
 
 		// Determine if request was allowed or blocked
 		isAllowed := isRequestAllowed(entry.Decision, entry.Status)
 
-		// Extract domain (remove port)
+		// Extract domain - when domain is "-" (iptables-dropped traffic not visible to Squid),
+		// fall back to dest IP:port so blocked requests show their actual destination instead of "-"
+		// Only fall back if destIPPort is a valid host:port (not "-" or "-:-" which are placeholder values)
 		domain := entry.Domain
+		if domain == "-" && entry.DestIPPort != "-" && entry.DestIPPort != "-:-" {
+			domain = entry.DestIPPort
+		} else if domain == "-" {
+			// Both domain and destIPPort are placeholders: iptables dropped the traffic before
+			// Squid could identify the destination. Use a sentinel so the entry appears in
+			// RequestsByDomain for informational purposes, but do NOT add it to the domain sets
+			// since "-" is not an actionable domain name.
+			domain = unknownDomain
+		}
 
 		if isAllowed {
 			analysis.AllowedRequests++
-			if !allowedDomainsSet[domain] {
-				allowedDomainsSet[domain] = true
+			if domain != unknownDomain {
+				allowedDomainsSet[domain] = struct{}{}
 			}
 		} else {
 			analysis.BlockedRequests++
-			if !blockedDomainsSet[domain] {
-				blockedDomainsSet[domain] = true
+			if domain != unknownDomain {
+				blockedDomainsSet[domain] = struct{}{}
 			}
 		}
 
@@ -285,12 +354,8 @@ func parseFirewallLog(logPath string, verbose bool) (*FirewallAnalysis, error) {
 	}
 
 	// Convert sets to sorted slices
-	for domain := range allowedDomainsSet {
-		analysis.AllowedDomains = append(analysis.AllowedDomains, domain)
-	}
-	for domain := range blockedDomainsSet {
-		analysis.BlockedDomains = append(analysis.BlockedDomains, domain)
-	}
+	analysis.AllowedDomains = sliceutil.MapKeys(allowedDomainsSet)
+	analysis.BlockedDomains = sliceutil.MapKeys(blockedDomainsSet)
 
 	sort.Strings(analysis.AllowedDomains)
 	sort.Strings(analysis.BlockedDomains)
@@ -343,7 +408,7 @@ func analyzeFirewallLogs(runDir string, verbose bool) (*FirewallAnalysis, error)
 			logsDir := filepath.Join(runDir, name)
 			firewallLogLog.Printf("Found firewall logs directory: %s", name)
 			if verbose {
-				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Found firewall logs directory: %s", name)))
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Found firewall logs directory: "+name))
 			}
 			return analyzeMultipleFirewallLogs(logsDir, verbose)
 		}
@@ -356,19 +421,16 @@ func analyzeFirewallLogs(runDir string, verbose bool) (*FirewallAnalysis, error)
 	}
 
 	// Filter for firewall log files (they typically have "access" or "firewall" in the name)
-	var firewallLogs []string
-	for _, file := range files {
+	firewallLogs := sliceutil.Filter(files, func(file string) bool {
 		basename := filepath.Base(file)
-		if strings.Contains(basename, "firewall") ||
-			(strings.Contains(basename, "access") && !strings.Contains(basename, "access-")) {
-			firewallLogs = append(firewallLogs, file)
-		}
-	}
+		return strings.Contains(basename, "firewall") ||
+			(strings.Contains(basename, "access") && !strings.Contains(basename, "access-"))
+	})
 
 	if len(firewallLogs) == 0 {
 		firewallLogLog.Print("No firewall logs found")
 		if verbose {
-			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("No firewall logs found in %s", runDir)))
+			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("No firewall logs found in "+runDir))
 		}
 		return nil, nil
 	}
@@ -376,7 +438,7 @@ func analyzeFirewallLogs(runDir string, verbose bool) (*FirewallAnalysis, error)
 	// Parse the first firewall log file found
 	firewallLogLog.Printf("Found %d firewall log files, analyzing first: %s", len(firewallLogs), filepath.Base(firewallLogs[0]))
 	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Analyzing firewall log: %s", filepath.Base(firewallLogs[0]))))
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Analyzing firewall log: "+filepath.Base(firewallLogs[0])))
 	}
 
 	return parseFirewallLog(firewallLogs[0], verbose)
@@ -391,12 +453,74 @@ func analyzeMultipleFirewallLogs(logsDir string, verbose bool) (*FirewallAnalysi
 		parseFirewallLog,
 		func() *FirewallAnalysis {
 			return &FirewallAnalysis{
-				DomainBuckets: DomainBuckets{
-					AllowedDomains: []string{},
-					BlockedDomains: []string{},
-				},
 				RequestsByDomain: make(map[string]DomainRequestStats),
 			}
 		},
 	)
+}
+
+// extractFirewallFromAgentLog scans agent-stdio.log for firewall-blocked domain warnings.
+// This supplements dedicated proxy firewall logs (e.g., Squid access logs) by extracting
+// network-block information from the agent's own output when proxy logs are unavailable.
+//
+// The Codex CLI emits lines containing "--allow-domains <domain>" when a domain is blocked
+// by the sandbox firewall. For example:
+//
+//	"[WARN] chatgpt.com is not in the allowed domains. To allow access, add --allow-domains chatgpt.com to your command."
+//
+// Returns nil when no agent-stdio.log exists or no blocked domains are found.
+func extractFirewallFromAgentLog(logsPath string, verbose bool) *FirewallAnalysis {
+	agentStdioPath := filepath.Clean(filepath.Join(logsPath, "agent-stdio.log"))
+	content, err := os.ReadFile(agentStdioPath) // #nosec G304 -- path is cleaned via filepath.Clean and logsPath is a trusted run output directory
+	if err != nil {
+		// File not present is normal (agent didn't run, or run used a different log path)
+		firewallLogLog.Printf("No agent-stdio.log found at %s: %v", agentStdioPath, err)
+		return nil
+	}
+
+	blockedDomainsSet := make(map[string]struct{})
+	for line := range strings.SplitSeq(string(content), "\n") {
+		if matches := agentLogAllowDomainsPattern.FindStringSubmatch(line); len(matches) > 1 {
+			// Strip surrounding double quotes if present (e.g., --allow-domains "dom1,dom2")
+			allowDomains := strings.Trim(matches[1], "\"")
+			// Domains can be comma-separated in the suggestion
+			for domain := range strings.SplitSeq(allowDomains, ",") {
+				if d := strings.TrimSpace(domain); d != "" {
+					blockedDomainsSet[d] = struct{}{}
+				}
+			}
+		}
+	}
+
+	if len(blockedDomainsSet) == 0 {
+		firewallLogLog.Printf("No blocked domains found in agent-stdio.log at %s", agentStdioPath)
+		return nil
+	}
+
+	blockedDomains := make([]string, 0, len(blockedDomainsSet))
+	for d := range blockedDomainsSet {
+		blockedDomains = append(blockedDomains, d)
+	}
+	sort.Strings(blockedDomains)
+
+	analysis := &FirewallAnalysis{
+		TotalRequests:    len(blockedDomains),
+		AllowedRequests:  0,
+		BlockedRequests:  len(blockedDomains),
+		RequestsByDomain: make(map[string]DomainRequestStats),
+	}
+	analysis.SetBlockedDomains(blockedDomains)
+	for _, d := range blockedDomains {
+		analysis.RequestsByDomain[d] = DomainRequestStats{Blocked: 1}
+	}
+
+	firewallLogLog.Printf("Extracted %d firewall-blocked domain(s) from agent-stdio.log: %s", len(blockedDomains), strings.Join(blockedDomains, ", "))
+	if verbose {
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf(
+			"Found %d firewall-blocked domain(s) in agent log: %s",
+			len(blockedDomains), strings.Join(blockedDomains, ", "),
+		)))
+	}
+
+	return analysis
 }

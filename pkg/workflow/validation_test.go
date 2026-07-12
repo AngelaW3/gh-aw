@@ -4,6 +4,7 @@ package workflow
 
 import (
 	"os/exec"
+	"strings"
 	"testing"
 )
 
@@ -63,10 +64,14 @@ func TestValidateContainerImages(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Skip test if docker is not available
+			// Skip test if docker daemon is not running
 			if tt.skipIfNoDocker {
 				if _, err := exec.LookPath("docker"); err != nil {
 					t.Skip("docker not available, skipping test")
+				}
+				// Also check if Docker daemon is running (not just if binary exists)
+				if !isDockerDaemonRunning() {
+					t.Skip("docker daemon not running, skipping test")
 				}
 			}
 
@@ -88,6 +93,10 @@ func TestValidateDockerImage(t *testing.T) {
 	if _, err := exec.LookPath("docker"); err != nil {
 		t.Skip("docker not available, skipping test")
 	}
+	// Also check if Docker daemon is running (not just if binary exists)
+	if !isDockerDaemonRunning() {
+		t.Skip("docker daemon not running, skipping test")
+	}
 
 	tests := []struct {
 		name        string
@@ -108,7 +117,7 @@ func TestValidateDockerImage(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateDockerImage(tt.image, false)
+			err := validateDockerImage(tt.image, false, false)
 
 			if tt.expectError && err == nil {
 				t.Error("expected error but got none")
@@ -271,6 +280,38 @@ func TestValidateRuntimePackages(t *testing.T) {
 			},
 			expectError: false,
 		},
+		{
+			name: "invalid mcp-scripts pip dependency name",
+			workflowData: &WorkflowData{
+				MCPScripts: &MCPScriptsConfig{
+					Tools: map[string]*MCPScriptToolConfig{
+						"fetch-url": {
+							Name:         "fetch-url",
+							Description:  "Fetch URL",
+							Py:           "print('ok')",
+							Dependencies: []string{"re quests"},
+						},
+					},
+				},
+			},
+			expectError: true,
+		},
+		{
+			name: "floating mcp-scripts pip dependency",
+			workflowData: &WorkflowData{
+				MCPScripts: &MCPScriptsConfig{
+					Tools: map[string]*MCPScriptToolConfig{
+						"fetch-url": {
+							Name:         "fetch-url",
+							Description:  "Fetch URL",
+							Py:           "print('ok')",
+							Dependencies: []string{"requests"},
+						},
+					},
+				},
+			},
+			expectError: true,
+		},
 		// Note: These tests would fail if npm/uv/pip are available, so we skip them
 		// The actual validation logic is tested by the extraction tests
 	}
@@ -286,6 +327,16 @@ func TestValidateRuntimePackages(t *testing.T) {
 			}
 			if !tt.expectError && err != nil {
 				t.Errorf("unexpected error: %v", err)
+			}
+			if tt.expectError && err != nil && tt.name == "invalid mcp-scripts pip dependency name" {
+				if !strings.Contains(err.Error(), `invalid dependency name "re quests" for tool "fetch-url"`) {
+					t.Fatalf("expected invalid dependency error message, got: %v", err)
+				}
+			}
+			if tt.expectError && err != nil && tt.name == "floating mcp-scripts pip dependency" {
+				if !strings.Contains(err.Error(), `dependency "requests" for tool "fetch-url" is not pinned to a release tag`) {
+					t.Fatalf("expected pinned dependency error message, got: %v", err)
+				}
 			}
 		})
 	}
@@ -318,31 +369,6 @@ func TestCollectPackagesFromWorkflow(t *testing.T) {
 			expected:    []string{"pkg1", "pkg2"},
 		},
 		{
-			name: "extract from engine steps only",
-			workflowData: &WorkflowData{
-				EngineConfig: &EngineConfig{
-					Steps: []map[string]any{
-						{"run": "command1"},
-					},
-				},
-			},
-			toolCommand: "",
-			expected:    []string{"pkg1", "pkg2"},
-		},
-		{
-			name: "deduplicate across custom and engine steps",
-			workflowData: &WorkflowData{
-				CustomSteps: "command1",
-				EngineConfig: &EngineConfig{
-					Steps: []map[string]any{
-						{"run": "command2"},
-					},
-				},
-			},
-			toolCommand: "",
-			expected:    []string{"pkg1", "pkg2", "pkg3"},
-		},
-		{
 			name: "extract from MCP tools when toolCommand provided",
 			workflowData: &WorkflowData{
 				Tools: map[string]any{
@@ -369,14 +395,9 @@ func TestCollectPackagesFromWorkflow(t *testing.T) {
 			expected:    []string{},
 		},
 		{
-			name: "deduplicate across all sources",
+			name: "deduplicate across custom steps and MCP tools",
 			workflowData: &WorkflowData{
 				CustomSteps: "command1",
-				EngineConfig: &EngineConfig{
-					Steps: []map[string]any{
-						{"run": "command1"}, // Same packages as custom steps
-					},
-				},
 				Tools: map[string]any{
 					"test-tool": map[string]any{
 						"command": "test-cmd",

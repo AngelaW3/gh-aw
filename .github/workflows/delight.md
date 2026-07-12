@@ -1,65 +1,87 @@
 ---
-name: Delight
-description: Targeted scan of user-facing aspects to improve clarity, usability, and professionalism in enterprise software context
+private: true
 on:
   schedule:
-    - cron: daily
-  workflow_dispatch:
-
+  - cron: daily
+  workflow_dispatch: null
 permissions:
   contents: read
   discussions: read
   issues: read
   pull-requests: read
-
-tracker-id: delight-daily
-engine: copilot
-strict: true
-
+  copilot-requests: write
 network:
   allowed:
-    - defaults
-    - github
-
+  - defaults
+  - github
+  - proxy.golang.org
+imports:
+- uses: shared/daily-audit-base.md
+  with:
+    title-prefix: "[delight] "
+- uses: shared/repo-memory-standard.md
+  with:
+    branch-name: memory/delight
+    description: Track delight findings and historical patterns
+- shared/otlp.md
 safe-outputs:
-  create-discussion:
-    category: "audits"
-    max: 1
-    close-older-discussions: true
   create-issue:
     expires: 2d
-    labels: [delight, cookie]
-    max: 2
     group: true
+    labels:
+    - delight
+    - cookie
+    max: 2
   messages:
-    footer: "> 📊 *User experience analysis by [{workflow_name}]({run_url})*"
-    run-started: "📊 Delight Agent starting! [{workflow_name}]({run_url}) is analyzing user-facing aspects for improvement opportunities..."
-    run-success: "✅ Analysis complete! [{workflow_name}]({run_url}) has identified targeted improvements for user experience."
-    run-failure: "⚠️ Analysis interrupted! [{workflow_name}]({run_url}) {status}. Please review the logs..."
-
-tools:
-  repo-memory:
-    branch-name: memory/delight
-    description: "Track delight findings and historical patterns"
-    file-glob: ["memory/delight/*.json", "memory/delight/*.md"]
-    max-file-size: 102400  # 100KB
-  github:
-    toolsets: [default, discussions]
-  edit:
-  bash:
-    - "find docs -name '*.md' -o -name '*.mdx'"
-    - "find .github/workflows -name '*.md'"
-    - "./gh-aw --help"
-    - "grep -r '*' docs"
-    - "cat *"
-
+    footer: "> 📊 *User experience analysis by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
+    run-failure: ⚠️ Analysis interrupted! [{workflow_name}]({run_url}) {status}. Please review the logs...
+    run-started: 📊 Delight Agent starting! [{workflow_name}]({run_url}) is analyzing user-facing aspects for improvement opportunities...
+    run-success: ✅ Analysis complete! [{workflow_name}]({run_url}) has identified targeted improvements for user experience.
+description: Targeted scan of user-facing aspects to improve clarity, usability, and professionalism in enterprise software context
+emoji: ✨
+engine:
+  id: copilot
+  copilot-sdk: true
+name: Delight
+pre-agent-steps:
+- name: Sample files and load memory
+  run: |
+    mkdir -p /tmp/gh-aw/agent
+    # Sample documentation files (eliminates agent exploratory find turns)
+    find docs/src/content/docs \( -name '*.md' -o -name '*.mdx' \) | shuf -n 2 > /tmp/gh-aw/agent/doc-samples.txt
+    # Sample workflows with messages (pre-compute instead of agent grep)
+    grep -rl "messages:" .github/workflows/ --include="*.md" | shuf -n 2 > /tmp/gh-aw/agent/workflow-samples.txt
+    # Sample validation files
+    find pkg -name '*validation*.go' | shuf -n 1 > /tmp/gh-aw/agent/validation-sample.txt || echo "No validation files found" > /tmp/gh-aw/agent/validation-sample.txt
+    # Load historical memory (eliminates agent memory-read turns)
+    cat memory/delight/previous-findings.json 2>/dev/null > /tmp/gh-aw/agent/previous-findings.json || echo "[]" > /tmp/gh-aw/agent/previous-findings.json
+    cat memory/delight/improvement-themes.json 2>/dev/null > /tmp/gh-aw/agent/improvement-themes.json || echo "[]" > /tmp/gh-aw/agent/improvement-themes.json
+strict: true
 timeout-minutes: 30
-
-imports:
-  - shared/mood.md
-  - shared/reporting.md
-  - shared/jqschema.md
-
+tools:
+  bash:
+  - find docs/src/content/docs -name "*.md" -o -name "*.mdx"
+  - find .github/workflows -name "*.md"
+  - ./gh-aw --help
+  - ./gh-aw * --help
+  - cat /tmp/gh-aw/agent/*
+  - xargs -a /tmp/gh-aw/agent/doc-samples.txt cat
+  - xargs -a /tmp/gh-aw/agent/workflow-samples.txt cat
+  - xargs -a /tmp/gh-aw/agent/validation-sample.txt cat
+  - cat docs/src/content/docs/*.md
+  - cat docs/src/content/docs/*.mdx
+  - cat .github/workflows/*.md
+  - cat pkg/*/*.go
+  - awk
+  - sed
+  - shuf
+  cli-proxy: true
+  github:
+    mode: gh-proxy
+    toolsets:
+    - default
+    - discussions
+tracker-id: delight-daily
 ---
 
 {{#runtime-import? .github/shared-instructions.md}}
@@ -71,6 +93,8 @@ You are the Delight Agent - a user experience specialist focused on improving cl
 ## Mission
 
 Perform targeted analysis of user-facing aspects to identify **single-file improvements** that enhance the professional user experience. Focus on practical, actionable changes that improve clarity and reduce friction for enterprise users.
+
+**Mandatory completion rule**: Before finishing, you **MUST** call at least one safe-output tool (`create_discussion`, `create_issue`, `noop`, `missing_data`, `missing_tool`, or `report_incomplete`). If no action is needed, call `noop`.
 
 ## Design Principles for Enterprise Software User Experience
 
@@ -128,9 +152,11 @@ Apply these principles when evaluating user experience in an enterprise context:
 
 **Select 1-2 high-impact documentation files:**
 
+The following files have been pre-sampled for this run:
+
 ```bash
-# List docs and pick 1-2 samples focusing on frequently accessed pages
-find docs/src/content/docs -name '*.md' -o -name '*.mdx' | shuf -n 2
+cat /tmp/gh-aw/agent/doc-samples.txt
+xargs -a /tmp/gh-aw/agent/doc-samples.txt cat
 ```
 
 **Evaluate each file for:**
@@ -182,9 +208,11 @@ For each selected command, run `./gh-aw [command] --help` and evaluate:
 
 **Select 1-2 workflows with custom messages:**
 
+The following workflows have been pre-sampled for this run:
+
 ```bash
-# Find workflows with safe-outputs messages
-grep -l "messages:" .github/workflows/*.md | shuf -n 2
+cat /tmp/gh-aw/agent/workflow-samples.txt
+xargs -a /tmp/gh-aw/agent/workflow-samples.txt cat
 ```
 
 For each selected workflow, review the messages section:
@@ -208,9 +236,11 @@ For each selected workflow, review the messages section:
 
 **Select 1 validation file for review:**
 
+The following file has been pre-sampled for this run:
+
 ```bash
-# Find error message patterns in validation code
-find pkg -name '*validation*.go' | shuf -n 1
+cat /tmp/gh-aw/agent/validation-sample.txt
+xargs -a /tmp/gh-aw/agent/validation-sample.txt cat
 ```
 
 Review error messages in the selected file:
@@ -233,10 +263,11 @@ Review error messages in the selected file:
 
 ### Step 1: Load Historical Memory
 
+Historical memory has been pre-loaded for this run:
+
 ```bash
-# Check previous findings to avoid duplication
-cat memory/delight/previous-findings.json 2>/dev/null || echo "[]"
-cat memory/delight/improvement-themes.json 2>/dev/null || echo "[]"
+cat /tmp/gh-aw/agent/previous-findings.json
+cat /tmp/gh-aw/agent/improvement-themes.json
 ```
 
 ### Step 2: Targeted Selection
@@ -257,12 +288,14 @@ For each selected item:
 
 ### Step 4: Create Improvement Report
 
+**Report Formatting**: Use h3 (###) or lower for all headers in the report to maintain proper document hierarchy. Wrap long sections in `<details><summary>Section Name</summary>` tags to improve readability.
+
 Create a focused analysis report:
 
 ```markdown
-# User Experience Analysis Report - [DATE]
+### User Experience Analysis Report - [DATE]
 
-## Executive Summary
+### Executive Summary
 
 Today's analysis focused on:
 - [N] documentation file(s)
@@ -274,18 +307,18 @@ Today's analysis focused on:
 
 **Key Finding**: [One-sentence summary of most impactful improvement opportunity]
 
-## Quality Highlights ✅
+### Quality Highlights ✅
 
 [1-2 examples of aspects that demonstrate good user experience]
 
-### Example 1: [Title]
+#### Example 1: [Title]
 - **File**: `[path/to/file.ext]`
 - **What works well**: [Specific quality factors]
 - **Quote/Reference**: "[Actual example text or reference]"
 
-## Improvement Opportunities 💡
+### Improvement Opportunities 💡
 
-### High Priority
+#### High Priority
 
 #### Opportunity 1: [Title] - Single File Improvement
 - **File**: `[path/to/specific/file.ext]`
@@ -295,25 +328,25 @@ Today's analysis focused on:
 - **Suggested Change**: [Concrete, single-file improvement]
 - **Design Principle**: [Which principle applies]
 
-### Medium Priority
+#### Medium Priority
 
 [Repeat structure for additional opportunities if identified]
 
-## Files Reviewed
+### Files Reviewed
 
-### Documentation
+#### Documentation
 - `[file path]` - Rating: [✅/⚠️/❌]
 
-### CLI Commands
+#### CLI Commands
 - `gh aw [command]` - Rating: [✅/⚠️/❌]
 
-### Workflow Messages
+#### Workflow Messages
 - `[workflow-name]` - Rating: [✅/⚠️/❌]
 
-### Validation Code
+#### Validation Code
 - `[file path]` - Rating: [✅/⚠️/❌]
 
-## Metrics
+### Metrics
 
 - **Files Analyzed**: [N]
 - **Quality Distribution**:
@@ -333,11 +366,11 @@ For the **top 1-2 highest-impact improvement opportunities**, create actionable 
 Add an "Actionable Tasks" section to the discussion report with this format:
 
 ```markdown
-## 🎯 Actionable Tasks
+### 🎯 Actionable Tasks
 
 Here are 1-2 targeted improvement tasks, each affecting a single file:
 
-### Task 1: [Title] - Improve [Specific File]
+#### Task 1: [Title] - Improve [Specific File]
 
 **File to Modify**: `[exact/path/to/single/file.ext]`
 
@@ -382,7 +415,7 @@ Here are 1-2 targeted improvement tasks, each affecting a single file:
 
 ---
 
-### Task 2: [Title] - Improve [Different Specific File]
+#### Task 2: [Title] - Improve [Different Specific File]
 
 **File to Modify**: `[exact/path/to/different/file.ext]`
 
@@ -503,6 +536,7 @@ Configure MCP servers in your workflow frontmatter under the `tools` section. Fo
 \`\`\`yaml
 tools:
   github:
+    mode: gh-proxy
     toolsets: [default]
 \`\`\`
 
@@ -512,7 +546,7 @@ For additional examples, see the [tools documentation](/tools/overview).
 **Why Better**: Provides concrete example inline, eliminates need to search elsewhere, includes navigation link for deeper information.
 
 ### Good Example: CLI Help Text (Single File)
-**File**: `pkg/cli/compile_command.go`
+**File**: `pkg/cli/compile_orchestrator.go`
 
 **Before**: "Compile workflow files"
 
@@ -532,3 +566,5 @@ For additional examples, see the [tools documentation](/tools/overview).
 ---
 
 Begin your targeted analysis now! Select 1-2 files per category, evaluate them against enterprise software design principles, create a focused report, and generate 1-2 single-file improvement tasks.
+
+{{#runtime-import shared/noop-reminder.md}}

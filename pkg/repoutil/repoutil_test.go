@@ -2,7 +2,12 @@
 
 package repoutil
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
 
 func TestSplitRepoSlug(t *testing.T) {
 	tests := []struct {
@@ -52,155 +57,13 @@ func TestSplitRepoSlug(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			owner, repo, err := SplitRepoSlug(tt.slug)
 			if tt.expectError {
-				if err == nil {
-					t.Errorf("SplitRepoSlug(%q) expected error, got nil", tt.slug)
-				}
+				require.Error(t, err, "SplitRepoSlug(%q) should return an error", tt.slug)
 			} else {
-				if err != nil {
-					t.Errorf("SplitRepoSlug(%q) unexpected error: %v", tt.slug, err)
-				}
-				if owner != tt.expectedOwner {
-					t.Errorf("SplitRepoSlug(%q) owner = %q; want %q", tt.slug, owner, tt.expectedOwner)
-				}
-				if repo != tt.expectedRepo {
-					t.Errorf("SplitRepoSlug(%q) repo = %q; want %q", tt.slug, repo, tt.expectedRepo)
-				}
+				require.NoError(t, err, "SplitRepoSlug(%q) should not return an error", tt.slug)
+				assert.Equal(t, tt.expectedOwner, owner, "SplitRepoSlug(%q) owner mismatch", tt.slug)
+				assert.Equal(t, tt.expectedRepo, repo, "SplitRepoSlug(%q) repo mismatch", tt.slug)
 			}
 		})
-	}
-}
-
-func TestParseGitHubURL(t *testing.T) {
-	tests := []struct {
-		name          string
-		url           string
-		expectedOwner string
-		expectedRepo  string
-		expectError   bool
-	}{
-		{
-			name:          "SSH format with .git",
-			url:           "git@github.com:github/gh-aw.git",
-			expectedOwner: "github",
-			expectedRepo:  "gh-aw",
-			expectError:   false,
-		},
-		{
-			name:          "SSH format without .git",
-			url:           "git@github.com:octocat/hello-world",
-			expectedOwner: "octocat",
-			expectedRepo:  "hello-world",
-			expectError:   false,
-		},
-		{
-			name:          "HTTPS format with .git",
-			url:           "https://github.com/github/gh-aw.git",
-			expectedOwner: "github",
-			expectedRepo:  "gh-aw",
-			expectError:   false,
-		},
-		{
-			name:          "HTTPS format without .git",
-			url:           "https://github.com/octocat/hello-world",
-			expectedOwner: "octocat",
-			expectedRepo:  "hello-world",
-			expectError:   false,
-		},
-		{
-			name:        "non-GitHub URL",
-			url:         "https://gitlab.com/user/repo.git",
-			expectError: true,
-		},
-		{
-			name:        "invalid URL",
-			url:         "not-a-url",
-			expectError: true,
-		},
-		{
-			name:        "empty URL",
-			url:         "",
-			expectError: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			owner, repo, err := ParseGitHubURL(tt.url)
-			if tt.expectError {
-				if err == nil {
-					t.Errorf("ParseGitHubURL(%q) expected error, got nil", tt.url)
-				}
-			} else {
-				if err != nil {
-					t.Errorf("ParseGitHubURL(%q) unexpected error: %v", tt.url, err)
-				}
-				if owner != tt.expectedOwner {
-					t.Errorf("ParseGitHubURL(%q) owner = %q; want %q", tt.url, owner, tt.expectedOwner)
-				}
-				if repo != tt.expectedRepo {
-					t.Errorf("ParseGitHubURL(%q) repo = %q; want %q", tt.url, repo, tt.expectedRepo)
-				}
-			}
-		})
-	}
-}
-
-func TestSanitizeForFilename(t *testing.T) {
-	tests := []struct {
-		name     string
-		slug     string
-		expected string
-	}{
-		{
-			name:     "normal slug",
-			slug:     "github/gh-aw",
-			expected: "github-gh-aw",
-		},
-		{
-			name:     "empty slug",
-			slug:     "",
-			expected: "clone-mode",
-		},
-		{
-			name:     "slug with multiple slashes",
-			slug:     "owner/repo/extra",
-			expected: "owner-repo-extra",
-		},
-		{
-			name:     "slug with hyphen",
-			slug:     "owner/my-repo",
-			expected: "owner-my-repo",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := SanitizeForFilename(tt.slug)
-			if result != tt.expected {
-				t.Errorf("SanitizeForFilename(%q) = %q; want %q", tt.slug, result, tt.expected)
-			}
-		})
-	}
-}
-
-func BenchmarkSplitRepoSlug(b *testing.B) {
-	slug := "github/gh-aw"
-	for i := 0; i < b.N; i++ {
-		_, _, _ = SplitRepoSlug(slug)
-	}
-}
-
-func BenchmarkParseGitHubURL(b *testing.B) {
-	url := "https://github.com/github/gh-aw.git"
-	for i := 0; i < b.N; i++ {
-		_, _, _ = ParseGitHubURL(url)
-	}
-}
-
-func BenchmarkSanitizeForFilename(b *testing.B) {
-	slug := "github/gh-aw"
-	for i := 0; i < b.N; i++ {
-		_ = SanitizeForFilename(slug)
 	}
 }
 
@@ -208,40 +71,51 @@ func BenchmarkSanitizeForFilename(b *testing.B) {
 
 func TestSplitRepoSlug_Whitespace(t *testing.T) {
 	tests := []struct {
-		name        string
-		slug        string
-		expectError bool
+		name          string
+		slug          string
+		expectedOwner string
+		expectedRepo  string
+		expectError   bool
 	}{
 		{
-			name:        "leading whitespace",
-			slug:        " owner/repo",
-			expectError: false, // Will split but owner will have space
+			name:          "leading whitespace",
+			slug:          " owner/repo",
+			expectedOwner: " owner",
+			expectedRepo:  "repo",
+			expectError:   false, // Will split but owner will have space
 		},
 		{
-			name:        "trailing whitespace",
-			slug:        "owner/repo ",
-			expectError: false, // Will split but repo will have space
+			name:          "trailing whitespace",
+			slug:          "owner/repo ",
+			expectedOwner: "owner",
+			expectedRepo:  "repo ",
+			expectError:   false, // Will split but repo will have space
 		},
 		{
-			name:        "whitespace in middle",
-			slug:        "owner /repo",
-			expectError: false, // Split will work but owner will have space
+			name:          "whitespace in middle",
+			slug:          "owner /repo",
+			expectedOwner: "owner ",
+			expectedRepo:  "repo",
+			expectError:   false, // Split will work but owner will have space
 		},
 		{
-			name:        "tab character",
-			slug:        "owner\t/repo",
-			expectError: false,
+			name:          "tab character",
+			slug:          "owner\t/repo",
+			expectedOwner: "owner\t",
+			expectedRepo:  "repo",
+			expectError:   false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, _, err := SplitRepoSlug(tt.slug)
-			if tt.expectError && err == nil {
-				t.Errorf("Expected error for slug %q", tt.slug)
-			}
-			if !tt.expectError && err != nil {
-				t.Errorf("Unexpected error for slug %q: %v", tt.slug, err)
+			owner, repo, err := SplitRepoSlug(tt.slug)
+			if tt.expectError {
+				require.Error(t, err, "SplitRepoSlug(%q) should return an error", tt.slug)
+			} else {
+				require.NoError(t, err, "SplitRepoSlug(%q) should not return an error", tt.slug)
+				assert.Equal(t, tt.expectedOwner, owner, "SplitRepoSlug(%q) owner mismatch", tt.slug)
+				assert.Equal(t, tt.expectedRepo, repo, "SplitRepoSlug(%q) repo mismatch", tt.slug)
 			}
 		})
 	}
@@ -296,127 +170,11 @@ func TestSplitRepoSlug_SpecialCharacters(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			owner, repo, err := SplitRepoSlug(tt.slug)
 			if tt.expectError {
-				if err == nil {
-					t.Errorf("Expected error for slug %q", tt.slug)
-				}
+				require.Error(t, err, "SplitRepoSlug(%q) should return an error", tt.slug)
 			} else {
-				if err != nil {
-					t.Errorf("Unexpected error for slug %q: %v", tt.slug, err)
-				}
-				if owner != tt.expectedOwner || repo != tt.expectedRepo {
-					t.Errorf("SplitRepoSlug(%q) = (%q, %q); want (%q, %q)",
-						tt.slug, owner, repo, tt.expectedOwner, tt.expectedRepo)
-				}
-			}
-		})
-	}
-}
-
-func TestParseGitHubURL_Variants(t *testing.T) {
-	tests := []struct {
-		name          string
-		url           string
-		expectedOwner string
-		expectedRepo  string
-		expectError   bool
-	}{
-		{
-			name:          "SSH with port (invalid format)",
-			url:           "git@github.com:22:owner/repo.git",
-			expectedOwner: "",
-			expectedRepo:  "",
-			expectError:   false, // Will parse but give unexpected results
-		},
-		{
-			name:          "HTTPS with www",
-			url:           "https://www.github.com/owner/repo.git",
-			expectedOwner: "owner",
-			expectedRepo:  "repo",
-			expectError:   false,
-		},
-		{
-			name:          "HTTP instead of HTTPS",
-			url:           "http://github.com/owner/repo.git",
-			expectedOwner: "owner",
-			expectedRepo:  "repo",
-			expectError:   false,
-		},
-		{
-			name:          "URL with trailing slash (will fail)",
-			url:           "https://github.com/owner/repo/",
-			expectedOwner: "",
-			expectedRepo:  "",
-			expectError:   true, // Will fail due to extra slash
-		},
-		{
-			name:          "SSH without git extension",
-			url:           "git@github.com:owner/repo",
-			expectedOwner: "owner",
-			expectedRepo:  "repo",
-			expectError:   false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			owner, repo, err := ParseGitHubURL(tt.url)
-			if tt.expectError {
-				if err == nil {
-					t.Errorf("Expected error for URL %q", tt.url)
-				}
-			} else {
-				if err != nil && tt.expectedOwner != "" {
-					t.Errorf("Unexpected error for URL %q: %v", tt.url, err)
-				}
-				if err == nil && tt.expectedOwner != "" {
-					if owner != tt.expectedOwner || repo != tt.expectedRepo {
-						t.Errorf("ParseGitHubURL(%q) = (%q, %q); want (%q, %q)",
-							tt.url, owner, repo, tt.expectedOwner, tt.expectedRepo)
-					}
-				}
-			}
-		})
-	}
-}
-
-func TestSanitizeForFilename_SpecialCases(t *testing.T) {
-	tests := []struct {
-		name     string
-		slug     string
-		expected string
-	}{
-		{
-			name:     "multiple slashes",
-			slug:     "owner/repo/extra",
-			expected: "owner-repo-extra",
-		},
-		{
-			name:     "leading slash",
-			slug:     "/owner/repo",
-			expected: "-owner-repo",
-		},
-		{
-			name:     "trailing slash",
-			slug:     "owner/repo/",
-			expected: "owner-repo-",
-		},
-		{
-			name:     "only slashes",
-			slug:     "///",
-			expected: "---",
-		},
-		{
-			name:     "single character owner and repo",
-			slug:     "a/b",
-			expected: "a-b",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := SanitizeForFilename(tt.slug)
-			if result != tt.expected {
-				t.Errorf("SanitizeForFilename(%q) = %q; want %q", tt.slug, result, tt.expected)
+				require.NoError(t, err, "SplitRepoSlug(%q) should not return an error", tt.slug)
+				assert.Equal(t, tt.expectedOwner, owner, "SplitRepoSlug(%q) owner mismatch", tt.slug)
+				assert.Equal(t, tt.expectedRepo, repo, "SplitRepoSlug(%q) repo mismatch", tt.slug)
 			}
 		})
 	}
@@ -432,43 +190,26 @@ func TestSplitRepoSlug_Idempotent(t *testing.T) {
 	}
 
 	for _, slug := range slugs {
-		owner, repo, err := SplitRepoSlug(slug)
-		if err != nil {
-			t.Errorf("Unexpected error for slug %q: %v", slug, err)
-			continue
-		}
+		t.Run(slug, func(t *testing.T) {
+			owner, repo, err := SplitRepoSlug(slug)
+			require.NoError(t, err, "SplitRepoSlug(%q) should not return an error", slug)
 
-		rejoined := owner + "/" + repo
-		if rejoined != slug {
-			t.Errorf("Split and rejoin changed slug: %q -> %q", slug, rejoined)
-		}
+			rejoined := owner + "/" + repo
+			assert.Equal(t, slug, rejoined, "Split and rejoin should preserve the original slug %q", slug)
+		})
 	}
 }
 
 func BenchmarkSplitRepoSlug_Valid(b *testing.B) {
 	slug := "github/gh-aw"
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _, _ = SplitRepoSlug(slug)
 	}
 }
 
 func BenchmarkSplitRepoSlug_Invalid(b *testing.B) {
 	slug := "invalid"
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _, _ = SplitRepoSlug(slug)
-	}
-}
-
-func BenchmarkParseGitHubURL_SSH(b *testing.B) {
-	url := "git@github.com:github/gh-aw.git"
-	for i := 0; i < b.N; i++ {
-		_, _, _ = ParseGitHubURL(url)
-	}
-}
-
-func BenchmarkParseGitHubURL_HTTPS(b *testing.B) {
-	url := "https://github.com/github/gh-aw.git"
-	for i := 0; i < b.N; i++ {
-		_, _, _ = ParseGitHubURL(url)
 	}
 }

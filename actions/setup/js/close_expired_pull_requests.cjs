@@ -2,7 +2,11 @@
 // <reference types="@actions/github-script" />
 
 const { executeExpiredEntityCleanup } = require("./expired_entity_main_flow.cjs");
-const { generateExpiredEntityFooter } = require("./generate_footer.cjs");
+const { generateExpiredEntityFooter, getExpiredEntityCautionAlert } = require("./generate_footer.cjs");
+const { formatDateInProjectTimeZone } = require("./project_timezone.cjs");
+const { sanitizeContent } = require("./sanitize_content.cjs");
+const { getWorkflowMetadata } = require("./workflow_metadata_helpers.cjs");
+const { resolveExecutionOwnerRepo } = require("./repo_helpers.cjs");
 
 /**
  * Add comment to a GitHub Pull Request using REST API
@@ -18,7 +22,7 @@ async function addPullRequestComment(github, owner, repo, prNumber, message) {
     owner: owner,
     repo: repo,
     issue_number: prNumber,
-    body: message,
+    body: sanitizeContent(message),
   });
 
   return result.data;
@@ -44,15 +48,11 @@ async function closePullRequest(github, owner, repo, prNumber) {
 }
 
 async function main() {
-  const owner = context.repo.owner;
-  const repo = context.repo.repo;
+  const { owner, repo } = resolveExecutionOwnerRepo();
+  core.info(`Operating on repository: ${owner}/${repo}`);
 
   // Get workflow metadata for footer
-  const workflowName = process.env.GH_AW_WORKFLOW_NAME || "Workflow";
-  const workflowId = process.env.GH_AW_WORKFLOW_ID || "";
-  const runId = context.runId || 0;
-  const githubServer = process.env.GITHUB_SERVER_URL || "https://github.com";
-  const runUrl = context.payload?.repository ? `${context.payload.repository.html_url}/actions/runs/${runId}` : `${githubServer}/${owner}/${repo}/actions/runs/${runId}`;
+  const { workflowName, workflowId, runUrl } = getWorkflowMetadata(owner, repo);
 
   await executeExpiredEntityCleanup(github, owner, repo, {
     entityType: "pull requests",
@@ -61,7 +61,9 @@ async function main() {
     entityLabel: "Pull Request",
     summaryHeading: "Expired Pull Requests Cleanup",
     processEntity: async pr => {
-      const closingMessage = `This pull request was automatically closed because it expired on ${pr.expirationDate.toISOString()}.` + generateExpiredEntityFooter(workflowName, runUrl, workflowId);
+      const cautionAlert = getExpiredEntityCautionAlert(workflowName, runUrl);
+      const expirationText = `This pull request was automatically closed because it expired on ${formatDateInProjectTimeZone(pr.expirationDate) || pr.expirationDate.toISOString()}.`;
+      const closingMessage = (cautionAlert ? cautionAlert + "\n\n" : "") + expirationText + generateExpiredEntityFooter(workflowName, runUrl, workflowId);
 
       await addPullRequestComment(github, owner, repo, pr.number, closingMessage);
       core.info(`  ✓ Comment added successfully`);

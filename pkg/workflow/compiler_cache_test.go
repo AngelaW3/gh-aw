@@ -3,6 +3,7 @@
 package workflow
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,7 +47,7 @@ tools:
 				"# Cache configuration from frontmatter was processed and added to the main job steps",
 				"# Cache configuration from frontmatter processed below",
 				"- name: Cache",
-				"uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830",
+				"uses: actions/cache@", // SHA varies
 				"key: node-modules-${{ hashFiles('package-lock.json') }}",
 				"path: node_modules",
 				"restore-keys: node-modules-",
@@ -89,7 +90,7 @@ tools:
 				"# Cache configuration from frontmatter processed below",
 				"- name: Cache (node-modules-${{ hashFiles('package-lock.json') }})",
 				"- name: Cache (build-cache-${{ github.sha }})",
-				"uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830",
+				"uses: actions/cache@", // SHA varies
 				"key: node-modules-${{ hashFiles('package-lock.json') }}",
 				"key: build-cache-${{ github.sha }}",
 				"path: node_modules",
@@ -131,7 +132,7 @@ tools:
 			expectedInLock: []string{
 				"# Cache configuration from frontmatter processed below",
 				"- name: Cache",
-				"uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830",
+				"uses: actions/cache@", // SHA varies
 				"key: full-cache-${{ github.sha }}",
 				"path: dist",
 				"restore-keys: |",
@@ -162,7 +163,7 @@ tools:
 			}
 
 			// Compile the workflow
-			compiler := NewCompilerWithVersion("v1.0.0")
+			compiler := NewCompiler(WithVersion("v1.0.0"))
 			err := compiler.CompileWorkflow(testFile)
 			if err != nil {
 				t.Fatalf("Unexpected error compiling workflow: %v", err)
@@ -180,7 +181,10 @@ tools:
 			// Check that expected strings are present
 			for _, expected := range tt.expectedInLock {
 				if !strings.Contains(lockContent, expected) {
-					t.Errorf("Expected lock file to contain '%s' but it didn't.\nContent:\n%s", expected, lockContent)
+					// Show a snippet of the lock file for context (first 100 lines)
+					lines := strings.Split(lockContent, "\n")
+					snippet := strings.Join(lines[:min(100, len(lines))], "\n")
+					t.Errorf("Expected lock file to contain '%s' but it didn't.\nFirst 100 lines:\n%s\n...(truncated)", expected, snippet)
 				}
 			}
 
@@ -188,7 +192,19 @@ tools:
 			// (frontmatter is embedded as comments, so we need to exclude comment lines)
 			for _, notExpected := range tt.notExpectedInLock {
 				if containsInNonCommentLines(lockContent, notExpected) {
-					t.Errorf("Lock file should NOT contain '%s' in non-comment lines but it did.\nContent:\n%s", notExpected, lockContent)
+					// Find the line containing the unexpected string for context
+					lines := strings.Split(lockContent, "\n")
+					var contextLines []string
+					for i, line := range lines {
+						if strings.Contains(line, strings.TrimSpace(notExpected)) {
+							start := max(0, i-3)
+							end := min(len(lines), i+4)
+							contextLines = append(contextLines, fmt.Sprintf("Lines %d-%d:", start+1, end))
+							contextLines = append(contextLines, lines[start:end]...)
+							break
+						}
+					}
+					t.Errorf("Lock file should NOT contain '%s' in non-comment lines but it did.\nContext:\n%s", notExpected, strings.Join(contextLines, "\n"))
 				}
 			}
 		})
@@ -247,7 +263,10 @@ This workflow should get default permissions applied automatically.
 
 	for _, expectedPerm := range expectedDefaultPermissions {
 		if !strings.Contains(lockContentStr, expectedPerm) {
-			t.Errorf("Expected default permission '%s' not found in generated workflow.\nGenerated content:\n%s", expectedPerm, lockContentStr)
+			// Show first 100 lines for context
+			lines := strings.Split(lockContentStr, "\n")
+			snippet := strings.Join(lines[:min(100, len(lines))], "\n")
+			t.Errorf("Expected default permission '%s' not found in generated workflow.\nFirst 100 lines:\n%s\n...(truncated)", expectedPerm, snippet)
 		}
 	}
 
@@ -318,14 +337,12 @@ on:
   issues:
     types: [opened]
 permissions:
-  contents: write
-  issues: write
+  contents: read
+  issues: read
 tools:
   github:
     toolsets: [repos, issues]
 engine: claude
-features:
-  dangerous-permissions-write: true
 strict: false
 ---
 
@@ -401,8 +418,8 @@ This workflow has custom permissions that should override defaults.
 
 	// Verify custom permissions are applied
 	expectedCustomPermissions := map[string]string{
-		"contents": "write",
-		"issues":   "write",
+		"contents": "read",
+		"issues":   "read",
 	}
 
 	for key, expectedValue := range expectedCustomPermissions {
@@ -416,21 +433,22 @@ This workflow has custom permissions that should override defaults.
 		}
 	}
 
-	// Verify that default permissions that are not overridden are NOT present
-	// since custom permissions completely replace defaults
-	lockContentStr := string(lockContent)
+	// Verify that default permissions that are not overridden are NOT present in the agent job
+	// since custom permissions completely replace defaults.
+	// Note: we check the agent job's permissions map directly (not the full lock file) because
+	// other jobs like the activation job legitimately include permissions like "actions: read".
 	defaultOnlyPermissions := []string{
-		"pull-requests: read",
-		"discussions: read",
-		"deployments: read",
-		"actions: read",
-		"checks: read",
-		"statuses: read",
+		"pull-requests",
+		"discussions",
+		"deployments",
+		"actions",
+		"checks",
+		"statuses",
 	}
 
 	for _, defaultPerm := range defaultOnlyPermissions {
-		if strings.Contains(lockContentStr, defaultPerm) {
-			t.Errorf("Default permission '%s' should not be present when custom permissions are specified.\nGenerated content:\n%s", defaultPerm, lockContentStr)
+		if val, exists := permissionsMap[defaultPerm]; exists {
+			t.Errorf("Default permission '%s' should not be present in the agent job when custom permissions are specified, got: %v", defaultPerm, val)
 		}
 	}
 }

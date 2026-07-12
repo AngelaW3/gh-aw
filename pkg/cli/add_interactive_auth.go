@@ -1,12 +1,14 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 
-	"github.com/charmbracelet/huh"
+	"charm.land/huh/v2"
 	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/styles"
 )
 
 // checkGHAuthStatus verifies the user is logged in to GitHub CLI
@@ -27,7 +29,7 @@ func (c *AddInteractiveConfig) checkGitRepository() error {
 		fmt.Fprintln(os.Stderr, "")
 		fmt.Fprintln(os.Stderr, console.FormatCommandMessage("  git init"))
 		fmt.Fprintln(os.Stderr, "")
-		return fmt.Errorf("not in a git repository")
+		return errors.New("not in a git repository")
 	}
 
 	// Try to get the repository slug
@@ -49,14 +51,14 @@ func (c *AddInteractiveConfig) checkGitRepository() error {
 					Validate(func(s string) error {
 						parts := strings.Split(s, "/")
 						if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-							return fmt.Errorf("please enter in format 'owner/repo'")
+							return errors.New("please enter in format 'owner/repo'")
 						}
 						return nil
 					}),
 			),
-		).WithAccessible(console.IsAccessibleMode())
+		).WithTheme(styles.HuhTheme).WithAccessible(console.IsAccessibleMode())
 
-		if err := form.Run(); err != nil {
+		if err := form.RunWithContext(c.Ctx); err != nil {
 			return fmt.Errorf("failed to get repository info: %w", err)
 		}
 
@@ -66,7 +68,7 @@ func (c *AddInteractiveConfig) checkGitRepository() error {
 		c.RepoOverride = repoSlug
 	}
 
-	fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("Target repository: %s", repoSlug)))
+	fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Target repository: "+repoSlug))
 	addInteractiveLog.Printf("Target repository: %s", repoSlug)
 
 	// Check if repository is public or private
@@ -82,5 +84,10 @@ func (c *AddInteractiveConfig) checkActionsEnabled() error {
 
 // checkUserPermissions verifies the user has write/admin access
 func (c *AddInteractiveConfig) checkUserPermissions() error {
-	return checkUserPermissionsShared(c.RepoOverride, c.Verbose)
+	hasWrite, err := checkUserPermissionsShared(c.RepoOverride, c.Verbose)
+	if err != nil {
+		return err
+	}
+	c.hasWriteAccess = hasWrite
+	return nil
 }

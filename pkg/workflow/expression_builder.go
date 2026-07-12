@@ -1,7 +1,9 @@
 package workflow
 
 import (
+	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
@@ -58,31 +60,234 @@ func BuildOr(left ConditionNode, right ConditionNode) ConditionNode {
 
 // BuildAnd creates an AND node combining two conditions
 func BuildAnd(left ConditionNode, right ConditionNode) ConditionNode {
+	expressionBuilderLog.Print("Building AND condition node")
 	return &AndNode{Left: left, Right: right}
 }
 
-// BuildReactionCondition creates a condition tree for the add_reaction job
-func BuildReactionCondition() ConditionNode {
-	expressionBuilderLog.Print("Building reaction condition for multiple event types")
-	// Build a list of event types that should trigger reactions using the new expression nodes
+// BuildReactionConditionForTargets creates a condition tree for reactions scoped to target groups.
+func BuildReactionConditionForTargets(includeIssues bool, includePullRequests bool, includeDiscussions bool, includeWorkflowDispatch bool) ConditionNode {
+	expressionBuilderLog.Printf(
+		"Building reaction condition: includeIssues=%t includePullRequests=%t includeDiscussions=%t includeWorkflowDispatch=%t",
+		includeIssues,
+		includePullRequests,
+		includeDiscussions,
+		includeWorkflowDispatch,
+	)
+	return buildReactionLikeCondition(includeIssues, includePullRequests, includeDiscussions, includeWorkflowDispatch)
+}
+
+// BuildStatusCommentCondition creates a condition tree for activation status comments.
+// When includeIssues is false, issues and issue_comment events are excluded.
+// When includePullRequests is false, pull_request, pull_request_review, and pull_request_review_comment events are excluded.
+// When includeDiscussions is false, discussion and discussion_comment events are excluded.
+func BuildStatusCommentCondition(includeIssues bool, includePullRequests bool, includeDiscussions bool, includeWorkflowDispatch bool) ConditionNode {
+	expressionBuilderLog.Printf(
+		"Building status comment condition: includeIssues=%t includePullRequests=%t includeDiscussions=%t includeWorkflowDispatch=%t",
+		includeIssues,
+		includePullRequests,
+		includeDiscussions,
+		includeWorkflowDispatch,
+	)
+	return buildReactionLikeCondition(includeIssues, includePullRequests, includeDiscussions, includeWorkflowDispatch)
+}
+
+func buildReactionLikeCondition(includeIssues bool, includePullRequests bool, includeDiscussions bool, includeWorkflowDispatch bool) ConditionNode {
+	if !includeIssues && !includePullRequests && !includeDiscussions {
+		return BuildBooleanLiteral(false)
+	}
+
+	// Build a list of event types that should trigger reactions/status-comments using expression nodes.
 	var terms []ConditionNode
 
-	terms = append(terms, BuildEventTypeEquals("issues"))
-	terms = append(terms, BuildEventTypeEquals("issue_comment"))
-	terms = append(terms, BuildEventTypeEquals("pull_request_review_comment"))
-	terms = append(terms, BuildEventTypeEquals("discussion"))
-	terms = append(terms, BuildEventTypeEquals("discussion_comment"))
-
-	// For pull_request events, we need to ensure it's not from a forked repository
-	// since forked repositories have read-only permissions and cannot add reactions
-	pullRequestCondition := &AndNode{
-		Left:  BuildEventTypeEquals("pull_request"),
-		Right: BuildNotFromFork(),
+	if includeIssues {
+		terms = append(terms, BuildEventTypeEquals("issues"))
+		terms = append(terms, BuildEventTypeEquals("issue_comment"))
 	}
-	terms = append(terms, pullRequestCondition)
+	if includePullRequests {
+		terms = append(terms, BuildEventTypeEquals("pull_request_review_comment"))
+	}
+	if includeDiscussions {
+		terms = append(terms, BuildEventTypeEquals("discussion"))
+		terms = append(terms, BuildEventTypeEquals("discussion_comment"))
+	}
 
-	// Use DisjunctionNode to avoid deep nesting
-	return &DisjunctionNode{Terms: terms}
+	// For pull_request events, we need to ensure it's not from a forked repository since
+	// forked pull requests have read-only permissions and cannot perform write operations
+	// like adding reactions or workflow run status-comments.
+	if includePullRequests {
+		pullRequestCondition := &AndNode{
+			Left:  BuildEventTypeEquals("pull_request"),
+			Right: BuildNotFromFork(),
+		}
+		terms = append(terms, pullRequestCondition)
+	}
+
+	expressionBuilderLog.Printf("Created native disjunction with %d event type terms", len(terms))
+	nativeCondition := BuildDisjunction(false, terms...)
+
+	if !includeWorkflowDispatch {
+		return nativeCondition
+	}
+
+	dispatchSourceCondition := buildDispatchSourceEventCondition(includeIssues, includePullRequests, includeDiscussions)
+	dispatchCondition := BuildAnd(
+		BuildEventTypeEquals("workflow_dispatch"),
+		dispatchSourceCondition,
+	)
+	return BuildOr(nativeCondition, dispatchCondition)
+}
+
+func buildDispatchSourceEventCondition(includeIssues bool, includePullRequests bool, includeDiscussions bool) ConditionNode {
+	eventExpr := BuildPropertyAccess("fromJSON(github.event.inputs.aw_context || '{}').event_type")
+	var terms []ConditionNode
+
+	if includeIssues {
+		terms = append(terms, BuildEquals(eventExpr, BuildStringLiteral("issues")))
+		terms = append(terms, BuildEquals(eventExpr, BuildStringLiteral("issue_comment")))
+	}
+	if includePullRequests {
+		terms = append(terms, BuildEquals(eventExpr, BuildStringLiteral("pull_request_review_comment")))
+		terms = append(terms, BuildEquals(eventExpr, BuildStringLiteral("pull_request")))
+	}
+	if includeDiscussions {
+		terms = append(terms, BuildEquals(eventExpr, BuildStringLiteral("discussion")))
+		terms = append(terms, BuildEquals(eventExpr, BuildStringLiteral("discussion_comment")))
+	}
+	if len(terms) == 0 {
+		return BuildBooleanLiteral(false)
+	}
+	return BuildDisjunction(false, terms...)
+}
+
+// buildCommentAuthorAssociationCondition returns a ConditionNode that passes for non-comment
+// events and for comment events whose author is an OWNER, MEMBER, or COLLABORATOR.
+// Actors listed in bots (from on.bots) are also exempted so that bot/app-triggered workflows
+// continue to work even though bots rarely carry an OWNER/MEMBER/COLLABORATOR association.
+//
+// The generated expression (without bots) is:
+//
+//	(github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment')
+//	|| contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+//
+// With one or more bots an additional OR clause is appended for each bot:
+//
+//	|| github.actor == 'dependabot[bot]'
+//
+// This satisfies the RGS-004 rule (explicit author_association check for comment-triggered
+// workflows) while remaining transparent to non-comment events such as push or schedule,
+// and preserves existing on.bots allow-list behaviour.
+func buildCommentAuthorAssociationCondition(bots []string) ConditionNode {
+	notIssueComment := BuildNotEquals(
+		BuildPropertyAccess("github.event_name"),
+		BuildStringLiteral("issue_comment"),
+	)
+	notPRReviewComment := BuildNotEquals(
+		BuildPropertyAccess("github.event_name"),
+		BuildStringLiteral("pull_request_review_comment"),
+	)
+	notCommentEvent := BuildAnd(notIssueComment, notPRReviewComment)
+
+	authorizedAssoc := BuildFunctionCall(
+		"contains",
+		BuildFunctionCall("fromJSON", BuildStringLiteral(`["OWNER","MEMBER","COLLABORATOR"]`)),
+		BuildPropertyAccess("github.event.comment.author_association"),
+	)
+
+	result := BuildOr(notCommentEvent, authorizedAssoc)
+	if len(bots) > 0 {
+		botTerms := make([]ConditionNode, len(bots))
+		for i, bot := range bots {
+			botTerms[i] = BuildEquals(
+				BuildPropertyAccess("github.actor"),
+				BuildStringLiteral(bot),
+			)
+		}
+		result = BuildOr(result, BuildDisjunction(false, botTerms...))
+	}
+
+	return result
+}
+
+func buildAuthorAssociationNodeForEvent(eventName string) ConditionNode {
+	switch eventName {
+	case "issue_comment", "pull_request_review_comment", "discussion_comment":
+		return BuildPropertyAccess("github.event.comment.author_association")
+	case "pull_request_review":
+		return BuildPropertyAccess("github.event.review.author_association")
+	case "issues":
+		return BuildPropertyAccess("github.event.issue.author_association")
+	case "pull_request", "pull_request_target":
+		return BuildPropertyAccess("github.event.pull_request.author_association")
+	default:
+		return &ExpressionNode{Expression: "github.event.comment.author_association || github.event.review.author_association || github.event.issue.author_association || github.event.pull_request.author_association || github.event.author_association"}
+	}
+}
+
+// buildSkipAuthorAssociationsCondition returns a condition that evaluates to true when the
+// workflow should continue, and false when the run should be skipped based on:
+// on.skip-author-associations.<event> containing the event-specific author_association field.
+func buildSkipAuthorAssociationsCondition(skipAuthorAssociations map[string][]string) ConditionNode {
+	var eventNames []string
+	for eventName, associations := range skipAuthorAssociations {
+		if len(associations) > 0 {
+			eventNames = append(eventNames, eventName)
+		}
+	}
+	sort.Strings(eventNames)
+
+	var skipTerms []ConditionNode
+	for _, eventName := range eventNames {
+		associations := skipAuthorAssociations[eventName]
+		if len(associations) == 0 {
+			continue
+		}
+
+		associationJSON, err := json.Marshal(associations)
+		if err != nil {
+			continue
+		}
+
+		isConfiguredEvent := BuildEquals(
+			BuildPropertyAccess("github.event_name"),
+			BuildStringLiteral(eventName),
+		)
+		associationIsSkipped := BuildFunctionCall(
+			"contains",
+			BuildFunctionCall("fromJSON", BuildStringLiteral(string(associationJSON))),
+			buildAuthorAssociationNodeForEvent(eventName),
+		)
+		skipTerms = append(skipTerms, BuildAnd(isConfiguredEvent, associationIsSkipped))
+	}
+
+	if len(skipTerms) == 0 {
+		return BuildBooleanLiteral(true)
+	}
+
+	return &NotNode{Child: BuildDisjunction(false, skipTerms...)}
+}
+
+// buildDetectionSuccessCondition builds the condition to check if detection passed.
+// Detection runs in a separate detection job that only succeeds (result == 'success') when
+// the analysis worked, the output was parsed, and no threats were found. When threats are
+// detected the detection job exits with a non-zero code, giving it a 'failure' result.
+func buildDetectionSuccessCondition() ConditionNode {
+	return BuildEquals(
+		BuildPropertyAccess(fmt.Sprintf("needs.%s.result", constants.DetectionJobName)),
+		BuildStringLiteral("success"),
+	)
+}
+
+// buildDetectionPassedCondition builds the condition to check if the detection job either
+// succeeded (no threats found) or was skipped (agent produced no outputs or patch — nothing
+// to detect against). Use this for downstream jobs that must run in both cases.
+func buildDetectionPassedCondition() ConditionNode {
+	return BuildOr(
+		buildDetectionSuccessCondition(),
+		BuildEquals(
+			BuildPropertyAccess(fmt.Sprintf("needs.%s.result", constants.DetectionJobName)),
+			BuildStringLiteral("skipped"),
+		),
+	)
 }
 
 // Helper functions for building common GitHub Actions expression patterns
@@ -100,11 +305,6 @@ func BuildStringLiteral(value string) *StringLiteralNode {
 // BuildBooleanLiteral creates a boolean literal node
 func BuildBooleanLiteral(value bool) *BooleanLiteralNode {
 	return &BooleanLiteralNode{Value: value}
-}
-
-// BuildNumberLiteral creates a number literal node
-func BuildNumberLiteral(value string) *NumberLiteralNode {
-	return &NumberLiteralNode{Value: value}
 }
 
 // BuildNullLiteral creates a null literal node
@@ -127,35 +327,9 @@ func BuildNotEquals(left ConditionNode, right ConditionNode) *ComparisonNode {
 	return BuildComparison(left, "!=", right)
 }
 
-// BuildContains creates a contains() function call node
-func BuildContains(array ConditionNode, value ConditionNode) *ContainsNode {
-	return &ContainsNode{Array: array, Value: value}
-}
-
 // BuildFunctionCall creates a function call node
 func BuildFunctionCall(functionName string, args ...ConditionNode) *FunctionCallNode {
 	return &FunctionCallNode{FunctionName: functionName, Arguments: args}
-}
-
-// BuildTernary creates a ternary conditional expression
-func BuildTernary(condition ConditionNode, trueValue ConditionNode, falseValue ConditionNode) *TernaryNode {
-	return &TernaryNode{Condition: condition, TrueValue: trueValue, FalseValue: falseValue}
-}
-
-// BuildLabelContains creates a condition to check if an issue/PR contains a specific label
-func BuildLabelContains(labelName string) *ContainsNode {
-	return BuildContains(
-		BuildPropertyAccess("github.event.issue.labels.*.name"),
-		BuildStringLiteral(labelName),
-	)
-}
-
-// BuildActionEquals creates a condition to check if the event action equals a specific value
-func BuildActionEquals(action string) *ComparisonNode {
-	return BuildEquals(
-		BuildPropertyAccess("github.event.action"),
-		BuildStringLiteral(action),
-	)
 }
 
 // BuildNotFromFork creates a condition to check that a pull request is not from a forked repository
@@ -169,6 +343,7 @@ func BuildNotFromFork() *ComparisonNode {
 }
 
 func BuildSafeOutputType(outputType string) ConditionNode {
+	expressionBuilderLog.Printf("Building safe-output condition for output type: %s", outputType)
 	// Use !cancelled() && needs.agent.result != 'skipped' to properly handle workflow cancellation
 	// !cancelled() allows jobs to run when dependencies fail (for error reporting)
 	// needs.agent.result != 'skipped' prevents running when workflow is cancelled (dependencies get skipped)
@@ -253,22 +428,6 @@ func BuildEventTypeEquals(eventType string) *ComparisonNode {
 	)
 }
 
-// BuildRefStartsWith creates a condition to check if github.ref starts with a prefix
-func BuildRefStartsWith(prefix string) *FunctionCallNode {
-	return BuildFunctionCall("startsWith",
-		BuildPropertyAccess("github.ref"),
-		BuildStringLiteral(prefix),
-	)
-}
-
-// BuildExpressionWithDescription creates an expression node with an optional description
-func BuildExpressionWithDescription(expression, description string) *ExpressionNode {
-	return &ExpressionNode{
-		Expression:  expression,
-		Description: description,
-	}
-}
-
 // BuildDisjunction creates a disjunction node (OR operation) from the given terms
 // Handles arrays of size 0, 1, or more correctly
 // The multiline parameter controls whether to render each term on a separate line
@@ -279,65 +438,70 @@ func BuildDisjunction(multiline bool, terms ...ConditionNode) *DisjunctionNode {
 	}
 }
 
-// BuildPRCommentCondition creates a condition to check if the event is a comment on a pull request
-// This checks for:
-// - issue_comment on a PR (github.event.issue.pull_request != null)
-// - pull_request_review_comment
-// - pull_request_review
-func BuildPRCommentCondition() ConditionNode {
-	// issue_comment event on a PR
-	issueCommentOnPR := BuildAnd(
-		BuildEventTypeEquals("issue_comment"),
-		BuildComparison(
-			BuildPropertyAccess("github.event.issue.pull_request"),
-			"!=",
-			&ExpressionNode{Expression: "null"},
-		),
-	)
-
-	// pull_request_review_comment event
-	prReviewComment := BuildEventTypeEquals("pull_request_review_comment")
-
-	// pull_request_review event
-	prReview := BuildEventTypeEquals("pull_request_review")
-
-	// Combine all conditions with OR
-	return &DisjunctionNode{
-		Terms: []ConditionNode{
-			issueCommentOnPR,
-			prReviewComment,
-			prReview,
-		},
-	}
+// RenderCondition optimises a ConditionNode and renders it to a string.
+// Use this instead of calling node.Render() directly whenever the result
+// will be used as an 'if:' condition in generated YAML.
+func RenderCondition(node ConditionNode) string {
+	return OptimizeExpression(node).Render()
 }
 
-// RenderConditionAsIf renders a ConditionNode as an 'if' condition with proper YAML indentation
+// RenderConditionAsIf renders a ConditionNode as an 'if' condition with proper YAML indentation.
+// The condition is automatically optimised with OptimizeExpression before rendering.
 func RenderConditionAsIf(yaml *strings.Builder, condition ConditionNode, indent string) {
 	yaml.WriteString("        if: |\n")
-	conditionStr := condition.Render()
+	conditionStr := RenderCondition(condition)
 
 	// Format the condition with proper indentation
-	lines := strings.Split(conditionStr, "\n")
-	for _, line := range lines {
+	lines := strings.SplitSeq(conditionStr, "\n")
+	for line := range lines {
 		yaml.WriteString(indent + line + "\n")
 	}
 }
 
-// AddDetectionSuccessCheck adds a check for detection job success to an existing condition
-// This ensures safe output jobs only run when threat detection passes
-func AddDetectionSuccessCheck(existingCondition string) string {
-	// Build the detection success check
-	detectionSuccess := BuildComparison(
-		BuildPropertyAccess(fmt.Sprintf("needs.%s.outputs.success", constants.DetectionJobName)),
-		"==",
-		BuildStringLiteral("true"),
-	)
-
-	// If there's an existing condition, AND it with the detection check
-	if existingCondition != "" {
-		return fmt.Sprintf("(%s) && (%s)", existingCondition, detectionSuccess.Render())
+// injectStepCondition inserts an `if:` line into each generated step, immediately after
+// the step's `- name:` line. Each element of steps is expected to be a complete YAML step
+// beginning with a "      - name: ...\n" line. When condition is nil the steps are returned
+// unchanged.
+//
+// This lets a job reuse step generators verbatim while gating every emitted step on a
+// shared condition (for example, whether a particular safe output will be processed).
+func injectStepCondition(steps []string, condition ConditionNode) []string {
+	if condition == nil {
+		return steps
 	}
 
-	// If no existing condition, just return the detection check
-	return detectionSuccess.Render()
+	gate := RenderCondition(condition)
+	insertLine := fmt.Sprintf("        if: %s\n", gate)
+
+	out := make([]string, 0, len(steps))
+	for _, step := range steps {
+		// If the step already has an inline `if: ...` line, combine it instead of emitting
+		// duplicate YAML keys.
+		ifPrefix := "\n        if: "
+		ifIdx := strings.Index(step, ifPrefix)
+		if ifIdx >= 0 {
+			condStart := ifIdx + len(ifPrefix)
+			condEndRel := strings.IndexByte(step[condStart:], '\n')
+			if condEndRel >= 0 {
+				condEnd := condStart + condEndRel
+				existingCond := strings.TrimSpace(step[condStart:condEnd])
+				// `if: |` is a block scalar; don't try to rewrite it here.
+				if existingCond != "|" {
+					combined := fmt.Sprintf("        if: %s && (%s)\n", gate, existingCond)
+					out = append(out, step[:ifIdx+1]+combined+step[condEnd+1:])
+					continue
+				}
+			}
+			out = append(out, step)
+			continue
+		}
+
+		nl := strings.IndexByte(step, '\n')
+		if nl < 0 {
+			out = append(out, step)
+			continue
+		}
+		out = append(out, step[:nl+1]+insertLine+step[nl+1:])
+	}
+	return out
 }

@@ -1,27 +1,29 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"os"
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/stringutil"
 )
 
 var mcpRegistryListLog = logger.New("cli:mcp_registry_list")
 
 // listAvailableServers shows a list of available MCP servers from the registry
-func listAvailableServers(registryURL string, verbose bool) error {
+func listAvailableServers(ctx context.Context, registryURL string, verbose bool) error {
 	mcpRegistryListLog.Printf("Listing available MCP servers: registry_url=%s", registryURL)
 	// Create registry client
 	registryClient := NewMCPRegistryClient(registryURL)
 
 	// Search for all servers (empty query)
 	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Fetching available MCP servers from registry: %s", registryClient.registryURL)))
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Fetching available MCP servers from registry: "+registryClient.registryURL))
 	}
 
-	servers, err := registryClient.SearchServers("")
+	servers, err := registryClient.SearchServers(ctx, "")
 	if err != nil {
 		mcpRegistryListLog.Printf("Failed to fetch MCP servers: %v", err)
 		return fmt.Errorf("failed to fetch MCP servers: %w", err)
@@ -54,10 +56,7 @@ func listAvailableServers(registryURL string, verbose bool) error {
 		}
 
 		// Truncate long descriptions for table display
-		description := server.Description
-		if len(description) > 80 {
-			description = description[:77] + "..."
-		}
+		description := stringutil.Truncate(server.Description, 80)
 		if description == "" {
 			description = "-"
 		}
@@ -70,7 +69,7 @@ func listAvailableServers(registryURL string, verbose bool) error {
 
 	// Create and render table
 	tableConfig := console.TableConfig{
-		Title:     fmt.Sprintf("MCP registry: %s", registryClient.registryURL),
+		Title:     "MCP registry: " + registryClient.registryURL,
 		Headers:   headers,
 		Rows:      rows,
 		ShowTotal: true,

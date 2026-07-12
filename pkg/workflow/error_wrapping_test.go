@@ -3,6 +3,7 @@
 package workflow
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,8 +13,6 @@ import (
 	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/github/gh-aw/pkg/parser"
 )
 
 // internalHTTPError is a custom error type used in tests to demonstrate
@@ -54,7 +53,7 @@ on:
 				require.NoError(t, err, "Failed to write test file")
 
 				// Try to compile the invalid workflow
-				compiler := NewCompilerWithVersion("1.0.0")
+				compiler := NewCompiler(WithVersion("1.0.0"))
 				err = compiler.CompileWorkflow(testFile)
 				return err
 			},
@@ -67,7 +66,7 @@ on:
 			name: "workflow file read error",
 			operation: func() error {
 				// Try to compile a non-existent file
-				compiler := NewCompilerWithVersion("1.0.0")
+				compiler := NewCompiler(WithVersion("1.0.0"))
 				err := compiler.CompileWorkflow("/nonexistent/file.md")
 				return err
 			},
@@ -95,13 +94,12 @@ on:
 				require.NoError(t, err, "Failed to write test file")
 
 				// Try to compile with invalid import
-				compiler := NewCompilerWithVersion("1.0.0")
+				compiler := NewCompiler(WithVersion("1.0.0"))
 				err = compiler.CompileWorkflow(testFile)
 				return err
 			},
 			internalErrors: []any{
-				&parser.ImportError{}, // Import errors are internal implementation details
-				&os.PathError{},       // Underlying file errors should be wrapped
+				&os.PathError{}, // Underlying file errors should be wrapped
 			},
 		},
 	}
@@ -131,10 +129,7 @@ on:
 					var target *os.LinkError
 					assert.NotErrorAs(t, err, &target,
 						"internal error type %T should not leak to user", e)
-				case *parser.ImportError:
-					var target *parser.ImportError
-					assert.NotErrorAs(t, err, &target,
-						"internal error type %T should not leak to user", e)
+
 				default:
 					t.Fatalf("Unknown error type in test: %T", e)
 				}
@@ -163,7 +158,7 @@ func TestErrorMessagesPreserveContext(t *testing.T) {
 				testFile := filepath.Join(tmpDir, "my-workflow.md")
 				// Don't create the file - let it fail
 
-				compiler := NewCompilerWithVersion("1.0.0")
+				compiler := NewCompiler(WithVersion("1.0.0"))
 				err := compiler.CompileWorkflow(testFile)
 				return err
 			},
@@ -182,7 +177,7 @@ on: 123456
 				err := os.WriteFile(testFile, []byte(content), 0644)
 				require.NoError(t, err)
 
-				compiler := NewCompilerWithVersion("1.0.0")
+				compiler := NewCompiler(WithVersion("1.0.0"))
 				err = compiler.CompileWorkflow(testFile)
 				return err
 			},
@@ -222,7 +217,7 @@ func TestStandardLibraryErrorsNotExposed(t *testing.T) {
 		{
 			name: "path errors from file operations",
 			operation: func() error {
-				compiler := NewCompilerWithVersion("1.0.0")
+				compiler := NewCompiler(WithVersion("1.0.0"))
 				return compiler.CompileWorkflow("/definitely/does/not/exist/workflow.md")
 			},
 			notInChain: []any{
@@ -243,7 +238,7 @@ on:
 				err := os.WriteFile(testFile, []byte(content), 0644)
 				require.NoError(t, err)
 
-				compiler := NewCompilerWithVersion("1.0.0")
+				compiler := NewCompiler(WithVersion("1.0.0"))
 				return compiler.CompileWorkflow(testFile)
 			},
 			notInChain: []any{
@@ -316,7 +311,7 @@ func TestHTTPErrorsNotExposed(t *testing.T) {
 		// wrongErr := fmt.Errorf("read failed: %w", ioErr)
 
 		// RIGHT: Create a new error with context
-		userErr := fmt.Errorf("failed to read workflow file: unexpected end of file")
+		userErr := errors.New("failed to read workflow file: unexpected end of file")
 
 		// Verify sentinel error is not exposed
 		assert.NotErrorIs(t, userErr, ioErr,

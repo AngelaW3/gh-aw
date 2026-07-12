@@ -107,6 +107,95 @@ describe("remove_labels", () => {
       expect(removeLabelCalls[1].name).toBe("enhancement");
     });
 
+    it("should accept structured label entries and remove normalized label names", async () => {
+      const handler = await main({ max: 10 });
+      const removeLabelCalls = [];
+
+      mockGithub.rest.issues.removeLabel = async params => {
+        removeLabelCalls.push(params);
+        return {};
+      };
+
+      const result = await handler(
+        {
+          item_number: 456,
+          labels: [{ name: "bug", rationale: "No longer needed", confidence: "medium" }],
+        },
+        {}
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.number).toBe(456);
+      expect(removeLabelCalls).toHaveLength(1);
+      expect(removeLabelCalls[0].name).toBe("bug");
+    });
+
+    it("should accept issue_number as an alias for item_number", async () => {
+      const handler = await main({ max: 10 });
+      const removeLabelCalls = [];
+
+      mockGithub.rest.issues.removeLabel = async params => {
+        removeLabelCalls.push(params);
+        return {};
+      };
+
+      const result = await handler(
+        {
+          issue_number: 456,
+          labels: ["bug"],
+        },
+        {}
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.number).toBe(456);
+      expect(removeLabelCalls[0].issue_number).toBe(456);
+    });
+
+    it("should accept pr_number as an alias for item_number", async () => {
+      const handler = await main({ max: 10 });
+      const removeLabelCalls = [];
+
+      mockGithub.rest.issues.removeLabel = async params => {
+        removeLabelCalls.push(params);
+        return {};
+      };
+
+      const result = await handler(
+        {
+          pr_number: 789,
+          labels: ["enhancement"],
+        },
+        {}
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.number).toBe(789);
+      expect(removeLabelCalls[0].issue_number).toBe(789);
+    });
+
+    it("should accept pull_number as an alias for item_number", async () => {
+      const handler = await main({ max: 10 });
+      const removeLabelCalls = [];
+
+      mockGithub.rest.issues.removeLabel = async params => {
+        removeLabelCalls.push(params);
+        return {};
+      };
+
+      const result = await handler(
+        {
+          pull_number: 101,
+          labels: ["needs-review"],
+        },
+        {}
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.number).toBe(101);
+      expect(removeLabelCalls[0].issue_number).toBe(101);
+    });
+
     it("should remove labels from an issue from context when item_number not provided", async () => {
       const handler = await main({ max: 10 });
       const removeLabelCalls = [];
@@ -127,6 +216,40 @@ describe("remove_labels", () => {
       expect(result.number).toBe(123);
       expect(result.labelsRemoved).toEqual(["documentation"]);
       expect(result.contextType).toBe("issue");
+    });
+
+    it("should remove labels from workflow_dispatch aw_context when issue payload is absent", async () => {
+      mockContext.eventName = "workflow_dispatch";
+      mockContext.payload = {
+        inputs: {
+          aw_context: JSON.stringify({
+            event_type: "issue_comment",
+            item_type: "issue",
+            item_number: 456,
+            repo: "test-owner/test-repo",
+          }),
+        },
+      };
+
+      const handler = await main({ max: 10 });
+      const removeLabelCalls = [];
+
+      mockGithub.rest.issues.removeLabel = async params => {
+        removeLabelCalls.push(params);
+        return {};
+      };
+
+      const result = await handler(
+        {
+          labels: ["documentation"],
+        },
+        {}
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.number).toBe(456);
+      expect(result.contextType).toBe("issue");
+      expect(removeLabelCalls[0].issue_number).toBe(456);
     });
 
     it("should remove labels from a pull request from context", async () => {
@@ -429,6 +552,166 @@ describe("remove_labels", () => {
 
       expect(removeLabelCalls[0].owner).toBe("test-owner");
       expect(removeLabelCalls[0].repo).toBe("test-repo");
+    });
+
+    it("should support target-repo from config", async () => {
+      const handler = await main({
+        max: 10,
+        "target-repo": "external-org/external-repo",
+      });
+      const removeLabelCalls = [];
+
+      mockGithub.rest.issues.removeLabel = async params => {
+        removeLabelCalls.push(params);
+        return {};
+      };
+
+      const result = await handler(
+        {
+          item_number: 100,
+          labels: ["bug"],
+        },
+        {}
+      );
+
+      expect(result.success).toBe(true);
+      expect(removeLabelCalls[0].owner).toBe("external-org");
+      expect(removeLabelCalls[0].repo).toBe("external-repo");
+    });
+
+    it("should support repo field in message for cross-repository operations", async () => {
+      const handler = await main({
+        max: 10,
+        "target-repo": "default-org/default-repo",
+        allowed_repos: ["cross-org/cross-repo"],
+      });
+      const removeLabelCalls = [];
+
+      mockGithub.rest.issues.removeLabel = async params => {
+        removeLabelCalls.push(params);
+        return {};
+      };
+
+      const result = await handler(
+        {
+          item_number: 456,
+          labels: ["bug"],
+          repo: "cross-org/cross-repo",
+        },
+        {}
+      );
+
+      expect(result.success).toBe(true);
+      expect(removeLabelCalls[0].owner).toBe("cross-org");
+      expect(removeLabelCalls[0].repo).toBe("cross-repo");
+    });
+
+    it("should reject repo not in allowed-repos list", async () => {
+      const handler = await main({
+        max: 10,
+        "target-repo": "default-org/default-repo",
+        allowed_repos: ["allowed-org/allowed-repo"],
+      });
+
+      const result = await handler(
+        {
+          item_number: 100,
+          labels: ["bug"],
+          repo: "unauthorized-org/unauthorized-repo",
+        },
+        {}
+      );
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("not in the allowed-repos list");
+    });
+
+    it("should qualify bare repo name with default repo org", async () => {
+      const handler = await main({
+        max: 10,
+        "target-repo": "github/default-repo",
+        allowed_repos: ["github/gh-aw"],
+      });
+      const removeLabelCalls = [];
+
+      mockGithub.rest.issues.removeLabel = async params => {
+        removeLabelCalls.push(params);
+        return {};
+      };
+
+      const result = await handler(
+        {
+          item_number: 100,
+          labels: ["bug"],
+          repo: "gh-aw", // Bare repo name
+        },
+        {}
+      );
+
+      expect(result.success).toBe(true);
+      expect(removeLabelCalls[0].owner).toBe("github");
+      expect(removeLabelCalls[0].repo).toBe("gh-aw");
+    });
+
+    it("should resolve temporary ID in item_number to real issue number", async () => {
+      const handler = await main({ max: 10 });
+      const removeLabelCalls = [];
+
+      mockGithub.rest.issues.removeLabel = async params => {
+        removeLabelCalls.push(params);
+        return {};
+      };
+
+      const result = await handler(
+        {
+          item_number: "aw_report1",
+          labels: ["bug"],
+        },
+        { aw_report1: { repo: "test-owner/test-repo", number: 42 } }
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.number).toBe(42);
+      expect(removeLabelCalls.length).toBe(1);
+      expect(removeLabelCalls[0].issue_number).toBe(42);
+    });
+
+    it("should defer when item_number is an unresolved temporary ID", async () => {
+      const handler = await main({ max: 10 });
+
+      const result = await handler(
+        {
+          item_number: "aw_report1",
+          labels: ["bug"],
+        },
+        {}
+      );
+
+      expect(result.success).toBe(false);
+      expect(result.deferred).toBe(true);
+      expect(result.error).toContain("aw_report1");
+    });
+
+    it("should resolve temporary ID with hash prefix in item_number", async () => {
+      const handler = await main({ max: 10 });
+      const removeLabelCalls = [];
+
+      mockGithub.rest.issues.removeLabel = async params => {
+        removeLabelCalls.push(params);
+        return {};
+      };
+
+      const result = await handler(
+        {
+          item_number: "#aw_report1",
+          labels: ["enhancement"],
+        },
+        { aw_report1: { repo: "test-owner/test-repo", number: 99 } }
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.number).toBe(99);
+      expect(removeLabelCalls[0].issue_number).toBe(99);
     });
   });
 });

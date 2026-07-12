@@ -6,32 +6,54 @@ sidebar:
 disable-agentic-editing: true
 ---
 
-The `sandbox` field configures sandbox environments for AI engines, providing two main capabilities:
+The `sandbox` field configures sandbox environments for AI engines (coding agents), providing two main capabilities:
 
-1. **Agent Sandbox** - Controls the agent runtime security (AWF or Sandbox Runtime)
+1. **Coding Agent Sandbox** - Controls the agent runtime security using AWF (Agent Workflow Firewall)
 2. **Model Context Protocol (MCP) Gateway** - Routes MCP server calls through a unified HTTP gateway
 
 ## Configuration
 
-### Agent Sandbox
+### Coding Agent Sandbox
 
-Configure the agent sandbox type to control how the AI engine is isolated:
+Configure the coding agent sandbox type to control how the AI engine is isolated:
 
 ```yaml wrap
 # Use AWF (Agent Workflow Firewall) - default
 sandbox:
   agent: awf
 
-# Use Sandbox Runtime (SRT) - experimental
+# Disable coding agent sandbox - requires an operator-authored justification
+features:
+  dangerously-disable-sandbox-agent: "controlled environment with no internet access"
 sandbox:
-  agent: srt
+  agent: false
 
 # Or omit sandbox entirely to use the default (awf)
 ```
 
-> [!NOTE]
-> Default Behavior
-> If `sandbox` is not specified in your workflow, it defaults to `sandbox.agent: awf`. The agent sandbox is now mandatory for all workflows.
+**Default Behavior**
+
+If `sandbox` is not specified in your workflow, it defaults to `sandbox.agent: awf`. The coding agent sandbox is recommended for all workflows.
+
+**Disabling Coding Agent Sandbox**
+
+Setting `sandbox.agent: false` disables the agent firewall while keeping the MCP gateway enabled. This removes a trust boundary and should only be used when strictly necessary.
+
+To disable the agent sandbox, you **must** add `features.dangerously-disable-sandbox-agent` with a literal justification string of at least 20 characters. The justification must explain why the trust boundary is being removed and is stored for diagnostics and audit. The following values are rejected by the compiler:
+
+- Boolean `true` — no longer accepted as a legacy shorthand
+- Expressions such as `${{ inputs.reason }}` — must be a static literal
+- Strings shorter than 20 characters after trimming whitespace
+
+```yaml wrap
+features:
+  dangerously-disable-sandbox-agent: "controlled environment with no internet access"
+sandbox:
+  agent: false
+```
+
+> [!WARNING]
+> Disabling the agent sandbox removes a security trust boundary. The `dangerously-disable-sandbox-agent` value is a permanent, reviewable record of why this workflow runs without the agent firewall. Write a reason that will be meaningful to future reviewers.
 
 ### MCP Gateway (Experimental)
 
@@ -49,7 +71,7 @@ sandbox:
 
 ### Combined Configuration
 
-Use both agent sandbox and MCP gateway together:
+Use both coding agent sandbox and MCP gateway together:
 
 ```yaml wrap
 features:
@@ -61,11 +83,11 @@ sandbox:
     port: 8080
 ```
 
-## Agent Sandbox Types
+## Coding Agent Sandbox Types
 
 ### AWF (Agent Workflow Firewall)
 
-AWF is the default agent sandbox that provides network egress control through domain-based access controls. Network permissions are configured through the top-level [`network`](/gh-aw/reference/network/) field.
+AWF is the default coding agent sandbox that provides network egress control through domain-based access controls. Network permissions are configured through the top-level [`network`](/gh-aw/reference/network/) field.
 
 ```yaml wrap
 sandbox:
@@ -79,32 +101,15 @@ network:
     - "api.example.com"
 ```
 
-#### Chroot Mode
-
-AWF v0.13.1+ uses **chroot mode** (`--enable-chroot`) to provide transparent host filesystem access while maintaining network isolation via iptables. This eliminates explicit volume mounts and environment variable configuration.
-
-```text
-┌─────────────────────────────────────────────┐
-│  AWF Container (chroot)                     │
-│  • Full filesystem visibility               │
-│  • All host binaries available              │
-│  • Network: RESTRICTED via iptables/Squid   │
-└─────────────────────┬───────────────────────┘
-                      ▼
-              Allowed domains only
-```
-
 #### Filesystem Access
 
-AWF chroot mode makes the host filesystem visible inside the container with appropriate permissions:
+AWF makes the host filesystem visible inside the container with appropriate permissions:
 
 | Path Type | Mode | Examples |
 |-----------|------|----------|
 | User paths | Read-write | `$HOME`, `$GITHUB_WORKSPACE`, `/tmp` |
 | System paths | Read-only | `/usr`, `/opt`, `/bin`, `/lib` |
 | Docker socket | Hidden | `/var/run/docker.sock` (security) |
-
-Custom mounts can still be added via `sandbox.agent.mounts` for paths that need different permissions.
 
 #### Host Binaries
 
@@ -140,208 +145,28 @@ jobs:
 Use `go build` or `python3` - both are available.
 ```
 
-#### Custom AWF Configuration
+#### Go cache paths in AWF (`GOMODCACHE` / `GOCACHE`)
 
-Use custom commands, arguments, and environment variables to replace the standard AWF installation with a custom setup:
-
-```yaml wrap
-sandbox:
-  agent:
-    id: awf
-    command: "/usr/local/bin/custom-awf-wrapper"
-    args:
-      - "--custom-logging"
-      - "--debug-mode"
-    env:
-      AWF_CUSTOM_VAR: "custom_value"
-      DEBUG_LEVEL: "verbose"
-```
-
-##### Custom Mounts
-
-Add custom container mounts to make host paths available inside the AWF container:
+When using `actions/setup-go` in AWF, pin Go cache paths explicitly so restore behavior is predictable:
 
 ```yaml wrap
-sandbox:
-  agent:
-    id: awf
-    mounts:
-      - "/host/data:/data:ro"
-      - "/usr/local/bin/custom-tool:/usr/local/bin/custom-tool:ro"
-      - "/tmp/cache:/cache:rw"
+jobs:
+  setup:
+    steps:
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: false
+      - run: |
+          echo "GOMODCACHE=$HOME/go/pkg/mod" >> "$GITHUB_ENV"
+          echo "GOCACHE=$HOME/.cache/go-build" >> "$GITHUB_ENV"
 ```
 
-Mount syntax follows Docker's format: `source:destination:mode`
-- `source`: Path on the host system
-- `destination`: Path inside the container
-- `mode`: Either `ro` (read-only) or `rw` (read-write)
-
-Custom mounts are useful for:
-- Providing access to datasets or configuration files
-- Making custom tools available in the container
-- Sharing cache directories between host and container
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `id` | `string` | Agent identifier: `awf` or `srt` |
-| `command` | `string` | Custom command to replace AWF binary installation |
-| `args` | `string[]` | Additional arguments appended to the command |
-| `env` | `object` | Environment variables set on the execution step |
-| `mounts` | `string[]` | Container mounts using syntax `source:destination:mode` |
-
-When `command` is specified, the standard AWF installation is skipped and your custom command is used instead.
-
-### Sandbox Runtime (SRT)
-
-> [!CAUTION]
-> Experimental
-> Sandbox Runtime is experimental and requires the `sandbox-runtime` feature flag.
-
-Sandbox Runtime provides enhanced isolation using Anthropic's sandbox technology. It supports custom filesystem configuration while network permissions are controlled by the top-level `network` field.
-
-```yaml wrap
-features:
-  sandbox-runtime: true
-
-sandbox:
-  agent:
-    type: srt
-    config:
-      filesystem:
-        allowWrite: [".", "/tmp", "/home/runner/.copilot"]
-        denyRead: ["/etc/passwd"]
-      enableWeakerNestedSandbox: true
-
-network:
-  allowed:
-    - defaults
-    - python
-```
-
-#### SRT Configuration Options
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `filesystem.allowWrite` | `string[]` | Paths allowed for write access |
-| `filesystem.denyRead` | `string[]` | Paths denied for read access |
-| `filesystem.denyWrite` | `string[]` | Paths denied for write access |
-| `ignoreViolations` | `object` | Map of command patterns to paths that should ignore violations |
-| `enableWeakerNestedSandbox` | `boolean` | Enable weaker nested sandbox mode (use only when required) |
-
-> [!NOTE]
-> Network Configuration
-> Network configuration for SRT is controlled by the top-level `network` field, not the sandbox config. This ensures consistent network policy across all sandbox types.
-
-#### Custom SRT Configuration
-
-Similar to AWF, SRT supports custom commands, arguments, and environment variables:
-
-```yaml wrap
-features:
-  sandbox-runtime: true
-
-sandbox:
-  agent:
-    id: srt
-    command: "custom-srt-wrapper"
-    args:
-      - "--custom-arg"
-      - "--debug"
-    env:
-      SRT_DEBUG: "true"
-      SRT_CUSTOM_VAR: "test_value"
-    config:
-      filesystem:
-        allowWrite: [".", "/tmp"]
-```
-
-When `command` is specified, the standard SRT installation is skipped. The `config` field can still be used for filesystem configuration.
+Then cache those paths via top-level `cache:` (see [Frontmatter cache configuration](/gh-aw/reference/frontmatter/)). Keep cache keys scoped to trusted contexts and avoid sharing writeable keys between untrusted and protected runs.
 
 ## MCP Gateway
 
 The MCP Gateway routes all MCP server calls through a unified HTTP gateway, enabling centralized management, logging, and authentication for MCP tools.
-
-### Configuration Options
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `command` | `string` | No | Custom command to execute (mutually exclusive with `container`) |
-| `container` | `string` | No | Container image for the MCP gateway (mutually exclusive with `command`) |
-| `version` | `string` | No | Version tag for the container image |
-| `port` | `integer` | No | HTTP server port (default: 8080) |
-| `api-key` | `string` | No | API key for gateway authentication |
-| `args` | `string[]` | No | Command/container execution arguments |
-| `entrypointArgs` | `string[]` | No | Container entrypoint arguments (only valid with `container`) |
-| `env` | `object` | No | Environment variables for the gateway |
-
-> [!NOTE]
-> Execution Modes
-> The MCP gateway supports two execution modes:
-> 1. **Custom command** - Use `command` field to specify a custom binary or script
-> 2. **Container** - Use `container` field for Docker-based execution
->
-> The `command` and `container` fields are mutually exclusive - only one can be specified.
-> You must specify either `command` or `container` to use the MCP gateway feature.
-
-### How It Works
-
-When MCP gateway is configured:
-
-1. The gateway starts using the specified execution mode (command or container)
-2. A health check verifies the gateway is ready
-3. All MCP server configurations are transformed to route through the gateway
-4. The gateway receives server configs via a configuration file
-
-### Example: Custom Command Mode
-
-```yaml wrap
-features:
-  mcp-gateway: true
-
-sandbox:
-  mcp:
-    command: "/usr/local/bin/mcp-gateway"
-    args: ["--port", "9000", "--verbose"]
-    env:
-      LOG_LEVEL: "debug"
-```
-
-### Example: Container Mode
-
-```yaml wrap
-features:
-  mcp-gateway: true
-
-sandbox:
-  mcp:
-    container: "ghcr.io/github/gh-aw-mcpg:latest"
-    args: ["--rm", "-i"]
-    entrypointArgs: ["--routed", "--listen", "0.0.0.0:8000", "--config-stdin"]
-    port: 8000
-    env:
-      LOG_LEVEL: "info"
-```
-
-## Legacy Format
-
-For backward compatibility, legacy formats are still supported:
-
-```yaml wrap
-# Legacy string format (deprecated)
-sandbox: sandbox-runtime
-
-# Legacy object format with 'type' field (deprecated)
-sandbox:
-  agent:
-    type: awf
-
-# Recommended format with 'id' field
-sandbox:
-  agent:
-    id: awf
-```
-
-The `id` field replaces the legacy `type` field in the object format. When both are present, `id` takes precedence.
 
 ## Feature Flags
 
@@ -349,15 +174,175 @@ Some sandbox features require feature flags:
 
 | Feature | Flag | Description |
 |---------|------|-------------|
-| Sandbox Runtime | `sandbox-runtime` | Enable SRT agent sandbox |
 | MCP Gateway | `mcp-gateway` | Enable MCP gateway routing |
 
 Enable feature flags in your workflow:
 
 ```yaml wrap
 features:
-  sandbox-runtime: true
   mcp-gateway: true
+```
+
+## Long Build Times
+
+Repositories with lengthy build or test cycles — C++ codebases, large monorepos, or complex integration suites — can exhaust the default 20-minute job timeout or hit individual tool-call time limits. This section describes how to tune those limits.
+
+### Setting the Job Timeout (`timeout-minutes`)
+
+The `timeout-minutes` frontmatter field sets the maximum wall-clock time for the entire agent job. The default is 20 minutes. For repositories where a full build or test run takes 10 minutes or more, increase this value:
+
+```yaml wrap
+---
+on: issues
+
+timeout-minutes: 60   # 60-minute budget for the agent job
+---
+
+Fix the failing test in the C++ core library.
+```
+
+**Recommended values by repository type:**
+
+| Repository type | Typical build time | Suggested `timeout-minutes` |
+|-----------------|-------------------|------------------------------|
+| Small (scripts, docs) | < 2 min | 20 (default) |
+| Medium (Go, Python, Node) | 2–10 min | 30–60 |
+| Large (C++, Rust, Java monorepo) | 10–30 min | 60–120 |
+| Very large (distributed, full CI) | > 30 min | 120–360 |
+
+GitHub Actions enforces a hard upper limit of 360 minutes (6 hours) for a single job.
+
+`timeout-minutes` also accepts a GitHub Actions expression, making it easy to parameterize in `workflow_call` reusable workflows:
+
+```yaml wrap
+on:
+  workflow_call:
+    inputs:
+      job-timeout:
+        type: number
+        default: 60
+
+---
+
+timeout-minutes: ${{ inputs.job-timeout }}
+```
+
+### Concrete Example: 30-Minute Timeout for a C++ Repository
+
+```yaml wrap
+---
+on:
+  issues:
+    types: [opened, labeled]
+
+engine: copilot
+
+runs-on: [self-hosted, linux, x64, large]   # fast self-hosted runner
+timeout-minutes: 30                          # 30-minute agent budget
+
+tools:
+  bash: [":*"]
+  timeout: 300                               # 5-minute per-tool-call budget
+
+network:
+  allowed:
+    - defaults
+    - go
+    - node
+---
+
+Reproduce the bug described in this issue, add a regression test, and fix it.
+Build with `cmake --build build -j$(nproc)` and verify with `ctest --output-on-failure`.
+```
+
+### Splitting Build and Test into Separate Steps
+
+Instead of relying on a single large timeout, break long workflows into a custom `jobs:` setup step that caches build outputs, then runs the agent on the pre-built workspace:
+
+```yaml wrap
+---
+on: issues
+
+timeout-minutes: 45
+
+jobs:
+  setup:
+    steps:
+      - name: Restore build cache
+        uses: actions/cache@v4
+        with:
+          path: build/
+          key: cpp-build-${{ hashFiles('CMakeLists.txt', 'src/**') }}
+          restore-keys: cpp-build-
+      - name: Build (if cache miss)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j$(nproc)
+      - name: Save build cache
+        uses: actions/cache/save@v4
+        with:
+          path: build/
+          key: cpp-build-${{ hashFiles('CMakeLists.txt', 'src/**') }}
+---
+
+The build artifacts are already in `build/`. Run the failing tests with
+`ctest --test-dir build --output-on-failure -R <pattern>` and fix any failures.
+```
+
+Pre-building in a setup job ensures the agent's `timeout-minutes` budget is spent on analysis and code changes, not waiting for compilation.
+
+### Per-Tool-Call Timeout (`tools.timeout`)
+
+`tools.timeout` controls the maximum time for any single tool invocation (e.g., a `bash` command or MCP server call), in seconds. Increase this when individual commands — such as a full build or a slow test suite — routinely take longer than the engine default:
+
+```yaml wrap
+tools:
+  timeout: 600   # 10 minutes per tool call (seconds)
+```
+
+Default values vary by engine: Claude uses 60 s, Codex uses 120 s. See [Tool Timeout Configuration](/gh-aw/reference/tools/#tool-timeout-configuration) for details.
+
+### Self-Hosted Runners for Fast Hardware
+
+For repositories where build time exceeds 10 minutes on standard GitHub-hosted runners, self-hosted runners with more CPU cores, faster storage, and pre-warmed dependency caches can dramatically reduce wall-clock time:
+
+```yaml wrap
+---
+on: issues
+
+runs-on: [self-hosted, linux, x64, large]   # 32-core self-hosted runner
+timeout-minutes: 30
+---
+
+Run the full test suite and fix any failures.
+```
+
+See [Self-Hosted Runners](/gh-aw/reference/self-hosted-runners/) for setup instructions, including Docker and `sudo` requirements.
+
+### Caching Build Artifacts Between Runs
+
+Use `actions/cache` in a custom `jobs.setup` block to persist build artifacts across agentic runs. This avoids redundant compilation and keeps the agent job within tighter time budgets:
+
+```yaml wrap
+---
+on: issues
+
+timeout-minutes: 30
+
+jobs:
+  setup:
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            build/
+          key: gradle-${{ hashFiles('**/*.gradle*') }}
+          restore-keys: gradle-
+      - run: ./gradlew build -x test --parallel
+---
+
+Review the failing tests and apply a fix. Build artifacts are pre-cached.
 ```
 
 ## Related Documentation
@@ -365,3 +350,5 @@ features:
 - [Network Permissions](/gh-aw/reference/network/) - Configure network access controls
 - [AI Engines](/gh-aw/reference/engines/) - Engine-specific configuration
 - [Tools](/gh-aw/reference/tools/) - Configure MCP tools and servers
+- [Self-Hosted Runners](/gh-aw/reference/self-hosted-runners/) - Use custom hardware for long-running jobs
+- [Frontmatter Reference](/gh-aw/reference/frontmatter/#run-configuration-run-name-runs-on-runs-on-slim-timeout-minutes) - `timeout-minutes` syntax

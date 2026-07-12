@@ -9,7 +9,7 @@ import (
 
 func TestGetValidationConfigJSON(t *testing.T) {
 	// Test with nil (all types)
-	jsonStr, err := GetValidationConfigJSON(nil)
+	jsonStr, err := GetValidationConfigJSON(nil, nil)
 	if err != nil {
 		t.Fatalf("GetValidationConfigJSON() error = %v", err)
 	}
@@ -36,6 +36,7 @@ func TestGetValidationConfigJSON(t *testing.T) {
 		"update_pull_request",
 		"push_to_pull_request_branch",
 		"create_pull_request_review_comment",
+		"submit_pull_request_review",
 		"create_discussion",
 		"close_discussion",
 		"close_issue",
@@ -46,6 +47,15 @@ func TestGetValidationConfigJSON(t *testing.T) {
 		"noop",
 		"create_code_scanning_alert",
 		"link_sub_issue",
+		"update_discussion",
+		"remove_labels",
+		"replace_label",
+		"unassign_from_user",
+		"hide_comment",
+		"missing_data",
+		"autofix_code_scanning_alert",
+		"mark_pull_request_as_ready_for_review",
+		"report_incomplete",
 	}
 
 	for _, typeName := range expectedTypes {
@@ -63,7 +73,7 @@ func TestGetValidationConfigJSON(t *testing.T) {
 func TestGetValidationConfigJSONFiltered(t *testing.T) {
 	// Test with filtered types
 	enabledTypes := []string{"create_issue", "add_comment"}
-	jsonStr, err := GetValidationConfigJSON(enabledTypes)
+	jsonStr, err := GetValidationConfigJSON(enabledTypes, nil)
 	if err != nil {
 		t.Fatalf("GetValidationConfigJSON() error = %v", err)
 	}
@@ -95,7 +105,7 @@ func TestGetValidationConfigJSONFiltered(t *testing.T) {
 
 func TestGetValidationConfigJSONEmpty(t *testing.T) {
 	// Test with empty slice (should return all types, same as nil)
-	jsonStr, err := GetValidationConfigJSON([]string{})
+	jsonStr, err := GetValidationConfigJSON([]string{}, nil)
 	if err != nil {
 		t.Fatalf("GetValidationConfigJSON() error = %v", err)
 	}
@@ -112,6 +122,66 @@ func TestGetValidationConfigJSONEmpty(t *testing.T) {
 	}
 }
 
+func TestGetValidationConfigJSONWithMentions(t *testing.T) {
+	mentions := map[string]any{
+		"enabled":              true,
+		"allowedCollaborators": false,
+		"allowContext":         false,
+		"allowed":              []string{"copilot", "github-actions"},
+		"max":                  5,
+	}
+
+	jsonStr, err := GetValidationConfigJSON([]string{"add_comment"}, mentions)
+	if err != nil {
+		t.Fatalf("GetValidationConfigJSON() error = %v", err)
+	}
+
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(jsonStr), &parsed); err != nil {
+		t.Fatalf("Failed to parse validation config JSON: %v", err)
+	}
+
+	if _, ok := parsed["add_comment"]; !ok {
+		t.Error("Expected add_comment type entry to be present")
+	}
+
+	raw, ok := parsed["mentions"]
+	if !ok {
+		t.Fatal("Expected top-level mentions key to be present in validation JSON")
+	}
+	mentionsParsed, ok := raw.(map[string]any)
+	if !ok {
+		t.Fatalf("Expected mentions to be an object, got %T", raw)
+	}
+
+	allowed, ok := mentionsParsed["allowed"].([]any)
+	if !ok {
+		t.Fatalf("Expected mentions.allowed to be an array, got %T", mentionsParsed["allowed"])
+	}
+	if len(allowed) != 2 || allowed[0] != "copilot" || allowed[1] != "github-actions" {
+		t.Errorf("Unexpected mentions.allowed contents: %v", allowed)
+	}
+	if enabled, _ := mentionsParsed["enabled"].(bool); !enabled {
+		t.Errorf("Expected mentions.enabled to be true, got %v", mentionsParsed["enabled"])
+	}
+	if allowTeam, _ := mentionsParsed["allowedCollaborators"].(bool); allowTeam {
+		t.Errorf("Expected mentions.allowedCollaborators to be false, got %v", mentionsParsed["allowedCollaborators"])
+	}
+
+	// A second call without mentions must not include the key (cache safety).
+	plainJSON, err := GetValidationConfigJSON([]string{"add_comment"}, nil)
+	if err != nil {
+		t.Fatalf("GetValidationConfigJSON() error = %v", err)
+	}
+	var plainParsed map[string]any
+	if err := json.Unmarshal([]byte(plainJSON), &plainParsed); err != nil {
+		t.Fatalf("Failed to parse plain validation config JSON: %v", err)
+	}
+	if _, ok := plainParsed["mentions"]; ok {
+		t.Error("Did not expect mentions key in JSON produced without mentions argument")
+	}
+}
+
 func containsNewline(s string) bool {
 	for _, r := range s {
 		if r == '\n' {
@@ -119,78 +189,6 @@ func containsNewline(s string) bool {
 		}
 	}
 	return false
-}
-
-func TestGetValidationConfigForType(t *testing.T) {
-	tests := []struct {
-		name       string
-		typeName   string
-		wantFound  bool
-		wantMax    int
-		wantFields []string
-	}{
-		{
-			name:       "create_issue type",
-			typeName:   "create_issue",
-			wantFound:  true,
-			wantMax:    1,
-			wantFields: []string{"title", "body", "labels", "parent", "temporary_id"},
-		},
-		{
-			name:       "link_sub_issue type",
-			typeName:   "link_sub_issue",
-			wantFound:  true,
-			wantMax:    5,
-			wantFields: []string{"parent_issue_number", "sub_issue_number"},
-		},
-		{
-			name:      "unknown type",
-			typeName:  "unknown_type",
-			wantFound: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			config, found := GetValidationConfigForType(tt.typeName)
-			if found != tt.wantFound {
-				t.Errorf("GetValidationConfigForType() found = %v, want %v", found, tt.wantFound)
-			}
-			if found {
-				if config.DefaultMax != tt.wantMax {
-					t.Errorf("DefaultMax = %v, want %v", config.DefaultMax, tt.wantMax)
-				}
-				for _, fieldName := range tt.wantFields {
-					if _, ok := config.Fields[fieldName]; !ok {
-						t.Errorf("Field %q not found in config", fieldName)
-					}
-				}
-			}
-		})
-	}
-}
-
-func TestGetDefaultMaxForType(t *testing.T) {
-	tests := []struct {
-		typeName string
-		want     int
-	}{
-		{"create_issue", 1},
-		{"add_labels", 5},
-		{"missing_tool", 20},
-		{"create_code_scanning_alert", 40},
-		{"link_sub_issue", 5},
-		{"unknown_type", 1}, // Default fallback
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.typeName, func(t *testing.T) {
-			got := GetDefaultMaxForType(tt.typeName)
-			if got != tt.want {
-				t.Errorf("GetDefaultMaxForType(%q) = %v, want %v", tt.typeName, got, tt.want)
-			}
-		})
-	}
 }
 
 func TestFieldValidationMarshaling(t *testing.T) {
@@ -231,14 +229,110 @@ func TestFieldValidationMarshaling(t *testing.T) {
 	}
 }
 
+func TestUpdateDiscussionValidationConfig(t *testing.T) {
+	// Verify update_discussion accepts label-only updates (regression test for
+	// https://github.com/github/gh-aw/issues/24979 where label-only updates were
+	// rejected with "requires at least one of: 'title', 'body' fields").
+	config, ok := ValidationConfig["update_discussion"]
+	if !ok {
+		t.Fatal("update_discussion not found in ValidationConfig")
+	}
+
+	// customValidation must include labels so label-only messages pass
+	if config.CustomValidation != "requiresOneOf:title,body,labels" {
+		t.Errorf("update_discussion customValidation = %q, want %q", config.CustomValidation, "requiresOneOf:title,body,labels")
+	}
+
+	// labels field must be defined so label values are validated
+	if _, ok := config.Fields["labels"]; !ok {
+		t.Error("update_discussion Fields is missing the 'labels' field")
+	}
+}
+
+func TestUpdatePullRequestValidationConfig(t *testing.T) {
+	config, ok := ValidationConfig["update_pull_request"]
+	if !ok {
+		t.Fatal("update_pull_request not found in ValidationConfig")
+	}
+
+	if config.CustomValidation != "requiresOneOf:title,body,update_branch" {
+		t.Errorf("update_pull_request customValidation = %q, want %q", config.CustomValidation, "requiresOneOf:title,body,update_branch")
+	}
+
+	if _, ok := config.Fields["update_branch"]; !ok {
+		t.Error("update_pull_request Fields is missing the 'update_branch' field")
+	}
+}
+
+func TestUpdateIssueValidationConfig(t *testing.T) {
+	config, ok := ValidationConfig["update_issue"]
+	if !ok {
+		t.Fatal("update_issue not found in ValidationConfig")
+	}
+
+	if config.CustomValidation != "requiresOneOf:status,title,body,labels,assignees,milestone" {
+		t.Errorf("update_issue customValidation = %q, want %q", config.CustomValidation, "requiresOneOf:status,title,body,labels,assignees,milestone")
+	}
+
+	if _, ok := config.Fields["labels"]; !ok {
+		t.Error("update_issue Fields is missing the 'labels' field")
+	}
+}
+
+func TestIssueIntentValidationFields(t *testing.T) {
+	for _, typeName := range []string{"set_issue_type", "set_issue_field"} {
+		config, ok := ValidationConfig[typeName]
+		if !ok {
+			t.Fatalf("%s not found in ValidationConfig", typeName)
+		}
+
+		if _, ok := config.Fields["rationale"]; !ok {
+			t.Fatalf("%s Fields is missing 'rationale'", typeName)
+		}
+		if _, ok := config.Fields["confidence"]; !ok {
+			t.Fatalf("%s Fields is missing 'confidence'", typeName)
+		}
+		if _, ok := config.Fields["suggest"]; !ok {
+			t.Fatalf("%s Fields is missing 'suggest'", typeName)
+		}
+
+		confidence := config.Fields["confidence"]
+		if len(confidence.Enum) != 3 || confidence.Enum[0] != "LOW" || confidence.Enum[1] != "MEDIUM" || confidence.Enum[2] != "HIGH" {
+			t.Fatalf("%s confidence enum = %v, want [LOW MEDIUM HIGH]", typeName, confidence.Enum)
+		}
+	}
+}
+
+func TestIssueIntentLabelValidationFields(t *testing.T) {
+	for _, typeName := range []string{"add_labels", "remove_labels", "update_issue"} {
+		config, ok := ValidationConfig[typeName]
+		if !ok {
+			t.Fatalf("%s not found in ValidationConfig", typeName)
+		}
+
+		labels, ok := config.Fields["labels"]
+		if !ok {
+			t.Fatalf("%s Fields is missing 'labels'", typeName)
+		}
+		if labels.Type != "array" {
+			t.Fatalf("%s labels type = %q, want %q", typeName, labels.Type, "array")
+		}
+	}
+}
+
 func TestValidationConfigConsistency(t *testing.T) {
 	// Verify that all types with customValidation have valid validation rules
 	validCustomValidations := map[string]bool{
-		"requiresOneOf:status,title,body":        true,
-		"requiresOneOf:title,body":               true,
-		"requiresOneOf:issue_number,pull_number": true,
-		"startLineLessOrEqualLine":               true,
-		"parentAndSubDifferent":                  true,
+		"requiresOneOf:status,title,body,labels,assignees,milestone": true,
+		"requiresOneOf:title,body":                                   true,
+		"requiresOneOf:title,body,update_branch":                     true,
+		"requiresOneOf:title,body,labels":                            true,
+		"requiresOneOf:issue_number,pull_number":                     true,
+		"requiresOneOf:milestone_number,milestone_title":             true,
+		"requiresOneOf:field_name,field_node_id":                     true,
+		"requiresOneOf:reviewers,team_reviewers":                     true,
+		"startLineLessOrEqualLine":                                   true,
+		"parentAndSubDifferent":                                      true,
 	}
 
 	for typeName, config := range ValidationConfig {
@@ -260,40 +354,136 @@ func TestValidationConfigConsistency(t *testing.T) {
 	}
 }
 
-func TestMissingToolFieldOptional(t *testing.T) {
-	// Test that the 'tool' field in missing_tool is optional
-	config, found := GetValidationConfigForType("missing_tool")
-	if !found {
-		t.Fatal("missing_tool config not found")
-	}
-
-	// Verify 'tool' field exists and is optional
-	toolField, ok := config.Fields["tool"]
+func TestCreateDiscussionBodyMinLength(t *testing.T) {
+	config, ok := ValidationConfig["create_discussion"]
 	if !ok {
-		t.Fatal("tool field not found in missing_tool config")
+		t.Fatal("create_discussion not found in ValidationConfig")
 	}
 
-	if toolField.Required {
-		t.Error("tool field should be optional (Required: false) to match the tool description")
-	}
-
-	// Verify 'reason' field is required
-	reasonField, ok := config.Fields["reason"]
+	bodyField, ok := config.Fields["body"]
 	if !ok {
-		t.Fatal("reason field not found in missing_tool config")
+		t.Fatal("body field not found in create_discussion validation config")
 	}
 
-	if !reasonField.Required {
-		t.Error("reason field should be required")
+	if bodyField.MinLength != MinDiscussionBodyLength {
+		t.Errorf("create_discussion body MinLength = %d, want %d", bodyField.MinLength, MinDiscussionBodyLength)
 	}
+}
 
-	// Verify 'alternatives' field is optional (no Required field or Required: false)
-	alternativesField, ok := config.Fields["alternatives"]
+func TestCreateIssueBodyMinLength(t *testing.T) {
+	config, ok := ValidationConfig["create_issue"]
 	if !ok {
-		t.Fatal("alternatives field not found in missing_tool config")
+		t.Fatal("create_issue not found in ValidationConfig")
 	}
 
-	if alternativesField.Required {
-		t.Error("alternatives field should be optional")
+	bodyField, ok := config.Fields["body"]
+	if !ok {
+		t.Fatal("body field not found in create_issue validation config")
+	}
+
+	if bodyField.MinLength != MinIssueBodyLength {
+		t.Errorf("create_issue body MinLength = %d, want %d", bodyField.MinLength, MinIssueBodyLength)
+	}
+}
+
+func TestFieldValidationMinLengthMarshaling(t *testing.T) {
+	field := FieldValidation{
+		Required:  true,
+		Type:      "string",
+		MaxLength: 65000,
+		MinLength: 64,
+		Sanitize:  true,
+	}
+
+	data, err := json.Marshal(field)
+	if err != nil {
+		t.Fatalf("Failed to marshal FieldValidation with MinLength: %v", err)
+	}
+
+	var parsed FieldValidation
+	err = json.Unmarshal(data, &parsed)
+	if err != nil {
+		t.Fatalf("Failed to unmarshal FieldValidation with MinLength: %v", err)
+	}
+
+	if parsed.MinLength != field.MinLength {
+		t.Errorf("MinLength mismatch: got %v, want %v", parsed.MinLength, field.MinLength)
+	}
+}
+
+func TestCreatePullRequestBaseValidationMaxLength(t *testing.T) {
+	config, ok := ValidationConfig["create_pull_request"]
+	if !ok {
+		t.Fatal("create_pull_request not found in ValidationConfig")
+	}
+
+	baseField, ok := config.Fields["base"]
+	if !ok {
+		t.Fatal("base field not found in create_pull_request validation config")
+	}
+
+	if baseField.MaxLength != 128 {
+		t.Errorf("base field MaxLength = %d, want 128", baseField.MaxLength)
+	}
+}
+
+func TestAssignMilestoneValidationConfig(t *testing.T) {
+	config, ok := ValidationConfig["assign_milestone"]
+	if !ok {
+		t.Fatal("assign_milestone not found in ValidationConfig")
+	}
+
+	if config.CustomValidation != "requiresOneOf:milestone_number,milestone_title" {
+		t.Errorf("assign_milestone customValidation = %q, want %q", config.CustomValidation, "requiresOneOf:milestone_number,milestone_title")
+	}
+
+	if _, ok := config.Fields["milestone_number"]; !ok {
+		t.Error("assign_milestone Fields is missing the 'milestone_number' field")
+	}
+	if _, ok := config.Fields["milestone_title"]; !ok {
+		t.Error("assign_milestone Fields is missing the 'milestone_title' field")
+	}
+}
+
+func TestAssignMilestoneValidationConfigJSON(t *testing.T) {
+	jsonStr, err := GetValidationConfigJSON([]string{"assign_milestone"}, nil)
+	if err != nil {
+		t.Fatalf("GetValidationConfigJSON() error = %v", err)
+	}
+
+	var parsed map[string]TypeValidationConfig
+	if err := json.Unmarshal([]byte(jsonStr), &parsed); err != nil {
+		t.Fatalf("Failed to parse validation config JSON: %v", err)
+	}
+
+	cfg, ok := parsed["assign_milestone"]
+	if !ok {
+		t.Fatal("assign_milestone not found in serialized validation config")
+	}
+	if cfg.CustomValidation != "requiresOneOf:milestone_number,milestone_title" {
+		t.Errorf("assign_milestone customValidation in JSON = %q, want %q", cfg.CustomValidation, "requiresOneOf:milestone_number,milestone_title")
+	}
+}
+
+func TestBuildValidationConfigCacheKey(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    []string
+		expected string
+	}{
+		{"nil input", nil, ""},
+		{"empty input", []string{}, ""},
+		{"single type", []string{"comment"}, "comment"},
+		{"already sorted", []string{"comment", "issue"}, "comment,issue"},
+		{"reverse order produces same key", []string{"issue", "comment"}, "comment,issue"},
+		{"multiple types sorted", []string{"z_type", "a_type", "m_type"}, "a_type,m_type,z_type"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildValidationConfigCacheKey(tc.input)
+			if got != tc.expected {
+				t.Errorf("buildValidationConfigCacheKey(%v) = %q, want %q", tc.input, got, tc.expected)
+			}
+		})
 	}
 }

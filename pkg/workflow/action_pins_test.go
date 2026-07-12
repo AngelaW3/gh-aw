@@ -12,81 +12,40 @@ import (
 	"github.com/github/gh-aw/pkg/testutil"
 )
 
-// TestActionPinsExist verifies that all action pinning entries exist
-func TestActionPinsExist(t *testing.T) {
-	// Read action pins from JSON file instead of hardcoded list
-	actionPins := getActionPins()
+const setupNodeV6ExpectedUsesPlaceholder = "__setup_node_v6__"
+const checkoutV6ExpectedUsesPlaceholder = "__checkout_v6__"
+const checkoutSHAExpectedUsesPlaceholder = "__checkout_sha__"
+const checkoutLatestExpectedUsesPlaceholder = "__checkout_latest__"
 
-	// Verify we have at least some pins loaded
-	if len(actionPins) == 0 {
-		t.Fatal("No action pins loaded from JSON file")
+func expectedPinnedUses(t *testing.T, repo, version string) string {
+	t.Helper()
+
+	result, err := getActionPinWithData(repo, version, &WorkflowData{})
+	if err != nil {
+		t.Fatalf("getActionPinWithData(%s, %s) returned error: %v", repo, version, err)
 	}
-
-	// Verify each pin has required fields
-	for _, pin := range actionPins {
-		// Verify the pin has a repo
-		if pin.Repo == "" {
-			t.Errorf("Action pin has empty Repo field")
-			continue
-		}
-
-		// Verify the pin has a valid SHA (40 character hex string)
-		if !isValidSHA(pin.SHA) {
-			t.Errorf("Invalid SHA for %s: %s (expected 40-character hex string)", pin.Repo, pin.SHA)
-		}
-
-		// Verify the pin has a version
-		if pin.Version == "" {
-			t.Errorf("Missing version for %s", pin.Repo)
-		}
+	if result == "" {
+		t.Fatalf("getActionPinWithData(%s, %s) returned empty result", repo, version)
 	}
+	return result
 }
 
-// TestGetActionPinReturnsValidSHA tests that GetActionPin returns valid SHA references
-func TestGetActionPinReturnsValidSHA(t *testing.T) {
-	// Generate test cases dynamically from action pins JSON
-	actionPins := getActionPins()
+func latestPinnedUsesForRepo(t *testing.T, repo string) string {
+	t.Helper()
 
-	if len(actionPins) == 0 {
-		t.Fatal("No action pins loaded from JSON file")
+	result := getCachedActionPin(repo, &WorkflowData{})
+	if result == "" {
+		t.Fatalf("getCachedActionPin(%s) returned empty", repo)
 	}
-
-	for _, pin := range actionPins {
-		t.Run(pin.Repo, func(t *testing.T) {
-			result := GetActionPin(pin.Repo)
-
-			// Check that the result contains a SHA (40-char hex after @ and before #)
-			// Format is: repo@sha # version
-			parts := strings.Split(result, "@")
-			if len(parts) != 2 {
-				t.Errorf("GetActionPin(%s) = %s, expected format repo@sha # version", pin.Repo, result)
-				return
-			}
-
-			// Extract SHA (before the comment marker " # ")
-			shaAndComment := parts[1]
-			commentIdx := strings.Index(shaAndComment, " # ")
-			if commentIdx == -1 {
-				t.Errorf("GetActionPin(%s) = %s, expected comment with version tag", pin.Repo, result)
-				return
-			}
-
-			sha := shaAndComment[:commentIdx]
-
-			// All action pins should have valid SHAs
-			if !isValidSHA(sha) {
-				t.Errorf("GetActionPin(%s) = %s, expected SHA to be 40-char hex", pin.Repo, result)
-			}
-		})
-	}
+	return result
 }
 
-// TestGetActionPinFallback tests that GetActionPin returns empty string for unknown actions
+// TestGetActionPinFallback tests that getActionPin returns empty string for unknown actions
 func TestGetActionPinFallback(t *testing.T) {
-	result := GetActionPin("unknown/action")
+	result := getActionPin("unknown/action")
 	expected := ""
 	if result != expected {
-		t.Errorf("GetActionPin(unknown/action) = %s, want %s (empty string)", result, expected)
+		t.Errorf("getActionPin(unknown/action) = %s, want %s (empty string)", result, expected)
 	}
 }
 
@@ -199,10 +158,10 @@ func TestApplyActionPinToStep(t *testing.T) {
 			name: "step with pinned action (checkout)",
 			stepMap: map[string]any{
 				"name": "Checkout code",
-				"uses": "actions/checkout@v5",
+				"uses": "actions/checkout@v6",
 			},
 			expectPinned: true,
-			expectedUses: "actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5",
+			expectedUses: checkoutV6ExpectedUsesPlaceholder,
 		},
 		{
 			name: "step with pinned action (setup-node)",
@@ -214,7 +173,7 @@ func TestApplyActionPinToStep(t *testing.T) {
 				},
 			},
 			expectPinned: true,
-			expectedUses: "actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6",
+			expectedUses: setupNodeV6ExpectedUsesPlaceholder,
 		},
 		{
 			name: "step with unpinned action",
@@ -224,6 +183,15 @@ func TestApplyActionPinToStep(t *testing.T) {
 			},
 			expectPinned: false,
 			expectedUses: "my-org/my-action@v1",
+		},
+		{
+			name: "step with unversioned action",
+			stepMap: map[string]any{
+				"name": "Checkout",
+				"uses": "actions/checkout",
+			},
+			expectPinned: true,
+			expectedUses: checkoutLatestExpectedUsesPlaceholder,
 		},
 		{
 			name: "step without uses field",
@@ -238,10 +206,10 @@ func TestApplyActionPinToStep(t *testing.T) {
 			name: "step with already pinned SHA",
 			stepMap: map[string]any{
 				"name": "Checkout",
-				"uses": "actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd",
+				"uses": "actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd",
 			},
 			expectPinned: true,
-			expectedUses: "actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1",
+			expectedUses: checkoutSHAExpectedUsesPlaceholder,
 		},
 	}
 
@@ -257,9 +225,12 @@ func TestApplyActionPinToStep(t *testing.T) {
 			}
 
 			// Apply action pinning using typed version
-			pinnedStep := ApplyActionPinToTypedStep(typedStep, data)
+			pinnedStep, pinErr := applyActionPinToTypedStep(typedStep, data)
+			if pinErr != nil {
+				t.Fatalf("applyActionPinToTypedStep() returned error: %v", pinErr)
+			}
 			if pinnedStep == nil {
-				t.Fatal("ApplyActionPinToTypedStep returned nil")
+				t.Fatal("applyActionPinToTypedStep returned nil")
 			}
 
 			// Convert back to map for comparison
@@ -269,83 +240,63 @@ func TestApplyActionPinToStep(t *testing.T) {
 			if uses, hasUses := result["uses"]; hasUses {
 				usesStr, ok := uses.(string)
 				if !ok {
-					t.Errorf("ApplyActionPinToTypedStep returned non-string uses field")
+					t.Errorf("applyActionPinToTypedStep returned non-string uses field")
 					return
 				}
 
-				if usesStr != tt.expectedUses {
-					t.Errorf("ApplyActionPinToTypedStep uses = %q, want %q", usesStr, tt.expectedUses)
+				expectedUses := tt.expectedUses
+				if expectedUses == setupNodeV6ExpectedUsesPlaceholder {
+					expectedUses = expectedPinnedUses(t, "actions/setup-node", "v6")
+				}
+				if expectedUses == checkoutV6ExpectedUsesPlaceholder {
+					expectedUses = expectedPinnedUses(t, "actions/checkout", "v6")
+				}
+				if expectedUses == checkoutSHAExpectedUsesPlaceholder {
+					expectedUses = expectedPinnedUses(t, "actions/checkout", "de0fac2e4500dabe0009e67214ff5f5447ce83dd")
+				}
+				if expectedUses == checkoutLatestExpectedUsesPlaceholder {
+					expectedUses = latestPinnedUsesForRepo(t, "actions/checkout")
+				}
+				if usesStr != expectedUses {
+					t.Errorf("applyActionPinToTypedStep uses = %q, want %q", usesStr, expectedUses)
 				}
 
 				// Verify other fields are preserved (check length and keys)
 				if len(result) != len(tt.stepMap) {
-					t.Errorf("ApplyActionPinToTypedStep changed number of fields: got %d, want %d", len(result), len(tt.stepMap))
+					t.Errorf("applyActionPinToTypedStep changed number of fields: got %d, want %d", len(result), len(tt.stepMap))
 				}
 				for k := range tt.stepMap {
 					if _, exists := result[k]; !exists {
-						t.Errorf("ApplyActionPinToTypedStep lost field %q", k)
+						t.Errorf("applyActionPinToTypedStep lost field %q", k)
 					}
 				}
 			} else if tt.expectedUses != "" {
-				t.Errorf("ApplyActionPinToTypedStep removed uses field when it should be %q", tt.expectedUses)
+				t.Errorf("applyActionPinToTypedStep removed uses field when it should be %q", tt.expectedUses)
 			}
 		})
 	}
 }
 
-// TestGetActionPinsSorting tests that getActionPins returns sorted action pins
-func TestGetActionPinsSorting(t *testing.T) {
-	pins := getActionPins()
-
-	// Verify we got all the pins (38 as of February 2026)
-	if len(pins) != 38 {
-		t.Errorf("getActionPins() returned %d pins, expected 38", len(pins))
-	}
-
-	// Verify they are sorted by version (descending) then by repository name (ascending)
-	for i := 0; i < len(pins)-1; i++ {
-		if pins[i].Version < pins[i+1].Version {
-			t.Errorf("Pins not sorted correctly by version: %s (v%s) should come before %s (v%s)",
-				pins[i].Repo, pins[i].Version, pins[i+1].Repo, pins[i+1].Version)
-		} else if pins[i].Version == pins[i+1].Version && pins[i].Repo > pins[i+1].Repo {
-			t.Errorf("Pins not sorted correctly by repo name within same version: %s should come before %s",
-				pins[i].Repo, pins[i+1].Repo)
-		}
-	}
-
-	// Verify all pins have the required fields
-	for _, pin := range pins {
-		if pin.Repo == "" {
-			t.Error("Found pin with empty Repo field")
-		}
-		if pin.Version == "" {
-			t.Errorf("Pin %s has empty Version field", pin.Repo)
-		}
-		if !isValidSHA(pin.SHA) {
-			t.Errorf("Pin %s has invalid SHA: %s", pin.Repo, pin.SHA)
-		}
-	}
-}
-
-// TestGetActionPinByRepo tests the GetActionPinByRepo function
-func TestGetActionPinByRepo(t *testing.T) {
+// TestGetLatestActionPinByRepo tests the getLatestActionPinByRepo function
+func TestGetLatestActionPinByRepo(t *testing.T) {
 	tests := []struct {
-		repo         string
-		expectExists bool
-		expectRepo   string
-		expectVer    string
+		repo                string
+		expectExists        bool
+		expectRepo          string
+		expectVersion       string
+		expectVersionPrefix string
 	}{
 		{
-			repo:         "actions/checkout",
-			expectExists: true,
-			expectRepo:   "actions/checkout",
-			expectVer:    "v6.0.2",
+			repo:          "actions/checkout",
+			expectExists:  true,
+			expectRepo:    "actions/checkout",
+			expectVersion: "v7.0.0",
 		},
 		{
-			repo:         "actions/setup-node",
-			expectExists: true,
-			expectRepo:   "actions/setup-node",
-			expectVer:    "v6.2.0",
+			repo:                "actions/setup-node",
+			expectExists:        true,
+			expectRepo:          "actions/setup-node",
+			expectVersionPrefix: "v6.",
 		},
 		{
 			repo:         "unknown/action",
@@ -359,43 +310,51 @@ func TestGetActionPinByRepo(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.repo, func(t *testing.T) {
-			pin, exists := GetActionPinByRepo(tt.repo)
+			if tt.expectVersion != "" && tt.expectVersionPrefix != "" {
+				t.Fatalf("invalid test case: expectVersion and expectVersionPrefix are mutually exclusive")
+			}
+
+			pin, exists := getLatestActionPinByRepo(tt.repo)
 
 			if exists != tt.expectExists {
-				t.Errorf("GetActionPinByRepo(%s) exists = %v, want %v", tt.repo, exists, tt.expectExists)
+				t.Errorf("getLatestActionPinByRepo(%s) exists = %v, want %v", tt.repo, exists, tt.expectExists)
 			}
 
 			if tt.expectExists {
 				if pin.Repo != tt.expectRepo {
-					t.Errorf("GetActionPinByRepo(%s) repo = %s, want %s", tt.repo, pin.Repo, tt.expectRepo)
+					t.Errorf("getLatestActionPinByRepo(%s) repo = %s, want %s", tt.repo, pin.Repo, tt.expectRepo)
 				}
-				if pin.Version != tt.expectVer {
-					t.Errorf("GetActionPinByRepo(%s) version = %s, want %s", tt.repo, pin.Version, tt.expectVer)
+				if tt.expectVersion != "" && pin.Version != tt.expectVersion {
+					t.Errorf("getLatestActionPinByRepo(%s) version = %s, want %s", tt.repo, pin.Version, tt.expectVersion)
+				}
+				if tt.expectVersionPrefix != "" && !strings.HasPrefix(pin.Version, tt.expectVersionPrefix) {
+					t.Errorf("getLatestActionPinByRepo(%s) version = %s, want prefix %s", tt.repo, pin.Version, tt.expectVersionPrefix)
 				}
 				if !isValidSHA(pin.SHA) {
-					t.Errorf("GetActionPinByRepo(%s) has invalid SHA: %s", tt.repo, pin.SHA)
+					t.Errorf("getLatestActionPinByRepo(%s) has invalid SHA: %s", tt.repo, pin.SHA)
 				}
 			}
 		})
 	}
 }
 
-// TestApplyActionPinToTypedStep tests the ApplyActionPinToTypedStep function with typed steps
+// TestApplyActionPinToTypedStep tests the applyActionPinToTypedStep function with typed steps
 func TestApplyActionPinToTypedStep(t *testing.T) {
 	tests := []struct {
 		name         string
 		step         *WorkflowStep
 		expectPinned bool
 		expectedUses string
+		wantErr      bool
 	}{
 		{
 			name: "step with pinned action (checkout)",
 			step: &WorkflowStep{
 				Name: "Checkout code",
-				Uses: "actions/checkout@v5",
+				Uses: "actions/checkout@v6",
 			},
 			expectPinned: true,
-			expectedUses: "actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5",
+			expectedUses: checkoutV6ExpectedUsesPlaceholder,
 		},
 		{
 			name: "step with pinned action (setup-node)",
@@ -407,7 +366,7 @@ func TestApplyActionPinToTypedStep(t *testing.T) {
 				},
 			},
 			expectPinned: true,
-			expectedUses: "actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6",
+			expectedUses: setupNodeV6ExpectedUsesPlaceholder,
 		},
 		{
 			name: "step with unpinned action",
@@ -417,6 +376,58 @@ func TestApplyActionPinToTypedStep(t *testing.T) {
 			},
 			expectPinned: false,
 			expectedUses: "my-org/my-action@v1",
+		},
+		{
+			name: "step with unversioned action in embedded pins",
+			step: &WorkflowStep{
+				Name: "Checkout",
+				Uses: "actions/checkout",
+			},
+			expectPinned: true,
+			expectedUses: checkoutLatestExpectedUsesPlaceholder,
+		},
+		{
+			name: "step with unversioned action not in pins returns error",
+			step: &WorkflowStep{
+				Name: "Custom action",
+				Uses: "my-org/my-unpinned-action",
+			},
+			wantErr: true,
+		},
+		{
+			name: "local action ref (./) is passed through unchanged",
+			step: &WorkflowStep{
+				Name: "Local action",
+				Uses: "./.github/actions/my-setup",
+			},
+			expectPinned: false,
+			expectedUses: "./.github/actions/my-setup",
+		},
+		{
+			name: "local action ref (../) returns error",
+			step: &WorkflowStep{
+				Name: "Parent local action",
+				Uses: "../other-repo/.github/actions/shared",
+			},
+			wantErr: true,
+		},
+		{
+			name: "docker image ref is passed through unchanged",
+			step: &WorkflowStep{
+				Name: "Docker action",
+				Uses: "docker://alpine:3.20",
+			},
+			expectPinned: false,
+			expectedUses: "docker://alpine:3.20",
+		},
+		{
+			name: "docker image ref with digest is passed through unchanged",
+			step: &WorkflowStep{
+				Name: "Docker action with digest",
+				Uses: "docker://alpine@sha256:abc123",
+			},
+			expectPinned: false,
+			expectedUses: "docker://alpine@sha256:abc123",
 		},
 		{
 			name: "step without uses field",
@@ -438,7 +449,7 @@ func TestApplyActionPinToTypedStep(t *testing.T) {
 			step: &WorkflowStep{
 				Name: "Complex step",
 				ID:   "test-id",
-				Uses: "actions/checkout@v5",
+				Uses: "actions/checkout@v6",
 				With: map[string]any{
 					"fetch-depth": "0",
 				},
@@ -447,7 +458,7 @@ func TestApplyActionPinToTypedStep(t *testing.T) {
 				},
 			},
 			expectPinned: true,
-			expectedUses: "actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5",
+			expectedUses: checkoutV6ExpectedUsesPlaceholder,
 		},
 	}
 
@@ -456,33 +467,57 @@ func TestApplyActionPinToTypedStep(t *testing.T) {
 			// Create a test WorkflowData
 			data := &WorkflowData{}
 
-			result := ApplyActionPinToTypedStep(tt.step, data)
+			result, err := applyActionPinToTypedStep(tt.step, data)
 
 			if tt.step == nil {
+				if err != nil {
+					t.Errorf("applyActionPinToTypedStep(nil) returned error: %v", err)
+				}
 				if result != nil {
-					t.Errorf("ApplyActionPinToTypedStep(nil) = %v, want nil", result)
+					t.Errorf("applyActionPinToTypedStep(nil) = %v, want nil", result)
 				}
 				return
 			}
 
+			if tt.wantErr {
+				if err == nil {
+					t.Errorf("applyActionPinToTypedStep() expected error, got nil")
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("applyActionPinToTypedStep() returned error: %v", err)
+			}
+
 			if result == nil {
-				t.Fatalf("ApplyActionPinToTypedStep() returned nil")
+				t.Fatalf("applyActionPinToTypedStep() returned nil")
 			}
 
 			// Check uses field
-			if result.Uses != tt.expectedUses {
-				t.Errorf("ApplyActionPinToTypedStep() uses = %q, want %q", result.Uses, tt.expectedUses)
+			expectedUses := tt.expectedUses
+			if expectedUses == setupNodeV6ExpectedUsesPlaceholder {
+				expectedUses = expectedPinnedUses(t, "actions/setup-node", "v6")
+			}
+			if expectedUses == checkoutV6ExpectedUsesPlaceholder {
+				expectedUses = expectedPinnedUses(t, "actions/checkout", "v6")
+			}
+			if expectedUses == checkoutLatestExpectedUsesPlaceholder {
+				expectedUses = latestPinnedUsesForRepo(t, "actions/checkout")
+			}
+			if result.Uses != expectedUses {
+				t.Errorf("applyActionPinToTypedStep() uses = %q, want %q", result.Uses, expectedUses)
 			}
 
 			// Verify other fields are preserved
 			if result.Name != tt.step.Name {
-				t.Errorf("ApplyActionPinToTypedStep() changed name from %q to %q", tt.step.Name, result.Name)
+				t.Errorf("applyActionPinToTypedStep() changed name from %q to %q", tt.step.Name, result.Name)
 			}
 			if result.ID != tt.step.ID {
-				t.Errorf("ApplyActionPinToTypedStep() changed id from %q to %q", tt.step.ID, result.ID)
+				t.Errorf("applyActionPinToTypedStep() changed id from %q to %q", tt.step.ID, result.ID)
 			}
 			if result.Run != tt.step.Run {
-				t.Errorf("ApplyActionPinToTypedStep() changed run from %q to %q", tt.step.Run, result.Run)
+				t.Errorf("applyActionPinToTypedStep() changed run from %q to %q", tt.step.Run, result.Run)
 			}
 
 			// Verify original step is not modified
@@ -492,7 +527,7 @@ func TestApplyActionPinToTypedStep(t *testing.T) {
 				if tt.step.Uses != "" && !isValidSHA(extractActionVersion(tt.step.Uses)) {
 					// Original uses is not a SHA, so it should be different from pinned result
 					if tt.step.Uses == result.Uses {
-						t.Errorf("ApplyActionPinToTypedStep() did not create a copy, original uses still %q", tt.step.Uses)
+						t.Errorf("applyActionPinToTypedStep() did not create a copy, original uses still %q", tt.step.Uses)
 					}
 				}
 			}
@@ -514,81 +549,29 @@ func TestApplyActionPinToTypedStep_Immutability(t *testing.T) {
 	originalUses := originalStep.Uses
 
 	data := &WorkflowData{}
-	result := ApplyActionPinToTypedStep(originalStep, data)
+	result, err := applyActionPinToTypedStep(originalStep, data)
+	if err != nil {
+		t.Fatalf("applyActionPinToTypedStep() returned error: %v", err)
+	}
 
 	// Verify the original step was not modified
 	if originalStep.Uses != originalUses {
-		t.Errorf("ApplyActionPinToTypedStep() modified original step uses: %q -> %q", originalUses, originalStep.Uses)
+		t.Errorf("applyActionPinToTypedStep() modified original step uses: %q -> %q", originalUses, originalStep.Uses)
 	}
 
 	// Verify the result is different
 	if result.Uses == originalUses {
-		t.Errorf("ApplyActionPinToTypedStep() did not pin the action")
+		t.Errorf("applyActionPinToTypedStep() did not pin the action")
 	}
 
 	// Verify modifying result doesn't affect original
 	result.Name = "Modified name"
 	if originalStep.Name == "Modified name" {
-		t.Errorf("ApplyActionPinToTypedStep() did not return an independent copy")
+		t.Errorf("applyActionPinToTypedStep() did not return an independent copy")
 	}
 }
 
-// TestGetActionPinSemverPreference verifies that when multiple versions exist for the same repo,
-// the latest version by semver is returned
-func TestGetActionPinSemverPreference(t *testing.T) {
-	tests := []struct {
-		name            string
-		repo            string
-		expectedVersion string
-	}{
-		{
-			name:            "setup-go prefers v6.2.0 over v6",
-			repo:            "actions/setup-go",
-			expectedVersion: "v6.2.0",
-		},
-		{
-			name:            "setup-node prefers v6.2.0 over v6",
-			repo:            "actions/setup-node",
-			expectedVersion: "v6.2.0",
-		},
-		{
-			name:            "upload-artifact prefers v6.0.0 over v5 and v4",
-			repo:            "actions/upload-artifact",
-			expectedVersion: "v6.0.0",
-		},
-		{
-			name:            "setup-python prefers v5.6.0 over v5",
-			repo:            "actions/setup-python",
-			expectedVersion: "v5.6.0",
-		},
-		{
-			name:            "cache prefers v4.3.0 over v4",
-			repo:            "actions/cache",
-			expectedVersion: "v4.3.0",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Test GetActionPin
-			result := GetActionPin(tt.repo)
-			if !strings.Contains(result, "# "+tt.expectedVersion) {
-				t.Errorf("GetActionPin(%s) = %s, expected version %s", tt.repo, result, tt.expectedVersion)
-			}
-
-			// Test GetActionPinByRepo
-			pin, exists := GetActionPinByRepo(tt.repo)
-			if !exists {
-				t.Fatalf("GetActionPinByRepo(%s) returned false, expected true", tt.repo)
-			}
-			if pin.Version != tt.expectedVersion {
-				t.Errorf("GetActionPinByRepo(%s).Version = %s, expected %s", tt.repo, pin.Version, tt.expectedVersion)
-			}
-		})
-	}
-}
-
-// TestGetActionPinWithData_SemverPreference tests that GetActionPinWithData
+// TestGetActionPinWithData_SemverPreference tests that getActionPinWithData
 // resolves actions using the exact version tag specified, and only falls back
 // to compatible versions when the exact tag doesn't exist in hardcoded pins
 func TestGetActionPinWithData_SemverPreference(t *testing.T) {
@@ -601,26 +584,26 @@ func TestGetActionPinWithData_SemverPreference(t *testing.T) {
 		shouldFallback bool // Whether we expect to fall back to highest version
 	}{
 		{
-			name:           "exact match for setup-go v6.2.0",
+			name:           "fallback for setup-go v6.2.0 resolves to v6.4.0",
 			repo:           "actions/setup-go",
 			requestedVer:   "v6.2.0",
-			expectedVer:    "v6.2.0",
+			expectedVer:    "v6.4.0",
 			strictMode:     false,
-			shouldFallback: false,
+			shouldFallback: true,
 		},
 		{
-			name:           "exact match for setup-go v6.2.0 from hardcoded pins",
+			name:           "fallback for setup-go v6.2.0 from hardcoded pins resolves to v6.4.0",
 			repo:           "actions/setup-go",
 			requestedVer:   "v6.2.0",
-			expectedVer:    "v6.2.0", // Should match exactly v6.2.0
+			expectedVer:    "v6.4.0",
 			strictMode:     false,
-			shouldFallback: false,
+			shouldFallback: true,
 		},
 		{
 			name:           "fallback to highest semver-compatible version for upload-artifact when requesting v4",
 			repo:           "actions/upload-artifact",
 			requestedVer:   "v4",
-			expectedVer:    "v4", // Comment shows requested version, not the pin's v4.6.2
+			expectedVer:    "v7.0.1",
 			strictMode:     false,
 			shouldFallback: true,
 			// Note: When requesting v4 without dynamic resolution, the system uses v4.6.2's SHA
@@ -631,17 +614,17 @@ func TestGetActionPinWithData_SemverPreference(t *testing.T) {
 			name:           "fallback to highest semver-compatible version for upload-artifact when requesting v5",
 			repo:           "actions/upload-artifact",
 			requestedVer:   "v5",
-			expectedVer:    "v5", // Comment shows requested version, not the pin's v5.0.0
+			expectedVer:    "v7.0.1",
 			strictMode:     false,
 			shouldFallback: true,
 		},
 		{
-			name:           "exact match for upload-artifact v4",
+			name:           "fallback for upload-artifact v4.6.2 resolves to v7.0.1",
 			repo:           "actions/upload-artifact",
 			requestedVer:   "v4.6.2",
-			expectedVer:    "v4.6.2",
+			expectedVer:    "v7.0.1",
 			strictMode:     false,
-			shouldFallback: false,
+			shouldFallback: true,
 		},
 	}
 
@@ -651,25 +634,30 @@ func TestGetActionPinWithData_SemverPreference(t *testing.T) {
 				StrictMode: tt.strictMode,
 			}
 
-			result, err := GetActionPinWithData(tt.repo, tt.requestedVer, data)
+			result, err := getActionPinWithData(tt.repo, tt.requestedVer, data)
 
 			if err != nil {
-				t.Fatalf("GetActionPinWithData(%s, %s) returned error: %v", tt.repo, tt.requestedVer, err)
+				t.Fatalf("getActionPinWithData(%s, %s) returned error: %v", tt.repo, tt.requestedVer, err)
 			}
 
 			if result == "" {
-				t.Fatalf("GetActionPinWithData(%s, %s) returned empty string", tt.repo, tt.requestedVer)
+				t.Fatalf("getActionPinWithData(%s, %s) returned empty string", tt.repo, tt.requestedVer)
 			}
 
 			// Check that the result contains the expected version in the comment
 			if !strings.Contains(result, "# "+tt.expectedVer) {
-				t.Errorf("GetActionPinWithData(%s, %s) = %s, expected version %s in comment",
+				t.Errorf("getActionPinWithData(%s, %s) = %s, expected version %s in comment",
 					tt.repo, tt.requestedVer, result, tt.expectedVer)
 			}
 
 			// Verify the result format is correct (repo@sha # version)
 			if !strings.Contains(result, "@") || !strings.Contains(result, " # ") {
-				t.Errorf("GetActionPinWithData(%s, %s) = %s, expected format 'repo@sha # version'",
+				t.Errorf("getActionPinWithData(%s, %s) = %s, expected format 'repo@sha # version'",
+					tt.repo, tt.requestedVer, result)
+			}
+
+			if tt.shouldFallback && !strings.Contains(result, "(source ") {
+				t.Errorf("getActionPinWithData(%s, %s) = %s, expected fallback to include resolved-version metadata",
 					tt.repo, tt.requestedVer, result)
 			}
 		})
@@ -713,7 +701,7 @@ func TestGetActionPinWithData_AlreadySHA(t *testing.T) {
 			r, w, _ := os.Pipe()
 			os.Stderr = w
 
-			result, err := GetActionPinWithData(tt.repo, tt.sha, data)
+			result, err := getActionPinWithData(tt.repo, tt.sha, data)
 
 			w.Close()
 			os.Stderr = oldStderr
@@ -724,19 +712,19 @@ func TestGetActionPinWithData_AlreadySHA(t *testing.T) {
 
 			// Should not error for full SHAs
 			if err != nil {
-				t.Errorf("GetActionPinWithData() unexpected error = %v", err)
+				t.Errorf("getActionPinWithData() unexpected error = %v", err)
 				return
 			}
 
 			// Should return the SHA as-is
 			if result == "" {
-				t.Errorf("GetActionPinWithData() returned empty result")
+				t.Errorf("getActionPinWithData() returned empty result")
 				return
 			}
 
 			// Result should contain the original SHA
 			if !strings.Contains(result, tt.sha) {
-				t.Errorf("GetActionPinWithData() = %s, expected to contain SHA %s", result, tt.sha)
+				t.Errorf("getActionPinWithData() = %s, expected to contain SHA %s", result, tt.sha)
 			}
 
 			// IMPORTANT: Should NOT emit any warnings for actions already pinned to SHAs
@@ -753,104 +741,6 @@ func TestGetActionPinWithData_AlreadySHA(t *testing.T) {
 	}
 }
 
-func TestSortPinsByVersion(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    []ActionPin
-		expected []ActionPin
-	}{
-		{
-			name: "versions in ascending order",
-			input: []ActionPin{
-				{Repo: "actions/checkout", Version: "v1", SHA: "abc1"},
-				{Repo: "actions/checkout", Version: "v2", SHA: "abc2"},
-				{Repo: "actions/checkout", Version: "v3", SHA: "abc3"},
-			},
-			expected: []ActionPin{
-				{Repo: "actions/checkout", Version: "v3", SHA: "abc3"},
-				{Repo: "actions/checkout", Version: "v2", SHA: "abc2"},
-				{Repo: "actions/checkout", Version: "v1", SHA: "abc1"},
-			},
-		},
-		{
-			name: "versions already in descending order",
-			input: []ActionPin{
-				{Repo: "actions/checkout", Version: "v3", SHA: "abc3"},
-				{Repo: "actions/checkout", Version: "v2", SHA: "abc2"},
-				{Repo: "actions/checkout", Version: "v1", SHA: "abc1"},
-			},
-			expected: []ActionPin{
-				{Repo: "actions/checkout", Version: "v3", SHA: "abc3"},
-				{Repo: "actions/checkout", Version: "v2", SHA: "abc2"},
-				{Repo: "actions/checkout", Version: "v1", SHA: "abc1"},
-			},
-		},
-		{
-			name: "mixed version order with patch versions",
-			input: []ActionPin{
-				{Repo: "actions/checkout", Version: "v2.1.0", SHA: "abc210"},
-				{Repo: "actions/checkout", Version: "v3.0.0", SHA: "abc300"},
-				{Repo: "actions/checkout", Version: "v2.0.1", SHA: "abc201"},
-				{Repo: "actions/checkout", Version: "v1.0.0", SHA: "abc100"},
-			},
-			expected: []ActionPin{
-				{Repo: "actions/checkout", Version: "v3.0.0", SHA: "abc300"},
-				{Repo: "actions/checkout", Version: "v2.1.0", SHA: "abc210"},
-				{Repo: "actions/checkout", Version: "v2.0.1", SHA: "abc201"},
-				{Repo: "actions/checkout", Version: "v1.0.0", SHA: "abc100"},
-			},
-		},
-		{
-			name:     "empty slice",
-			input:    []ActionPin{},
-			expected: []ActionPin{},
-		},
-		{
-			name: "single element",
-			input: []ActionPin{
-				{Repo: "actions/checkout", Version: "v1", SHA: "abc1"},
-			},
-			expected: []ActionPin{
-				{Repo: "actions/checkout", Version: "v1", SHA: "abc1"},
-			},
-		},
-		{
-			name: "versions without v prefix",
-			input: []ActionPin{
-				{Repo: "actions/checkout", Version: "1.0.0", SHA: "abc100"},
-				{Repo: "actions/checkout", Version: "2.0.0", SHA: "abc200"},
-				{Repo: "actions/checkout", Version: "1.5.0", SHA: "abc150"},
-			},
-			expected: []ActionPin{
-				{Repo: "actions/checkout", Version: "2.0.0", SHA: "abc200"},
-				{Repo: "actions/checkout", Version: "1.5.0", SHA: "abc150"},
-				{Repo: "actions/checkout", Version: "1.0.0", SHA: "abc100"},
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// sortPinsByVersion now returns a new sorted slice (immutable operation)
-			result := sortPinsByVersion(tt.input)
-
-			if len(result) != len(tt.expected) {
-				t.Errorf("sortPinsByVersion() length = %d, want %d", len(result), len(tt.expected))
-				return
-			}
-
-			for i := range result {
-				if result[i].Repo != tt.expected[i].Repo ||
-					result[i].Version != tt.expected[i].Version ||
-					result[i].SHA != tt.expected[i].SHA {
-					t.Errorf("sortPinsByVersion() at index %d = %+v, want %+v",
-						i, result[i], tt.expected[i])
-				}
-			}
-		})
-	}
-}
-
 func TestApplyActionPinsToTypedSteps(t *testing.T) {
 	// Create a minimal WorkflowData for testing
 	data := &WorkflowData{
@@ -858,9 +748,10 @@ func TestApplyActionPinsToTypedSteps(t *testing.T) {
 	}
 
 	tests := []struct {
-		name  string
-		steps []*WorkflowStep
-		want  []*WorkflowStep
+		name    string
+		steps   []*WorkflowStep
+		want    []*WorkflowStep
+		wantErr bool
 	}{
 		{
 			name:  "nil steps",
@@ -934,14 +825,35 @@ func TestApplyActionPinsToTypedSteps(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "unversioned action not in pins returns error",
+			steps: []*WorkflowStep{
+				{
+					Name: "Unknown action",
+					Uses: "my-org/my-unpinned-action",
+				},
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := ApplyActionPinsToTypedSteps(tt.steps, data)
+			got, err := applyActionPinsToTypedSteps(tt.steps, data)
+
+			if tt.wantErr {
+				if err == nil {
+					t.Errorf("applyActionPinsToTypedSteps() expected error, got nil")
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("applyActionPinsToTypedSteps() returned unexpected error: %v", err)
+			}
 
 			if len(got) != len(tt.want) {
-				t.Errorf("ApplyActionPinsToTypedSteps() returned %d steps, want %d", len(got), len(tt.want))
+				t.Errorf("applyActionPinsToTypedSteps() returned %d steps, want %d", len(got), len(tt.want))
 				return
 			}
 
@@ -950,25 +862,25 @@ func TestApplyActionPinsToTypedSteps(t *testing.T) {
 					continue
 				}
 				if got[i] == nil || tt.want[i] == nil {
-					t.Errorf("ApplyActionPinsToTypedSteps() step %d: got nil=%v, want nil=%v",
+					t.Errorf("applyActionPinsToTypedSteps() step %d: got nil=%v, want nil=%v",
 						i, got[i] == nil, tt.want[i] == nil)
 					continue
 				}
 
 				// Check basic fields
 				if got[i].Name != tt.want[i].Name {
-					t.Errorf("ApplyActionPinsToTypedSteps() step %d name = %s, want %s",
+					t.Errorf("applyActionPinsToTypedSteps() step %d name = %s, want %s",
 						i, got[i].Name, tt.want[i].Name)
 				}
 				if got[i].Run != tt.want[i].Run {
-					t.Errorf("ApplyActionPinsToTypedSteps() step %d run = %s, want %s",
+					t.Errorf("applyActionPinsToTypedSteps() step %d run = %s, want %s",
 						i, got[i].Run, tt.want[i].Run)
 				}
 
 				// For uses steps, check that pinning occurred (contains @ symbol and SHA)
 				if tt.want[i].Uses != "" {
 					if !strings.Contains(got[i].Uses, "@") {
-						t.Errorf("ApplyActionPinsToTypedSteps() step %d uses = %s, expected to contain @",
+						t.Errorf("applyActionPinsToTypedSteps() step %d uses = %s, expected to contain @",
 							i, got[i].Uses)
 					}
 					// If the original step had a known action, verify it was pinned
@@ -978,11 +890,11 @@ func TestApplyActionPinsToTypedSteps(t *testing.T) {
 						parts := strings.Split(got[i].Uses, "@")
 						if len(parts) == 2 {
 							shaAndComment := parts[1]
-							commentIdx := strings.Index(shaAndComment, " # ")
-							if commentIdx != -1 {
-								sha := shaAndComment[:commentIdx]
+							before, _, ok := strings.Cut(shaAndComment, " # ")
+							if ok {
+								sha := before
 								if len(sha) != 40 {
-									t.Errorf("ApplyActionPinsToTypedSteps() step %d uses SHA length = %d, want 40",
+									t.Errorf("applyActionPinsToTypedSteps() step %d uses SHA length = %d, want 40",
 										i, len(sha))
 								}
 							}
@@ -994,67 +906,31 @@ func TestApplyActionPinsToTypedSteps(t *testing.T) {
 	}
 }
 
-// TestActionPinsCaching verifies that action pins are cached and not re-parsed
-func TestActionPinsCaching(t *testing.T) {
-	// Reset the cache by creating a new sync.Once
-	// Note: In production, this is handled automatically by sync.Once
-
-	// First call - should load and cache
-	pins1 := getActionPins()
-	if len(pins1) == 0 {
-		t.Fatal("No action pins loaded on first call")
-	}
-
-	// Second call - should return cached data (same slice reference)
-	pins2 := getActionPins()
-	if len(pins2) == 0 {
-		t.Fatal("No action pins loaded on second call")
-	}
-
-	// Verify both calls return the same data
-	if len(pins1) != len(pins2) {
-		t.Errorf("Cache returned different number of pins: first=%d, second=%d", len(pins1), len(pins2))
-	}
-
-	// Verify the data is identical by checking a few pins
-	for i := 0; i < len(pins1) && i < 3; i++ {
-		if pins1[i].Repo != pins2[i].Repo {
-			t.Errorf("Pin %d repo mismatch: first=%s, second=%s", i, pins1[i].Repo, pins2[i].Repo)
-		}
-		if pins1[i].Version != pins2[i].Version {
-			t.Errorf("Pin %d version mismatch: first=%s, second=%s", i, pins1[i].Version, pins2[i].Version)
-		}
-		if pins1[i].SHA != pins2[i].SHA {
-			t.Errorf("Pin %d SHA mismatch: first=%s, second=%s", i, pins1[i].SHA, pins2[i].SHA)
-		}
-	}
-}
-
-// TestGetActionPinWithData_V5ExactMatch verifies that v5.0.0 resolves to its exact SHA
-func TestGetActionPinWithData_V5ExactMatch(t *testing.T) {
+// TestGetActionPinWithData_V7Fallback verifies v7 fallback preserves source annotation.
+func TestGetActionPinWithData_V7Fallback(t *testing.T) {
 	data := &WorkflowData{
 		StrictMode: false,
 	}
 
-	result, err := GetActionPinWithData("actions/upload-artifact", "v5.0.0", data)
+	result, err := getActionPinWithData("actions/upload-artifact", "v7", data)
 
 	if err != nil {
-		t.Fatalf("GetActionPinWithData returned error: %v", err)
+		t.Fatalf("getActionPinWithData returned error: %v", err)
 	}
 
 	if result == "" {
-		t.Fatalf("GetActionPinWithData returned empty string")
+		t.Fatalf("getActionPinWithData returned empty string")
 	}
 
 	t.Logf("Result: %s", result)
 
-	// Should match v5.0.0 exactly, not fall back to v6.0.0
-	if !strings.Contains(result, "# v5.0.0") {
-		t.Errorf("Expected v5.0.0 in result, got: %s", result)
+	// Should include resolved + source format for fallback.
+	if !strings.Contains(result, "# v7.0.1 (source v7)") {
+		t.Errorf("Expected resolved/source comment format in result, got: %s", result)
 	}
 
-	// Check the SHA matches v5.0.0
-	expectedSHA := "330a01c490aca151604b8cf639adc76d48f6c5d4"
+	// Check the SHA matches v7 (resolves to v7.0.1 pin)
+	expectedSHA := "043fb46d1a93c77aae656e7c1c64a875d1fc6a0a"
 	if !strings.Contains(result, expectedSHA) {
 		t.Errorf("Expected SHA %s in result, got: %s", expectedSHA, result)
 	}
@@ -1114,14 +990,14 @@ func TestGetActionPinWithData_ExactVersionResolution(t *testing.T) {
 				ActionCache:    cache,
 			}
 
-			result, err := GetActionPinWithData(tt.repo, tt.requestedVer, data)
+			result, err := getActionPinWithData(tt.repo, tt.requestedVer, data)
 
 			if err != nil {
-				t.Fatalf("GetActionPinWithData returned error: %v", err)
+				t.Fatalf("getActionPinWithData returned error: %v", err)
 			}
 
 			if result == "" {
-				t.Fatalf("GetActionPinWithData returned empty string")
+				t.Fatalf("getActionPinWithData returned empty string")
 			}
 
 			t.Logf("Result: %s", result)
@@ -1131,38 +1007,37 @@ func TestGetActionPinWithData_ExactVersionResolution(t *testing.T) {
 				t.Errorf("Expected %q in result, got: %s", tt.expectedComment, result)
 			}
 
-			// Ensure we DON'T get a more precise version in the comment
-			if tt.requestedVer == "v4" && strings.Contains(result, "# v4.6.2") {
-				t.Errorf("Should not have replaced v4 with v4.6.2, got: %s", result)
-			}
-			if tt.requestedVer == "v5" && strings.Contains(result, "# v5.0.0") {
-				t.Errorf("Should not have replaced v5 with v5.0.0, got: %s", result)
+			// Exact cache hits should preserve the exact requested version without fallback metadata.
+			if strings.Contains(result, "(source ") {
+				t.Errorf("Did not expect resolved-version fallback metadata for exact cache hit, got: %s", result)
 			}
 		})
 	}
 }
 
-// TestFallbackVersionUsesRequestedVersionInComment tests that when falling back to
-// a semver-compatible version, the comment uses the requested version, not the pin's version.
-// For example, if user requests v8 and we fall back to v8.0.0, the comment should say v8.
+// TestFallbackVersionUsesRequestedVersionInComment tests that fallback comments
+// now record both resolved and source versions.
 func TestFallbackVersionUsesRequestedVersionInComment(t *testing.T) {
 	tests := []struct {
 		name            string
 		repo            string
 		requestedVer    string
 		expectedComment string
+		expectedSHA     string
 	}{
 		{
-			name:            "v8 falls back to v8.0.0 but comment shows v8",
+			name:            "v8 falls back to v9.0.0 and comment records source v8",
 			repo:            "actions/github-script",
 			requestedVer:    "v8",
-			expectedComment: "# v8",
+			expectedComment: "# v9.0.0 (source v8)",
+			expectedSHA:     "3a2844b7e9c422d3c10d287c895573f7108da1b3",
 		},
 		{
-			name:            "v7 falls back to v7.0.1 but comment shows v7",
+			name:            "v7 falls back to v9.0.0 and comment records source v7",
 			repo:            "actions/github-script",
 			requestedVer:    "v7",
-			expectedComment: "# v7",
+			expectedComment: "# v9.0.0 (source v7)",
+			expectedSHA:     "3a2844b7e9c422d3c10d287c895573f7108da1b3",
 		},
 	}
 
@@ -1172,30 +1047,29 @@ func TestFallbackVersionUsesRequestedVersionInComment(t *testing.T) {
 				StrictMode: false,
 			}
 
-			result, err := GetActionPinWithData(tt.repo, tt.requestedVer, data)
+			result, err := getActionPinWithData(tt.repo, tt.requestedVer, data)
 			if err != nil {
-				t.Fatalf("GetActionPinWithData(%s, %s) returned error: %v", tt.repo, tt.requestedVer, err)
+				t.Fatalf("getActionPinWithData(%s, %s) returned error: %v", tt.repo, tt.requestedVer, err)
 			}
 
 			if !strings.Contains(result, tt.expectedComment) {
-				t.Errorf("GetActionPinWithData(%s, %s) = %s, expected comment to contain %s",
+				t.Errorf("getActionPinWithData(%s, %s) = %s, expected comment to contain %s",
 					tt.repo, tt.requestedVer, result, tt.expectedComment)
 			}
 
-			// Also verify it doesn't contain the pin's version
-			if tt.requestedVer == "v8" && strings.Contains(result, "# v8.0.0") {
-				t.Errorf("GetActionPinWithData(%s, %s) = %s, should use requested version v8 in comment, not v8.0.0",
-					tt.repo, tt.requestedVer, result)
+			if !strings.Contains(result, tt.expectedSHA) {
+				t.Errorf("getActionPinWithData(%s, %s) = %s, expected SHA %s",
+					tt.repo, tt.requestedVer, result, tt.expectedSHA)
 			}
-			if tt.requestedVer == "v7" && strings.Contains(result, "# v7.0.1") {
-				t.Errorf("GetActionPinWithData(%s, %s) = %s, should use requested version v7 in comment, not v7.0.1",
-					tt.repo, tt.requestedVer, result)
+
+			if tt.requestedVer == "v8" && !strings.Contains(result, "# v9.0.0 (source v8)") {
+				t.Errorf("Expected v8 fallback comment to record resolved version v9.0.0, got: %s", result)
 			}
 		})
 	}
 }
 
-// TestActionPinWarningDeduplication tests that repeated calls to GetActionPinWithData
+// TestActionPinWarningDeduplication tests that repeated calls to getActionPinWithData
 // for the same action@version only emit the warning once, not multiple times
 func TestActionPinWarningDeduplication(t *testing.T) {
 	tests := []struct {
@@ -1233,6 +1107,7 @@ func TestActionPinWarningDeduplication(t *testing.T) {
 			// Create a shared WorkflowData with the warning cache
 			data := &WorkflowData{
 				StrictMode:        false,
+				AllowActionRefs:   true,
 				ActionPinWarnings: make(map[string]bool),
 			}
 
@@ -1241,9 +1116,9 @@ func TestActionPinWarningDeduplication(t *testing.T) {
 			r, w, _ := os.Pipe()
 			os.Stderr = w
 
-			// Call GetActionPinWithData multiple times
-			for i := 0; i < tt.callCount; i++ {
-				_, _ = GetActionPinWithData(tt.repo, tt.version, data)
+			// Call getActionPinWithData multiple times
+			for range tt.callCount {
+				_, _ = getActionPinWithData(tt.repo, tt.version, data)
 			}
 
 			w.Close()
@@ -1276,6 +1151,7 @@ func TestActionPinWarningDeduplicationAcrossDifferentVersions(t *testing.T) {
 	// Create a shared WorkflowData with the warning cache
 	data := &WorkflowData{
 		StrictMode:        false,
+		AllowActionRefs:   true,
 		ActionPinWarnings: make(map[string]bool),
 	}
 
@@ -1285,12 +1161,12 @@ func TestActionPinWarningDeduplicationAcrossDifferentVersions(t *testing.T) {
 	os.Stderr = w
 
 	// Call with v1.0.0 twice
-	_, _ = GetActionPinWithData("unknown/action", "v1.0.0", data)
-	_, _ = GetActionPinWithData("unknown/action", "v1.0.0", data)
+	_, _ = getActionPinWithData("unknown/action", "v1.0.0", data)
+	_, _ = getActionPinWithData("unknown/action", "v1.0.0", data)
 
 	// Call with v2.0.0 twice
-	_, _ = GetActionPinWithData("unknown/action", "v2.0.0", data)
-	_, _ = GetActionPinWithData("unknown/action", "v2.0.0", data)
+	_, _ = getActionPinWithData("unknown/action", "v2.0.0", data)
+	_, _ = getActionPinWithData("unknown/action", "v2.0.0", data)
 
 	w.Close()
 	os.Stderr = oldStderr
@@ -1410,7 +1286,7 @@ func TestFormatActionCacheKey(t *testing.T) {
 	}
 }
 
-// TestMapToStepWithActionPinning tests the integration of MapToStep and ApplyActionPinToTypedStep
+// TestMapToStepWithActionPinning tests the integration of MapToStep and applyActionPinToTypedStep
 // This verifies the migration pattern used in compiler_jobs.go, safe_jobs.go, and custom_engine.go
 func TestMapToStepWithActionPinning(t *testing.T) {
 	tests := []struct {
@@ -1423,10 +1299,10 @@ func TestMapToStepWithActionPinning(t *testing.T) {
 			name: "valid step with action - should pin",
 			stepMap: map[string]any{
 				"name": "Checkout",
-				"uses": "actions/checkout@v5",
+				"uses": "actions/checkout@v6",
 			},
 			wantErr:      false,
-			expectedUses: "actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5",
+			expectedUses: checkoutV6ExpectedUsesPlaceholder,
 		},
 		{
 			name: "valid step with run - should not pin",
@@ -1451,7 +1327,7 @@ func TestMapToStepWithActionPinning(t *testing.T) {
 				},
 			},
 			wantErr:      false,
-			expectedUses: "actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6",
+			expectedUses: setupNodeV6ExpectedUsesPlaceholder,
 		},
 	}
 
@@ -1469,15 +1345,25 @@ func TestMapToStepWithActionPinning(t *testing.T) {
 			}
 
 			// Apply action pinning using typed version
-			pinnedStep := ApplyActionPinToTypedStep(typedStep, data)
+			pinnedStep, pinErr := applyActionPinToTypedStep(typedStep, data)
+			if pinErr != nil {
+				t.Fatalf("applyActionPinToTypedStep() returned error: %v", pinErr)
+			}
 			if pinnedStep == nil {
-				t.Fatal("ApplyActionPinToTypedStep returned nil")
+				t.Fatal("applyActionPinToTypedStep returned nil")
 			}
 
 			// Verify the result
-			if tt.expectedUses != "" {
-				if pinnedStep.Uses != tt.expectedUses {
-					t.Errorf("pinnedStep.Uses = %q, want %q", pinnedStep.Uses, tt.expectedUses)
+			expectedUses := tt.expectedUses
+			if expectedUses == setupNodeV6ExpectedUsesPlaceholder {
+				expectedUses = expectedPinnedUses(t, "actions/setup-node", "v6")
+			}
+			if expectedUses == checkoutV6ExpectedUsesPlaceholder {
+				expectedUses = expectedPinnedUses(t, "actions/checkout", "v6")
+			}
+			if expectedUses != "" {
+				if pinnedStep.Uses != expectedUses {
+					t.Errorf("pinnedStep.Uses = %q, want %q", pinnedStep.Uses, expectedUses)
 				}
 			}
 
@@ -1497,7 +1383,7 @@ func TestMapToStepWithActionPinning(t *testing.T) {
 	}
 }
 
-// TestSliceToStepsWithActionPinning tests the integration of SliceToSteps and ApplyActionPinsToTypedSteps
+// TestSliceToStepsWithActionPinning tests the integration of SliceToSteps and applyActionPinsToTypedSteps
 // This verifies the migration pattern used in compiler_orchestrator_workflow.go
 func TestSliceToStepsWithActionPinning(t *testing.T) {
 	tests := []struct {
@@ -1566,9 +1452,12 @@ func TestSliceToStepsWithActionPinning(t *testing.T) {
 			}
 
 			// Apply action pinning using typed version
-			pinnedSteps := ApplyActionPinsToTypedSteps(typedSteps, data)
+			pinnedSteps, pinErr := applyActionPinsToTypedSteps(typedSteps, data)
+			if pinErr != nil {
+				t.Fatalf("applyActionPinsToTypedSteps() returned unexpected error: %v", pinErr)
+			}
 			if len(pinnedSteps) != len(typedSteps) {
-				t.Errorf("ApplyActionPinsToTypedSteps() returned %d steps, want %d", len(pinnedSteps), len(typedSteps))
+				t.Errorf("applyActionPinsToTypedSteps() returned %d steps, want %d", len(pinnedSteps), len(typedSteps))
 			}
 
 			// Verify steps can be converted back to slice
@@ -1684,5 +1573,101 @@ func TestSliceToStepsErrorHandling(t *testing.T) {
 				t.Errorf("SliceToSteps() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+// TestGetActionPinGHESArtifactCompat tests that GHES artifact compat mode returns v3 pins
+func TestGetActionPinGHESArtifactCompat(t *testing.T) {
+	// Verify default (compat disabled) returns latest (v7/v8)
+	defaultCompiler := NewCompiler()
+	uploadPin := defaultCompiler.getActionPin("actions/upload-artifact")
+	if uploadPin == "" {
+		t.Fatal("getActionPin(actions/upload-artifact) returned empty")
+	}
+	if strings.Contains(uploadPin, "# v3") {
+		t.Errorf("Without GHES compat, expected latest upload-artifact pin, got v3: %s", uploadPin)
+	}
+
+	downloadPin := defaultCompiler.getActionPin("actions/download-artifact")
+	if downloadPin == "" {
+		t.Fatal("getActionPin(actions/download-artifact) returned empty")
+	}
+	if strings.Contains(downloadPin, "# v3") {
+		t.Errorf("Without GHES compat, expected latest download-artifact pin, got v3: %s", downloadPin)
+	}
+
+	// Capture checkout pin before compat to assert it is unchanged after
+	checkoutPinBefore := defaultCompiler.getActionPin("actions/checkout")
+	if checkoutPinBefore == "" {
+		t.Fatal("getActionPin(actions/checkout) returned empty")
+	}
+
+	// Enable GHES compat via a separate Compiler instance
+	compatCompiler := NewCompiler()
+	compatCompiler.ghesArtifactCompat = true
+
+	uploadPinGHES := compatCompiler.getActionPin("actions/upload-artifact")
+	if !strings.Contains(uploadPinGHES, "# v3.2.2") {
+		t.Errorf("With GHES compat, expected upload-artifact v3.2.2, got: %s", uploadPinGHES)
+	}
+	if !strings.Contains(uploadPinGHES, "c6a366c94c3e0affe28c06c8df20a878f24da3cf") {
+		t.Errorf("With GHES compat, expected upload-artifact v3.2.2 SHA, got: %s", uploadPinGHES)
+	}
+
+	downloadPinGHES := compatCompiler.getActionPin("actions/download-artifact")
+	if !strings.Contains(downloadPinGHES, "# v3.1.0") {
+		t.Errorf("With GHES compat, expected download-artifact v3.1.0, got: %s", downloadPinGHES)
+	}
+	if !strings.Contains(downloadPinGHES, "a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59") {
+		t.Errorf("With GHES compat, expected download-artifact v3.1.0 SHA, got: %s", downloadPinGHES)
+	}
+
+	// Non-artifact actions should be unaffected by GHES compat
+	checkoutPinAfter := compatCompiler.getActionPin("actions/checkout")
+	if checkoutPinAfter != checkoutPinBefore {
+		t.Errorf("GHES compat should not affect non-artifact actions: before=%s after=%s", checkoutPinBefore, checkoutPinAfter)
+	}
+}
+
+// TestGHESArtifactCompatReset tests that two Compiler instances with different compat
+// settings return different pins, confirming state is per-instance, not global.
+func TestGHESArtifactCompatReset(t *testing.T) {
+	// Default compiler returns latest pin
+	defaultCompiler := NewCompiler()
+	defaultPin := defaultCompiler.getActionPin("actions/upload-artifact")
+
+	// Compat compiler returns v3 pin
+	compatCompiler := NewCompiler()
+	compatCompiler.ghesArtifactCompat = true
+	compatPin := compatCompiler.getActionPin("actions/upload-artifact")
+
+	if defaultPin == compatPin {
+		t.Error("GHES compat pin should differ from default pin")
+	}
+
+	// Default compiler is unchanged after compat compiler was used
+	if defaultCompiler.getActionPin("actions/upload-artifact") != defaultPin {
+		t.Error("Default compiler pin changed after compat compiler was used — state leaked")
+	}
+}
+
+// TestGHESArtifactCompatPinsExist verifies that the hardcoded GHES compat pins are valid.
+func TestGHESArtifactCompatPinsExist(t *testing.T) {
+	c := NewCompiler()
+	c.ghesArtifactCompat = true
+	for repo, pin := range ghesArtifactCompatPins {
+		if pin.sha == "" {
+			t.Errorf("ghesArtifactCompatPins[%s] has empty SHA", repo)
+		}
+		if pin.version == "" {
+			t.Errorf("ghesArtifactCompatPins[%s] has empty version", repo)
+		}
+		result := c.getActionPin(repo)
+		if result == "" {
+			t.Errorf("getActionPin(%s) returned empty with GHES compat enabled", repo)
+		}
+		if !strings.Contains(result, pin.sha) {
+			t.Errorf("getActionPin(%s) did not contain expected SHA %s, got: %s", repo, pin.sha, result)
+		}
 	}
 }

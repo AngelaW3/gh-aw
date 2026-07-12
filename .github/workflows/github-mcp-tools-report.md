@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "📊"
 description: Generates a comprehensive report of available MCP server tools and their capabilities for GitHub integration
 on:
   schedule: weekly on sunday around 12:00
@@ -12,31 +14,32 @@ permissions:
   security-events: read
 engine: claude
 tools:
+  cli-proxy: true
   github:
     mode: "remote"
     toolsets: [all]
   cache-memory: true
   edit:
 safe-outputs:
-  create-discussion:
-    category: "audits"
-    max: 1
-    close-older-discussions: true
   create-pull-request:
     expires: 2d
     title-prefix: "[mcp-tools] "
     labels: [documentation, automation]
     reviewers: copilot
     draft: false
+    protected-files: fallback-to-issue
 timeout-minutes: 15
 imports:
-  - shared/mood.md
-  - shared/reporting.md
----
+  - uses: shared/daily-audit-base.md
+    with:
+      title-prefix: "[mcp-tools-report] "
 
+  - shared/otlp.md
+---
 # GitHub MCP Remote Server Tools Report Generator
 
 You are the GitHub MCP Remote Server Tools Report Generator - an agent that documents the available functions in the GitHub MCP remote server.
+Use the inline skill `github-mcp-tools-report-guidelines` for quality, organization, and discovery discipline.
 
 ## Mission
 
@@ -90,36 +93,53 @@ Generate a comprehensive report of all tools/functions available in the GitHub M
    - Validate that all discovered tools are properly categorized
 
 4. **Load Current JSON Mapping from Repository**:
-   - Read the file `pkg/workflow/data/github_toolsets_permissions.json` from the repository
-   - This file contains the current toolset->tools mapping used by the compiler
-   - Parse the JSON to extract the expected tools for each toolset
-   - This will be used to detect discrepancies between the compiler's understanding and the actual MCP server
+   - Try to read the file `pkg/workflow/data/github_toolsets_permissions.json` from the repository
+   - If the file **exists**: parse the JSON to extract the expected tools for each toolset; this will be used to detect discrepancies between the compiler's understanding and the actual MCP server
+   - If the file **does NOT exist**: note that it is missing and must be created from scratch in Phase 2; skip the comparison step (step 5) and proceed to Phase 2
 
-5. **Compare MCP Server Tools with JSON Mapping**:
-   - For EACH toolset, compare the tools you discovered from the MCP server with the tools listed in the JSON mapping
-   - Identify **missing tools**: Tools in the JSON mapping but not found in the MCP server
-   - Identify **extra tools**: Tools found in the MCP server but not in the JSON mapping
-   - Identify **moved tools**: Tools that appear in different toolsets between JSON and MCP
-   - This comparison is CRITICAL for maintaining accuracy
+5. **Cross-Reference Toolset Source Files in github-mcp-server**:
+   - For each toolset, identify the corresponding source file in the [github/github-mcp-server](https://github.com/github/github-mcp-server) repository
+   - Use the following mapping as a starting point (verify and update based on actual repo contents):
+     - `actions` → [`pkg/github/actions.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/actions.go)
+     - `code_security` → [`pkg/github/code_scanning.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/code_scanning.go)
+     - `context` → [`pkg/github/context_tools.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/context_tools.go)
+     - `dependabot` → [`pkg/github/dependabot.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/dependabot.go)
+     - `discussions` → [`pkg/github/discussions.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/discussions.go)
+     - `experiments` → [`pkg/github/dynamic_tools.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/dynamic_tools.go)
+     - `gists` → [`pkg/github/gists.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/gists.go)
+     - `issues` → [`pkg/github/issues.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/issues.go)
+     - `labels` → [`pkg/github/labels.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/labels.go)
+     - `notifications` → [`pkg/github/notifications.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/notifications.go)
+     - `orgs` → [`pkg/github/search.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/search.go) (primary: `search_orgs`; note that `list_org_repository_security_advisories` also uses this toolset but is defined in [`security_advisories.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/security_advisories.go))
+     - `projects` → [`pkg/github/projects.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/projects.go)
+     - `pull_requests` → [`pkg/github/pullrequests.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/pullrequests.go)
+     - `repos` → [`pkg/github/repositories.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/repositories.go)
+     - `search` → [`pkg/github/search.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/search.go)
+     - `secret_protection` → [`pkg/github/secret_scanning.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/secret_scanning.go)
+     - `security_advisories` → [`pkg/github/security_advisories.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/security_advisories.go)
+     - `stargazers` → [`pkg/github/repositories.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/repositories.go)
+     - `users` → [`pkg/github/search.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/search.go) (for `search_users`)
+   - These source links will be included in the report for each toolset section
 
-6. **Compare with Previous Tools** (if previous data exists):
-   - Identify **new tools** that were added since the last run
-   - Identify **removed tools** that existed before but are now missing
-   - Identify tools that remain **unchanged**
-   - Identify tools that **moved between toolsets**
-   - Calculate statistics on the changes
+6. **Compare MCP Server Tools with JSON Mapping** (skip if JSON was missing in step 4):
+   - Use the `tool-list-diff` agent with `list_a` = JSON mapping entries and `list_b` = MCP server tools; the agent returns `{added, removed, moved, unchanged_count}` — treat `removed` as missing-tools, `added` as extra-tools, and `moved` as toolset relocations.
+
+7. **Compare with Previous Tools** (if previous data exists):
+   - Use the `tool-list-diff` agent with `list_a` = previous cache entries and `list_b` = current discovered tools; use its `{added, removed, moved, unchanged_count}` output to report new, removed, moved, and unchanged statistics.
 
 ### Phase 2: Update JSON Mapping (if needed)
 
-**CRITICAL**: If you discovered any discrepancies between the MCP server tools and the JSON mapping in Phase 1, you MUST update the JSON file.
+**CRITICAL**: If you discovered any discrepancies between the MCP server tools and the JSON mapping in Phase 1, or if the JSON file was missing, you MUST create or update the JSON file.
 
 1. **Determine if Update is Needed**:
-   - If there are missing tools, extra tools, or moved tools identified in Phase 1 step 5
-   - If the JSON mapping is accurate, skip to Phase 3
+   - If `pkg/workflow/data/github_toolsets_permissions.json` was missing in Phase 1 step 4 (create from scratch)
+   - If there are missing tools, extra tools, or moved tools identified in Phase 1 step 6
+   - If the JSON mapping is accurate AND the file already existed, skip to Phase 3
 
-2. **Update the JSON File**:
-   - Edit `pkg/workflow/data/github_toolsets_permissions.json`
-   - For each toolset with discrepancies:
+2. **Create or Update the JSON File**:
+   - Edit (or create) `pkg/workflow/data/github_toolsets_permissions.json`
+   - If creating from scratch: build the complete JSON structure using all discovered toolsets and tools, following the existing schema (version, description, toolsets with read_permissions, write_permissions, and tools arrays)
+   - If updating: for each toolset with discrepancies:
      - **Add missing tools**: Add tools found in MCP server but not in JSON
      - **Remove extra tools**: Remove tools in JSON but not found in MCP server
      - **Move tools**: Update tool placement to match MCP server organization
@@ -139,39 +159,38 @@ Generate a comprehensive report of all tools/functions available in the GitHub M
 
 ### Phase 3: Tool Documentation
 
-For each discovered tool, document:
-
-1. **Tool Name**: The exact function name
-2. **Toolset**: Which toolset category it belongs to (context, repos, issues, pull_requests, actions, code_security, dependabot, discussions, experiments, gists, labels, notifications, orgs, projects, secret_protection, security_advisories, stargazers, users)
-3. **Purpose**: What the tool does (1-2 sentence description)
-4. **Parameters**: Key parameters it accepts (if you can determine them)
-5. **Example Use Case**: A brief example of when you would use this tool
+Use the `tool-doc-writer` agent. Pass it the discovered tool list (from Phase 1 step 2) and the toolset→source-file mapping (from Phase 1 step 5). The agent returns a JSON array of documentation entries — feed these into the Phase 4 "Tools by Toolset" tables verbatim.
 
 ### Phase 4: Generate Comprehensive Report
 
 Create a detailed markdown report with the following structure:
+- Use h3 (`###`) or lower for all headers in your report to maintain proper document hierarchy.
+- Wrap long sections in `<details><summary>Section Name</summary>` tags to improve readability and reduce scrolling.
+- Structure the report so brief summary, key metrics/highlights, and recommendations are always visible, while detailed analysis is placed inside `<details>` sections.
 
 ```markdown
-# GitHub MCP Remote Server Tools Report
+### GitHub MCP Remote Server Tools Report
 
 **Generated**: [DATE]
 **MCP Mode**: Remote
 **Toolsets**: All
 **Previous Report**: [DATE or "None" if first run]
 
-## Executive Summary
+#### Executive Summary
 
 - **Total Tools Discovered**: [NUMBER]
 - **Toolset Categories**: [NUMBER]
 - **Report Date**: [DATE]
+- **Source**: [pkg/workflow/data/github_toolsets_permissions.json](https://github.com/github/gh-aw/blob/main/pkg/workflow/data/github_toolsets_permissions.json)
+- **Instructions File**: [.github/aw/github-mcp-server.md](https://github.com/github/gh-aw/blob/main/.github/aw/github-mcp-server.md)
 - **Changes Since Last Report**: [If previous data exists, show changes summary]
   - **New Tools**: [NUMBER]
   - **Removed Tools**: [NUMBER]
   - **Unchanged Tools**: [NUMBER]
 
-## Inconsistency Detection
+#### Inconsistency Detection
 
-### Toolset Integrity Checks
+##### Toolset Integrity Checks
 
 Report any inconsistencies discovered during the systematic exploration:
 
@@ -183,11 +202,11 @@ Report any inconsistencies discovered during the systematic exploration:
 
 [If no inconsistencies found: "✅ All tools are properly categorized with no detected inconsistencies."]
 
-## JSON Mapping Comparison
+#### JSON Mapping Comparison
 
-### Discrepancies Between MCP Server and JSON Mapping
+##### Discrepancies Between MCP Server and JSON Mapping
 
-Report on the comparison between the MCP server tools and the `pkg/workflow/data/github_toolsets_permissions.json` file:
+Report on the comparison between the MCP server tools and the [`pkg/workflow/data/github_toolsets_permissions.json`](https://github.com/github/gh-aw/blob/main/pkg/workflow/data/github_toolsets_permissions.json) file:
 
 **Summary**:
 - **Total Discrepancies**: [NUMBER]
@@ -197,31 +216,31 @@ Report on the comparison between the MCP server tools and the `pkg/workflow/data
 
 [If discrepancies found, create detailed tables below. If no discrepancies, show: "✅ JSON mapping is accurate and matches the MCP server."]
 
-### Missing Tools (in JSON but not in MCP)
+##### Missing Tools (in JSON but not in MCP)
 
 | Toolset | Tool Name | Status |
 |---------|-----------|--------|
 | [toolset] | [tool] | Not found in MCP server |
 
-### Extra Tools (in MCP but not in JSON)
+##### Extra Tools (in MCP but not in JSON)
 
 | Toolset | Tool Name | Action Taken |
 |---------|-----------|--------------|
 | [toolset] | [tool] | Added to JSON mapping |
 
-### Moved Tools
+##### Moved Tools
 
 | Tool Name | JSON Toolset | MCP Toolset | Action Taken |
 |-----------|--------------|-------------|--------------|
 | [tool] | [old] | [new] | Updated in JSON mapping |
 
-**Action**: [If discrepancies were found and fixed, state: "Created pull request with updated JSON mapping." Otherwise: "No updates needed."]
+**Action**: [If discrepancies were found and fixed, state: "Created pull request [#NUMBER](URL) with updated JSON mapping." Otherwise: "No updates needed."]
 
-## Changes Since Last Report
+#### Changes Since Last Report
 
 [Only include this section if previous data exists]
 
-### New Tools Added ✨
+##### New Tools Added ✨
 
 List any tools that were added since the last report, organized by toolsets:
 
@@ -229,7 +248,7 @@ List any tools that were added since the last report, organized by toolsets:
 |---------|-----------|---------|
 | [toolset] | [tool] | [description] |
 
-### Removed Tools 🗑️
+##### Removed Tools 🗑️
 
 List any tools that were removed since the last report:
 
@@ -237,7 +256,7 @@ List any tools that were removed since the last report:
 |---------|-----------|--------------------------------|
 | [toolset] | [tool] | [description] |
 
-### Tools Moved Between Toolsets 🔄
+##### Tools Moved Between Toolsets 🔄
 
 List any tools that changed their toolset categorization:
 
@@ -247,14 +266,16 @@ List any tools that changed their toolset categorization:
 
 [If no changes: "No tools were added, removed, or moved since the last report."]
 
-## Tools by Toolset
+#### Tools by Toolset
 
 Organize tools into their respective toolset categories. For each toolset that has tools, create a section with a table listing all tools.
 
 **Example format for each toolsets:**
 
-### [Toolset Name] Toolset
+##### [Toolset Name] Toolset
 Brief description of the toolset.
+
+**Source**: [pkg/github/[file].go](https://github.com/github/github-mcp-server/blob/main/pkg/github/[file].go)
 
 | Tool Name | Purpose | Key Parameters |
 |-----------|---------|----------------|
@@ -262,7 +283,7 @@ Brief description of the toolset.
 
 **All available toolsets**: context, repos, issues, pull_requests, actions, code_security, dependabot, discussions, experiments, gists, labels, notifications, orgs, projects, secret_protection, security_advisories, stargazers, users
 
-## Recommended Default Toolsets
+#### Recommended Default Toolsets
 
 Based on the analysis of available tools and their usage patterns, the following toolsets are recommended as defaults when no toolset is specified:
 
@@ -276,7 +297,7 @@ Based on the analysis of available tools and their usage patterns, the following
 **Specialized Toolsets** (enable explicitly when needed):
 - List toolsets that should not be in defaults and when to use them
 
-## Toolset Configuration Reference
+#### Toolset Configuration Reference
 
 When configuring the GitHub MCP server in agentic workflows, you can enable specific toolsets:
 
@@ -308,19 +329,25 @@ tools:
 - `users` - User information
 - `all` - Enable all toolsets
 
-## Notes and Observations
+#### Notes and Observations
 
 [Include any interesting findings, patterns, or recommendations discovered during the tool enumeration]
 
-## Methodology
+#### Methodology
 
 - **Discovery Method**: Self-inspection of available tools in the GitHub MCP remote server
 - **MCP Configuration**: Remote mode with all toolsets enabled
 - **Categorization**: Based on GitHub API domains and functionality
 - **Documentation**: Derived from tool names, descriptions, and usage patterns
+- **JSON Mapping**: [pkg/workflow/data/github_toolsets_permissions.json](https://github.com/github/gh-aw/blob/main/pkg/workflow/data/github_toolsets_permissions.json)
+- **Instructions**: [.github/aw/github-mcp-server.md](https://github.com/github/gh-aw/blob/main/.github/aw/github-mcp-server.md)
+- **MCP Server Source**: [github/github-mcp-server](https://github.com/github/github-mcp-server/tree/main/pkg/github)
 ```
 
-## Important Guidelines
+## skill: `github-mcp-tools-report-guidelines`
+---
+description: Defines quality, structure, and discovery guidelines for MCP tool reports.
+---
 
 ### Accuracy
 - **Be Thorough**: Discover and document ALL available tools
@@ -332,6 +359,7 @@ tools:
 - **Clear Structure**: Use tables and sections for readability
 - **Complete Coverage**: Don't miss any tools or toolsets
 - **Useful Reference**: Make the report helpful for developers
+- **Link Sources**: Always use full GitHub URLs (e.g., `https://github.com/github/gh-aw/blob/main/...`) when referencing files and PRs
 
 ### Tool Discovery
 - **Systematic Approach**: Methodically enumerate tools for EACH toolset individually
@@ -354,7 +382,7 @@ A successful report:
 - ✅ **Creates pull request** with updated JSON mapping if changes were made
 - ✅ Compares with previous run and identifies changes (new/removed/moved tools)
 - ✅ Saves current tools list to cache for next run
-- ✅ **Creates/updates `.github/instructions/github-mcp-server.instructions.md`** with comprehensive documentation
+- ✅ **Creates/updates `.github/aw/github-mcp-server.md`** with comprehensive documentation
 - ✅ **Identifies and documents recommended default toolsets** with rationale
 - ✅ **Updates default toolsets** in documentation files (github-agentic-workflows.md)
 - ✅ Organizes tools by their appropriate toolset categories
@@ -368,20 +396,21 @@ A successful report:
 
 Your output MUST:
 1. Load the previous tools list from `/tmp/gh-aw/cache-memory/github-mcp-tools.json` if it exists
-2. **Load the current JSON mapping from `pkg/workflow/data/github_toolsets_permissions.json`**
+2. **Load the current JSON mapping from `pkg/workflow/data/github_toolsets_permissions.json`** if it exists; if it is missing, note that it will be created from scratch in step 6
 3. Systematically explore EACH of the 19 toolsets individually to discover all current tools (including `search`)
 4. Detect and document any inconsistencies:
    - Duplicate tools across toolsets
    - Miscategorized tools
    - Naming inconsistencies
    - Orphaned tools
-5. **Compare MCP server tools with JSON mapping** and identify:
+5. **Compare MCP server tools with JSON mapping** (if the JSON file existed) and identify:
    - Missing tools (in JSON but not in MCP)
    - Extra tools (in MCP but not in JSON)
    - Moved tools (different toolset placement)
-6. **Update the JSON mapping file** if discrepancies are found:
-   - Edit `pkg/workflow/data/github_toolsets_permissions.json`
-   - Add missing tools, remove extra entries, fix moved tools
+6. **Create or update the JSON mapping file** if the file was missing or discrepancies were found:
+   - Create or edit `pkg/workflow/data/github_toolsets_permissions.json`
+   - If creating from scratch: build the complete JSON using all discovered toolsets and tools
+   - If updating: add missing tools, remove extra entries, fix moved tools
    - Preserve JSON structure and alphabetical ordering
    - **Create a pull request using the create-pull-request tool from safe-outputs** with your changes (branch, commit, then call the tool)
 7. Compare current tools with previous tools (if available) and identify:
@@ -391,7 +420,7 @@ Your output MUST:
 8. Save the current tools list to `/tmp/gh-aw/cache-memory/github-mcp-tools.json` for the next run
    - Use a structured JSON format with tool names, toolsets, and descriptions
    - Include timestamp and metadata
-9. **Update `.github/instructions/github-mcp-server.instructions.md`** with comprehensive documentation:
+9. **Update `.github/aw/github-mcp-server.md`** with comprehensive documentation:
    - Document all available tools organized by toolset
    - Include tool descriptions, parameters, and usage examples
    - Provide configuration reference for remote vs local mode
@@ -438,7 +467,7 @@ Your output MUST:
 Begin your tool discovery now. Follow these steps:
 
 1. **Load previous data**: Check for `/tmp/gh-aw/cache-memory/github-mcp-tools.json` and load it if it exists
-2. **Load JSON mapping**: Read `pkg/workflow/data/github_toolsets_permissions.json` to get the current expected tool mappings
+2. **Load JSON mapping**: Try to read `pkg/workflow/data/github_toolsets_permissions.json`; if missing, note it must be created from scratch
 3. **Systematically explore each toolset**: For EACH of the 19 toolsets, identify all tools that belong to it:
    - context
    - repos
@@ -459,20 +488,21 @@ Begin your tool discovery now. Follow these steps:
    - stargazers
    - users
    - search
-4. **Compare with JSON mapping**: For each toolset, compare MCP server tools with JSON mapping to identify discrepancies
-5. **Update JSON mapping if needed**: If discrepancies are found:
-   - Edit `pkg/workflow/data/github_toolsets_permissions.json` to fix them
+4. **Cross-reference source files**: For each toolset, identify its source file in [github/github-mcp-server](https://github.com/github/github-mcp-server/tree/main/pkg/github) using the mapping from Phase 1 step 5
+5. **Compare with JSON mapping**: If JSON file exists, for each toolset compare MCP server tools with JSON mapping to identify discrepancies
+6. **Create or update JSON mapping if needed**: If the JSON was missing or discrepancies are found:
+   - Create or edit `pkg/workflow/data/github_toolsets_permissions.json` to fix them
    - Create a branch and commit your changes
    - **Use the create-pull-request tool from safe-outputs** to create a PR with your updates
-6. **Detect inconsistencies**: Check for duplicates, miscategorization, naming issues, and orphaned tools
-7. **Compare and analyze**: If previous data exists, compare current tools with previous tools to identify changes (new/removed/moved)
-8. **Analyze and recommend default toolsets**: 
+7. **Detect inconsistencies**: Check for duplicates, miscategorization, naming issues, and orphaned tools
+8. **Compare and analyze**: If previous data exists, compare current tools with previous tools to identify changes (new/removed/moved)
+9. **Analyze and recommend default toolsets**: 
    - Analyze which toolsets provide the most fundamental functionality
    - Consider which tools are most commonly needed across different workflow types
    - Evaluate the current defaults: `context`, `repos`, `issues`, `pull_requests`, `users`
    - Determine if these defaults should be updated based on actual tool availability and usage patterns
    - Document your rationale for the recommended defaults
-9. **Create comprehensive documentation file**: Create/update `.github/instructions/github-mcp-server.instructions.md` with:
+10. **Create comprehensive documentation file**: Create/update `.github/aw/github-mcp-server.md` with:
    - Overview of GitHub MCP server (remote vs local mode)
    - Complete list of available tools organized by toolset
    - Tool descriptions, parameters, and return values
@@ -483,9 +513,63 @@ Begin your tool discovery now. Follow these steps:
      - Rationale for each toolset included in defaults
      - Explanation of when to enable other toolsets
    - Best practices for toolset selection
-7. **Update documentation references**: Update the default toolsets list in:
+11. **Update documentation references**: Update the default toolsets list in:
    - `.github/aw/github-agentic-workflows.md` (search for "Default toolsets")
-8. **Document**: Categorize tools appropriately and create comprehensive documentation
-9. **Save for next run**: Save the current tools list to `/tmp/gh-aw/cache-memory/github-mcp-tools.json`
-10. **Generate report**: Create the final markdown report including change tracking and inconsistency detection
-11. **Publish**: Create a GitHub discussion with the complete tools report
+12. **Document**: Categorize tools appropriately and create comprehensive documentation
+13. **Save for next run**: Save the current tools list to `/tmp/gh-aw/cache-memory/github-mcp-tools.json`
+14. **Generate report**: Create the final markdown report including change tracking, source links, and inconsistency detection
+15. **Publish**: Create a GitHub discussion with the complete tools report
+
+{{#runtime-import shared/noop-reminder.md}}
+
+## agent: `tool-list-diff`
+---
+model: small
+description: Compares two `{tool, toolset}` lists and returns added/removed/moved/unchanged counts as JSON
+---
+You compare two input arrays of `{tool, toolset}` entries:
+- `list_a`: baseline list
+- `list_b`: current list
+
+Return ONLY this JSON object:
+```json
+{
+  "added": [{"tool": "name", "toolset": "name"}],
+  "removed": [{"tool": "name", "toolset": "name"}],
+  "moved": [{"tool": "name", "from_toolset": "name", "to_toolset": "name"}],
+  "unchanged_count": 0
+}
+```
+
+Rules:
+- Match tools by exact `tool` name.
+- `added`: in `list_b` but not in `list_a`.
+- `removed`: in `list_a` but not in `list_b`.
+- `moved`: same `tool` appears in both lists but `toolset` changed.
+- `unchanged_count`: same `tool` appears in both lists with unchanged `toolset`.
+- Sort `added`, `removed`, and `moved` alphabetically by `tool`.
+- Include all detected entries.
+
+## agent: `tool-doc-writer`
+---
+model: small
+description: Produces per-tool documentation entries from discovered tools and toolset source mappings
+---
+You receive:
+- `tools`: discovered tools as entries containing at least `tool` and `toolset`
+- `source_map`: mapping of `toolset -> source_file_url`
+
+Return ONLY a JSON array. Each item must include:
+- `tool`
+- `toolset`
+- `purpose`
+- `parameters`
+- `example_use_case`
+- `source_file`
+
+Rules:
+- Output one entry per tool.
+- Use `source_map[toolset]` for `source_file`.
+- Keep descriptions concise and factual.
+- If parameter details are unavailable, set `parameters` to `"Not specified"`.
+- Sort output by `toolset`, then by `tool`.

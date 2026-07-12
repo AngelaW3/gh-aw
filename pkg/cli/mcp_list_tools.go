@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/spf13/cobra"
 )
 
@@ -55,8 +57,10 @@ func ListToolsForMCP(workflowFile string, mcpServerName string, verbose bool) er
 		return err
 	}
 
+	mcpListToolsLog.Printf("Found %d MCP configs in workflow, searching for server: %s", len(mcpConfigs), mcpServerName)
+
 	// Find the specific MCP server
-	var targetConfig *parser.MCPServerConfig
+	var targetConfig *parser.RegistryMCPServerConfig
 	for _, config := range mcpConfigs {
 		if strings.EqualFold(config.Name, mcpServerName) {
 			targetConfig = &config
@@ -65,19 +69,19 @@ func ListToolsForMCP(workflowFile string, mcpServerName string, verbose bool) er
 	}
 
 	if targetConfig == nil {
+		mcpListToolsLog.Printf("MCP server %q not found in workflow %q", mcpServerName, filepath.Base(workflowPath))
 		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("MCP server '%s' not found in workflow '%s'", mcpServerName, filepath.Base(workflowPath))))
 
 		// Show available servers
 		if len(mcpConfigs) > 0 {
 			fmt.Fprintf(os.Stderr, "Available MCP servers: ")
-			serverNames := make([]string, len(mcpConfigs))
-			for i, config := range mcpConfigs {
-				serverNames[i] = config.Name
-			}
+			serverNames := sliceutil.Map(mcpConfigs, func(config parser.RegistryMCPServerConfig) string { return config.Name })
 			fmt.Fprintf(os.Stderr, "%s\n", strings.Join(serverNames, ", "))
 		}
 		return nil
 	}
+
+	mcpListToolsLog.Printf("Found MCP server: name=%s, type=%s", targetConfig.Name, targetConfig.Type)
 
 	// Connect to the MCP server and get its tools
 	fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("📡 Connecting to MCP server: %s (%s)",
@@ -88,6 +92,8 @@ func ListToolsForMCP(workflowFile string, mcpServerName string, verbose bool) er
 	if err != nil {
 		return fmt.Errorf("failed to connect to MCP server '%s': %w", mcpServerName, err)
 	}
+
+	mcpListToolsLog.Printf("Connected to MCP server: tools=%d", len(info.Tools))
 
 	if verbose {
 		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Successfully connected to MCP server"))
@@ -127,7 +133,7 @@ func findWorkflowsWithMCPServer(workflowsDir string, mcpServerName string, verbo
 	// Display matching workflows and suggest using one
 	fmt.Fprintf(os.Stderr, "Found MCP server '%s' in %d workflow(s): %s\n",
 		mcpServerName, len(matchingWorkflows), strings.Join(matchingWorkflows, ", "))
-	fmt.Fprintf(os.Stderr, "\nRun 'gh aw mcp list-tools %s <workflow-name>' to list tools for a specific workflow\n", mcpServerName)
+	fmt.Fprintf(os.Stderr, "\nRun 'gh aw mcp list-tools <workflow-name> --server %s' to list tools for a specific workflow\n", mcpServerName)
 
 	return nil
 }
@@ -156,15 +162,16 @@ func displayToolsList(info *parser.MCPServerInfo, verbose bool) {
 		opts.ShowVerboseHint = true
 	}
 
-	// Render the table using the shared helper
-	table := renderMCPToolTable(info, opts)
-	fmt.Print(table)
+	// Render the table using the shared helper and print to stdout (structured data)
+	fmt.Fprint(os.Stdout, renderMCPToolTable(info, opts))
 }
 
 // NewMCPListToolsSubcommand creates the mcp list-tools subcommand
 func NewMCPListToolsSubcommand() *cobra.Command {
+	var serverFilter string
+
 	cmd := &cobra.Command{
-		Use:   "list-tools <server> [workflow]",
+		Use:   "list-tools [workflow]",
 		Short: "List available tools for a specific MCP server",
 		Long: `List available tools for a specific MCP server.
 
@@ -176,50 +183,46 @@ The workflow-id-or-file can be:
 - A workflow ID (basename without .md extension, e.g., "weekly-research")
 - A file path (e.g., "weekly-research.md" or ".github/workflows/weekly-research.md")
 
-Examples:
-  gh aw mcp list-tools github                    # Find workflows with 'github' MCP server
-  gh aw mcp list-tools github weekly-research    # List tools for 'github' server in weekly-research.md
-  gh aw mcp list-tools safe-outputs issue-triage # List tools for 'safe-outputs' server in issue-triage.md
-  gh aw mcp list-tools playwright test-workflow -v  # Verbose output with tool descriptions
-
 The command will:
 - Parse the workflow to find the specified MCP server configuration
 - Connect to the MCP server using the same logic as 'mcp inspect'
 - Display available tools with their descriptions and allowance status`,
-		Args: cobra.RangeArgs(1, 2),
+		Example: `  gh aw mcp list-tools --server github                    # Search for workflows containing the 'github' MCP server
+  gh aw mcp list-tools weekly-research --server github    # List tools for 'github' server in weekly-research.md
+  gh aw mcp list-tools issue-triage --server safe-outputs # List tools for 'safe-outputs' server in issue-triage.md
+  gh aw mcp list-tools test-workflow --server playwright -v  # Verbose output with tool descriptions
+`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			mcpServerName := args[0]
+			if serverFilter == "" {
+				return errors.New(console.FormatErrorWithSuggestions(
+					"missing required flag: --server",
+					[]string{
+						"Specify an MCP server name, for example: gh aw mcp list-tools --server github",
+						"Optionally provide a workflow: gh aw mcp list-tools <workflow> --server github",
+						"Use 'gh aw mcp list <workflow>' to see available MCP servers in a workflow",
+					},
+				))
+			}
+
 			var workflowFile string
-			if len(args) > 1 {
-				workflowFile = args[1]
+			if len(args) > 0 {
+				workflowFile = args[0]
 			}
 
 			verbose, _ := cmd.Flags().GetBool("verbose")
 
-			return ListToolsForMCP(workflowFile, mcpServerName, verbose)
+			return ListToolsForMCP(workflowFile, serverFilter, verbose)
 		},
-		ValidArgsFunction: completeMCPListToolsArgs,
+		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+			if len(args) > 0 {
+				return nil, cobra.ShellCompDirectiveNoFileComp
+			}
+			return CompleteWorkflowNames(cmd, args, toComplete)
+		},
 	}
+
+	cmd.Flags().StringVar(&serverFilter, "server", "", "MCP server name to list tools for (required)")
 
 	return cmd
-}
-
-// commonMCPServerNames contains commonly used MCP server names for shell completion
-var commonMCPServerNames = []string{"github", "playwright", "serena", "tavily", "safe-outputs"}
-
-// completeMCPListToolsArgs provides completion for mcp list-tools command arguments
-func completeMCPListToolsArgs(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-	// First argument: MCP server names are not easily discoverable without a workflow
-	// For now, provide no file completion but suggest common server names
-	if len(args) == 0 {
-		var filtered []string
-		for _, s := range commonMCPServerNames {
-			if toComplete == "" || strings.HasPrefix(s, toComplete) {
-				filtered = append(filtered, s)
-			}
-		}
-		return filtered, cobra.ShellCompDirectiveNoFileComp
-	}
-	// Second argument: complete workflow names
-	return CompleteWorkflowNames(cmd, args, toComplete)
 }
